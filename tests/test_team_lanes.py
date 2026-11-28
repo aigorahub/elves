@@ -8,6 +8,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -69,15 +71,19 @@ class WriterLanesTests(unittest.TestCase):
         self.store.complete(actor=self.actor, lane_id=lid, worker=worker, result_head=head)
         return path, worker, head
 
-    def link_session(self):
+    def write_session(self, run_id="run-one"):
         exclude = self.repo / ".git/info/exclude"
-        exclude.write_text(exclude.read_text() + "\n.elves/\n")
+        if ".elves/" not in exclude.read_text():
+            exclude.write_text(exclude.read_text() + "\n.elves/\n")
         self.session_path = self.repo / ".elves/session.json"
         self.session_path.parent.mkdir(exist_ok=True)
         driver = {"session_id": self.actor["session"], "kind": self.actor["kind"], "model": self.actor["model"]}
-        session = {"run_id": "run-one", "worktree_path": str(self.repo),
+        session = {"run_id": run_id, "worktree_path": str(self.repo),
                    "team": {"version": 1, "driver": driver, "contributors": [{**driver, "role": "lead"}], "helpers": {}}}
         self.session_path.write_text(json.dumps(session))
+
+    def link_session(self):
+        self.write_session()
         self.path = self.root / "linked.sqlite"
         self.store = tl.LaneStore(self.path)
         self.store.initialize(repo=self.repo, run_id="run-one", driver=self.actor, session_path=self.session_path)
@@ -147,6 +153,21 @@ class WriterLanesTests(unittest.TestCase):
         with self.assertRaises(ValidationIssue) as caught:
             self.register("L3", deps=["L999"])
         self.assertEqual(caught.exception.code, "team_lanes_dependency_unknown")
+
+    def test_register_refuses_a_new_dependency_on_a_closed_lane(self):
+        self.register("L1")
+        self.register("L2")
+        _, dependant = self.register("L3", deps=["L1"])
+        self.store.stop(actor=self.actor, lane_id="L1", reason="Writer died", cancelled=True)
+        self.store.stop(actor=self.actor, lane_id="L2", reason="Worker failed")
+        for new, closed in (("L5", "L1"), ("L6", "L2")):
+            with self.subTest(dependency=closed):
+                with self.assertRaises(ValidationIssue) as caught:
+                    self.register(new, deps=[closed])
+                self.assertEqual(caught.exception.code, "team_lanes_dependency_closed")
+        self.register("L4")
+        self.assertIssue("team_lanes_dependency_unmet", self.store.start,
+                         actor=self.actor, lane_id="L3", worker=dependant)
 
     def test_sequential_dependencies_require_integrated_base(self):
         self.completed()
@@ -285,6 +306,28 @@ class WriterLanesTests(unittest.TestCase):
                              actor=self.actor, lane_id="L1", outcome=outcome)
         self.assertEqual(self.store.status()["integrating"], ["L1"])
 
+    def test_reconcile_proves_the_result_without_the_writer_worktree(self):
+        changes = {
+            "removed": lambda path: self.git(self.repo, "worktree", "remove", "--force", str(path)),
+            "dirty": lambda path: (path / "scratch.txt").write_text("scratch\n"),
+            "switched": lambda path: self.git(path, "switch", "-q", "-c", "next/" + path.name),
+        }
+        expected = {"integrated": "integrated", "not-applied": "completed"}
+        cases = [(outcome, change) for outcome in expected for change in changes]
+        for number, (outcome, change) in enumerate(cases, start=1):
+            lid = f"L{number}"
+            with self.subTest(outcome=outcome, writer=change):
+                # One ledger per case, so a stuck reservation cannot block the next case.
+                self.store = tl.LaneStore(self.root / (lid + ".sqlite"))
+                self.store.initialize(repo=self.repo, run_id=lid, driver=self.actor)
+                path, _, head = self.completed(lid)
+                self.reserve(lid)
+                if outcome == "integrated":
+                    self.git(self.repo, "merge", "--no-ff", "--no-edit", head)
+                changes[change](path)
+                state = self.store.reconcile(actor=self.actor, lane_id=lid, outcome=outcome)
+                self.assertEqual(state["lanes"][lid]["status"], expected[outcome])
+
     def test_driver_required_for_state_mutations(self):
         self.completed()
         self.assertIssue("team_lanes_driver_required", self.store.integrate,
@@ -306,12 +349,110 @@ class WriterLanesTests(unittest.TestCase):
                          repo=self.repo, run_id="other", driver=self.actor)
         self.assertEqual(self.store.status()["run_id"], "run-one")
 
+    def test_hot_rollback_journal_copy_reads_its_pre_crash_state(self):
+        self.register()
+        # A writer that crashed inside a transaction leaves a hot journal.
+        # Copying the files while the transaction is open reproduces that.
+        writer = sqlite3.connect(str(self.path), isolation_level=None)
+        writer.execute("PRAGMA journal_mode=DELETE")
+        writer.execute("PRAGMA cache_size=1")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("CREATE TABLE filler(x BLOB)")
+        for _ in range(200):
+            writer.execute("INSERT INTO filler VALUES (randomblob(4096))")
+        journal = Path(str(self.path) + "-journal")
+        self.assertTrue(journal.exists(), "The writer produced no rollback journal.")
+        copies = {}
+        for name in ("status", "control"):
+            copies[name] = self.root / (name + ".sqlite")
+            shutil.copyfile(self.path, copies[name])
+            shutil.copyfile(journal, str(copies[name]) + "-journal")
+        writer.execute("ROLLBACK")
+        writer.close()
+        # The control shows that a read-write open rolls the same journal back.
+        healer = sqlite3.connect(str(copies["control"]))
+        healer.execute("SELECT count(*) FROM run").fetchone()
+        healer.close()
+        for name, copy in copies.items():
+            with self.subTest(copy=name):
+                try:
+                    pending = tl.LaneStore(copy).status()["pending"]
+                except sqlite3.Error as exc:
+                    self.fail(f"SQLite {sqlite3.sqlite_version}: {type(exc).__name__}: {exc}")
+                self.assertEqual(pending, ["L1"], f"SQLite {sqlite3.sqlite_version}")
+
+    def test_refused_linked_init_leaves_a_path_that_init_can_reuse(self):
+        self.write_session(run_id="other-run")
+        unlinked, linked = (tl.LaneStore(self.root / name) for name in ("unlinked.sqlite", "relinked.sqlite"))
+        for store in (unlinked, linked):
+            self.assertIssue("team_lanes_session_mismatch", store.initialize, repo=self.repo,
+                             run_id="run-one", driver=self.actor, session_path=self.session_path)
+            self.assertIssue("team_lanes_state_missing", store.status)
+        self.assertEqual(unlinked.initialize(repo=self.repo, run_id="run-one", driver=self.actor)["run_id"], "run-one")
+        self.write_session()
+        state = linked.initialize(repo=self.repo, run_id="run-one", driver=self.actor, session_path=self.session_path)
+        self.assertEqual(state["session_path"], str(self.session_path))
+        damaged = self.root / "damaged.sqlite"
+        damaged.write_bytes(b"not a lane ledger\n" * 64)
+        with self.assertRaises(sqlite3.DatabaseError):
+            tl.LaneStore(damaged).status()
+
     def test_cancel_pending_retains_failure_reason(self):
         self.register()
         state = self.store.stop(actor=self.actor, lane_id="L1", reason="User cancelled", cancelled=True)
         self.assertTrue(state["all_terminal"])
         self.assertFalse(state["all_integrated"])
         self.assertEqual(state["lanes"]["L1"]["reason"], "User cancelled")
+
+    def test_resent_terminal_request_returns_the_committed_state(self):
+        committed = []
+        real_connect = sqlite3.connect
+
+        class Connection(sqlite3.Connection):
+            def commit(self):
+                super().commit()
+                committed.append(True)
+
+        def locked_after_commit(*args, **kwargs):
+            if committed:
+                raise sqlite3.OperationalError("database is locked")
+            return real_connect(*args, factory=Connection, **kwargs)
+
+        def once(call, **kwargs):
+            # Any transaction after the change commits fails, as under lock contention.
+            committed.clear()
+            with patch.object(sqlite3, "connect", locked_after_commit):
+                return call(**kwargs)
+
+        def resend(store, call, **kwargs):
+            before = store.status()
+            self.assertEqual(call(**kwargs), before)
+            self.assertEqual(store.status(), before)
+
+        with self.subTest(verb="complete"):
+            path, worker = once(self.register, lid="L1")
+            once(self.store.start, actor=self.actor, lane_id="L1", worker=worker)
+            head = self.commit(path, "L1/result.txt", "done\n")
+            request = {"actor": self.actor, "lane_id": "L1", "worker": worker, "result_head": head}
+            self.assertEqual(once(self.store.complete, **request)["completed"], ["L1"])
+            resend(self.store, self.store.complete, **request)
+            self.assertIssue("team_lanes_identity_mismatch", self.store.complete,
+                             **{**request, "worker": {**worker, "model": "other"}})
+            self.assertIssue("team_lanes_transition_invalid", self.store.complete,
+                             **{**request, "result_head": self.git(path, "rev-parse", "HEAD~1")})
+        for verb, lid, cancelled in (("fail", "L2", False), ("cancel", "L3", True)):
+            with self.subTest(verb=verb):
+                once(self.register, lid=lid)
+                request = {"actor": self.actor, "lane_id": lid, "cancelled": cancelled}
+                self.assertEqual(once(self.store.stop, reason="First report", **request)["lanes"][lid]["reason"],
+                                 "First report")
+                resend(self.store, self.store.stop, reason="Second report", **request)
+        with self.subTest(verb="abandon"):
+            empty = tl.LaneStore(self.root / "empty.sqlite")
+            once(empty.initialize, repo=self.repo, run_id="run-two", driver=self.actor)
+            self.assertTrue(once(empty.abandon, actor=self.actor, reason="First report")["ready"])
+            resend(empty, empty.abandon, actor=self.actor, reason="Second report")
+            self.assertEqual(empty.status()["disposition"]["reason"], "First report")
 
     def test_linked_session_records_all_writer_contributors_before_launch(self):
         self.link_session()
@@ -358,6 +499,17 @@ class WriterLanesTests(unittest.TestCase):
         self.assertIssue("team_lanes_contributor_missing", tl.readiness_check,
                          session=session, head=self.git(self.repo, "rev-parse", "HEAD"))
 
+    def test_landing_check_reports_an_unreadable_lane_ledger(self):
+        self.link_session()
+        # The strict landing check reads only a session that HEAD tracks.
+        self.git(self.repo, "add", "-f", str(self.session_path))
+        self.git(self.repo, "commit", "-m", "Track the session")
+        self.path.write_bytes(b"not a lane ledger\n" * 64)
+        import elves_landing_check as landing
+        report = landing.run_checks(landing.parse_args(
+            ["--session", str(self.session_path), "--repo-root", str(self.repo)]))
+        self.assertIn("team_lanes_storage_failed", [finding.code for finding in report.errors])
+
     def test_failed_lane_requires_explicit_resolution_before_readiness(self):
         self.link_session()
         self.register()
@@ -365,7 +517,8 @@ class WriterLanesTests(unittest.TestCase):
         session = json.loads(self.session_path.read_text())
         self.assertIssue("team_lanes_not_ready", tl.readiness_check,
                          session=session, head=self.git(self.repo, "rev-parse", "HEAD"))
-        self.store.stop(actor=self.actor, lane_id="L1", reason="User cancelled this item", cancelled=True)
+        state = self.store.stop(actor=self.actor, lane_id="L1", reason="User cancelled this item", cancelled=True)
+        self.assertEqual(state["lanes"]["L1"]["reason"], "User cancelled this item")
         tl.readiness_check(session, self.git(self.repo, "rev-parse", "HEAD"))
 
     def test_linked_session_identity_drift_blocks_mutations(self):
