@@ -58,7 +58,7 @@
   {
    "acceptance": [
     {
-     "criterion": "After reserve, merge M, and one more driver commit, `reconcile --outcome integrated --merged-head M` records `merged_head = M` and `readiness_check` passes at HEAD (item 13).",
+     "criterion": "After reserve, merge M, and one more driver commit that edits a lane-owned path, `reconcile --outcome integrated --merged-head M` records `merged_head = M` and `readiness_check` passes at HEAD (item 13).",
      "evidence": "",
      "id": "B2-A1",
      "met": false
@@ -76,7 +76,7 @@
      "met": false
     },
     {
-     "criterion": "With L2 depending on cancelled L1, the driver cancels L2, registers L2' depending on L3, integrates L3, and starts L2' (item 16).",
+     "criterion": "With L2 depending on cancelled L1, the driver cancels L2, registers L2' depending on L3, integrates L3, fast-forwards the L2' checkout to the new driver tip, and starts L2' (item 16).",
      "evidence": "",
      "id": "B2-A4",
      "met": false
@@ -220,7 +220,7 @@
      "met": false
     },
     {
-     "criterion": "`python3 scripts/elves_landing_check.py --session .elves-session.json --repo-root .` is clean on the committed acceptance evidence at the final tip, before run-doc cleanup.",
+     "criterion": "The execution log records the final review verdicts and the exact-tip PR CI result, each against the named acceptance commit.",
      "evidence": "",
      "id": "B7-A2",
      "met": false
@@ -241,6 +241,12 @@
      "criterion": "Passing the digest of the current delta clears the wake; a digest of a different or stale delta is refused and the wake stays.",
      "evidence": "",
      "id": "B8-A2",
+     "met": false
+    },
+    {
+     "criterion": "Only the driver can clear the wake: the commit names the boundary that keeps the worker from running the acknowledgement and a test exercises it (if no such boundary exists, the worker reports that to the lead instead of adding one); a worker exit while the wake is pending does not attest completion.",
+     "evidence": "",
+     "id": "B8-A4",
      "met": false
     },
     {
@@ -278,7 +284,7 @@
    "met": false
   },
   {
-   "criterion": "`python3 scripts/verify_repo.py --ci --base-ref origin/main` is green at the final tip, and PR CI is green.",
+   "criterion": "PR CI is green at the final tip, and local `python3 scripts/verify_repo.py --ci --base-ref origin/main` at that tip fails only in the Fugu catalog tests or `tests.test_provider_shortcuts.LocalCliRunnerTests`, if at all.",
    "evidence": "",
    "id": "M-A2",
    "met": false

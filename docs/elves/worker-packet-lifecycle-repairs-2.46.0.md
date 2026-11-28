@@ -11,7 +11,7 @@ Stand-alone packet for the implementing worker. Read it first, then the plan.
 
 ## Intent
 
-Implement the plan `docs/plans/lifecycle-repairs-2.46.0.md` (revision 2), batches B1 to B6, B8, and B7, in this worktree. The plan carries each batch's intent, rationale, Build On targets, owned and forbidden surfaces, acceptance criteria, pitfalls, and dependencies. The action list and your reply file explain the evidence:
+Implement the plan `docs/plans/lifecycle-repairs-2.46.0.md` (revision 3), batches B1 to B6, B8, and B7, in this worktree. The plan carries each batch's intent, rationale, Build On targets, owned and forbidden surfaces, acceptance criteria, pitfalls, and dependencies. The action list and your reply file explain the evidence:
 `/Users/john/aigora/audits/20261128-110239/reports/elves-lifecycle-deep-dive-review-action-list.md` and `elves-lifecycle-deep-dive-review-reply.md` in the same directory.
 
 ## John's direction for the code
@@ -24,7 +24,7 @@ Implement the plan `docs/plans/lifecycle-repairs-2.46.0.md` (revision 2), batche
 
 ## Order and dependencies
 
-B1, then B2. B3, then B4. B5 after B2 and B4. B6 code can start any time, but its edits to `scripts/cobbler_agents.py`, `references/parallelves.md`, and `references/host-parity.md` commit after B5. B8 after B6. B7 last. Independent batches can run in parallel through subagents. Commit each batch's work under its own label, in dependency order when two batches touch one file. Commit subjects use `Batch N/8`, where N is the batch id (B8 runs before B7).
+B1, then B2. B3, then B4. B5 after B2 and B4. B6 any time. B8 after B6 and B5. B7 last. Independent batches can run in parallel through subagents. Commit each batch's work under its own label, in dependency order when two batches touch one file. Commit subjects use `Batch N/8`, where N is the batch id (B8 runs before B7).
 
 ## Git and commits
 
@@ -37,7 +37,7 @@ B1, then B2. B3, then B4. B5 after B2 and B4. B6 code can start any time, but it
 
 - Per batch: the focused tests named in the plan, plus `python3 scripts/check_repo_consistency.py` when docs change. Run on Python 3.12 if available.
 - B7: `python3 scripts/verify_repo.py --ci --base-ref origin/main`. Fugu catalog tests and `LocalCliRunnerTests` may fail locally in a scrubbed environment; PR CI decides them.
-- Any batch that removes a CLI flag or output field: run the strict public-API gate and add exact `api-break-approvals.json` entries at `release: "Unreleased"`.
+- Any batch that removes a CLI flag or output field: run the strict public-API gate and add exact `api-break-approvals.json` entries at `release: "Unreleased"`. Until B7, check them with the API-only gate (`public_api_snapshot.compatibility_gate(..., required=True)` with release `Unreleased` against 9e9f5bb), not with `verify_repo.py --ci`: `--ci` defaults to the SKILL.md version (2.45.1) and rejects `Unreleased` entries (`scripts/verify_repo.py:827-833`, `1909-1912`). Full `verify_repo.py --ci` runs after the B7 bump.
 
 ## Forbidden surfaces
 

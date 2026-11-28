@@ -1,6 +1,6 @@
 # Plan: Lifecycle repairs from the 2026-11-28 lifecycle deep dive (Elves 2.46.0)
 
-> Staged plan for Elves. Revision 2, after plan reviews by t4nf, Sol, Neon, and Carbon.
+> Staged plan for Elves. Revision 3: revision 2 after plan reviews by t4nf, Sol, Neon, and Carbon, plus the revision 2 delta reviews by Sol and Neon.
 >
 > **Source:** the reviewed action list at
 > `/Users/john/aigora/audits/20261128-110239/reports/elves-lifecycle-deep-dive-review-action-list.md`,
@@ -62,9 +62,7 @@ delete. The result is a landable PR for Elves 2.46.0.
 
 ## Batches
 
-Order: B1 then B2. B3 then B4. B5 after B2 and B4. B6 code can start any time, but its edits to
-`scripts/cobbler_agents.py`, `references/parallelves.md`, and `references/host-parity.md` commit
-after B5. B8 after B6. B7 last.
+Order: B1 then B2. B3 then B4. B5 after B2 and B4. B6 any time. B8 after B6 and B5. B7 last.
 
 ### Batch 1 [B1]: Team-lane store recovery
 
@@ -123,10 +121,10 @@ after B5. B8 after B6. B7 last.
 **Tasks:** items 13 and 16.
 
 **Acceptance criteria:**
-- [ ] B2-A1: After reserve, merge M, and one more driver commit, `reconcile --outcome integrated --merged-head M` records `merged_head = M` and `readiness_check` passes at HEAD (item 13).
+- [ ] B2-A1: After reserve, merge M, and one more driver commit that edits a lane-owned path, `reconcile --outcome integrated --merged-head M` records `merged_head = M` and `readiness_check` passes at HEAD (item 13).
 - [ ] B2-A2: The flag refuses a commit off HEAD's first-parent chain and a commit with other parents or another tree; without the flag the pinned refusal stays (item 13).
 - [ ] B2-A3: After L1 is cancelled, a new lane L3 with L1's surfaces on a fresh worktree, branch, and session registers as pending; a cancelled lane's worktree, branch, or session still cannot be reused, and two active lanes still cannot overlap (item 16, criterion T2 and its guard).
-- [ ] B2-A4: With L2 depending on cancelled L1, the driver cancels L2, registers L2' depending on L3, integrates L3, and starts L2' (item 16).
+- [ ] B2-A4: With L2 depending on cancelled L1, the driver cancels L2, registers L2' depending on L3, integrates L3, fast-forwards the L2' checkout to the new driver tip, and starts L2' (item 16).
 - [ ] B2-A5: `start` on a lane whose dependency was cancelled gets a message that names the cancellation, and `references/parallelves.md` states the replacement rule (item 16).
 
 **Docs likely touched:** `references/parallelves.md`.
@@ -286,6 +284,7 @@ after B5. B8 after B6. B7 last.
 **Acceptance criteria:**
 - [ ] B8-A1: Through the monitor with a local remote, a sibling push to origin produces a wake with the delta and its digest, and readiness, reconcile, and reconstruction stay blocked (criterion P1).
 - [ ] B8-A2: Passing the digest of the current delta clears the wake; a digest of a different or stale delta is refused and the wake stays.
+- [ ] B8-A4: Only the driver can clear the wake: the commit names the boundary that keeps the worker from running the acknowledgement and a test exercises it (if no such boundary exists, the worker reports that to the lead instead of adding one); a worker exit while the wake is pending does not attest completion.
 - [ ] B8-A3: `tests/test_full_run_supervisor.py:7678-7706` expects the wake instead of a sticky failure, and the docs describe the wake, the acknowledgement flag, and the `full-run-stop` alternative.
 
 **Risk:** `high` — protected-ref safety.
@@ -293,7 +292,7 @@ after B5. B8 after B6. B7 last.
 **Affected surfaces:** `git_contract.py`, `full_run_monitor.py`, `full_run.py`, `cobbler_agents.py`.
 **Constitution impacts:** protected-ref authority stays host-owned.
 **Review focus:** the wake cannot be cleared without the exact current delta; local movement still fails closed.
-**Focused tests:** `tests.test_full_run_supervisor`, `tests.test_native_worker_shared_refs`.
+**Focused tests:** `tests.test_full_run_supervisor`, `tests.test_native_worker_shared_refs`, `tests.test_public_api_snapshot`, `tests.test_check_repo_consistency`.
 **Depends on:** B6, B5.
 
 ### Batch 7 [B7]: Release 2.46.0
@@ -301,13 +300,13 @@ after B5. B8 after B6. B7 last.
 - **Intent / why:** ship the run as one versioned release.
 - **Owned surfaces:** version narration (`SKILL.md` metadata, `AGENTS.md`, `README.md`, the guide), `CHANGELOG.md`, `api-break-approvals.json` (release field to `2.46.0`).
 - **Forbidden surfaces:** product code except fixes from the final review.
-- **Lead-owned steps:** the acceptance evidence in `.elves-session.json`, the final review, the canonical landing check, run-doc cleanup, and the post-cleanup tip attestation. The final review and the landing check run before run-doc cleanup.
+- **Lead-owned steps:** the acceptance evidence in `.elves-session.json`, the final review, the canonical landing check (`python3 scripts/elves_landing_check.py --session .elves-session.json --repo-root .`, a lead gate, not a checkbox), run-doc cleanup, and the post-cleanup tip attestation. The final review and the landing check run on the acceptance commit, before run-doc cleanup. The execution log names the acceptance commit and the post-cleanup PR tip separately.
 
 **Tasks:** bump to 2.46.0, write the CHANGELOG section, change the approval release fields.
 
 **Acceptance criteria:**
 - [ ] B7-A1: Version strings read 2.46.0 everywhere the release gate checks, `CHANGELOG.md` describes every behavior change and removal, and each `api-break-approvals.json` entry names release `2.46.0`.
-- [ ] B7-A2: `python3 scripts/elves_landing_check.py --session .elves-session.json --repo-root .` is clean on the committed acceptance evidence at the final tip, before run-doc cleanup.
+- [ ] B7-A2: The execution log records the final review verdicts and the exact-tip PR CI result, each against the named acceptance commit.
 
 **Risk:** `low`.
 **Depends on:** B1 to B6, B8.
@@ -315,7 +314,7 @@ after B5. B8 after B6. B7 last.
 ## Master Acceptance
 
 - [ ] M-A1: Every action-list item 1 to 19 is done with its criterion, or John records a disposition for it.
-- [ ] M-A2: `python3 scripts/verify_repo.py --ci --base-ref origin/main` is green at the final tip, and PR CI is green.
+- [ ] M-A2: PR CI is green at the final tip, and local `python3 scripts/verify_repo.py --ci --base-ref origin/main` at that tip fails only in the Fugu catalog tests or `tests.test_provider_shortcuts.LocalCliRunnerTests`, if at all.
 - [ ] M-A3: Two independent reviewers who did not write the batch approve each batch, and a final review of the cumulative diff by three reviewers has no blocking finding.
 - [ ] M-A4: The result is a landable PR that is not merged.
 
