@@ -40,12 +40,12 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 
 ## Stop Gate
 
-- **Stop allowed right now:** yes (staging; plan review pending)
-- **continuation_guard.stop_allowed:** true
+- **Stop allowed right now:** no (batches pending)
+- **continuation_guard.stop_allowed:** false
 
 ## Current State
 
-- Phase: staging. Plan drafted. Next: plan feedback from t4nf, t4nz, t4p0, t4p1; revise; launch.
+- Phase: executing. Plan revision 2 committed after feedback from all four agents. Draft PR #297. Next: t4nf implements; the lead routes batch reviews per the plan's review table.
 
 ## Batch Status
 
@@ -57,6 +57,7 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 | B4 | pending | | | |
 | B5 | pending | | | |
 | B6 | pending | | | |
+| B8 | pending | | | |
 | B7 | pending | | | |
 
 ## Deferred Hygiene
@@ -66,3 +67,5 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 ## Decisions Made
 
 - Decisions D1 to D7 follow Neon's advice, adopted by John (see the plan's source line).
+- Plan revision 2 decisions are in the execution log (owned-path condition dropped, no trunk-membership rule, repeats succeed by state).
+- Accepted risk: issue #298.
