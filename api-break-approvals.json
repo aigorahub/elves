@@ -1,4 +1,17 @@
 {
   "schema_version": 1,
-  "approvals": []
+  "approvals": [
+    {
+      "surface": "cli:cobbler_agents implement launch",
+      "release": "Unreleased",
+      "reason": "Removes the dead --exec flag, which could never spawn a worker on any supported platform and changed state.json before it failed.",
+      "plan_path": "docs/plans/lifecycle-repairs-2.46.0.md"
+    },
+    {
+      "surface": "cli:cobbler_agents implement resume-batch",
+      "release": "Unreleased",
+      "reason": "Removes the dead --exec flag, which could never spawn a worker on any supported platform and changed state.json before it failed.",
+      "plan_path": "docs/plans/lifecycle-repairs-2.46.0.md"
+    }
+  ]
 }

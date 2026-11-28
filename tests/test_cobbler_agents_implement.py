@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import signal
@@ -34,7 +33,6 @@ from cobbler_runtime.implement import (  # noqa: E402
     DEFAULT_PERMISSION_MODE,
     MAX_DONE_REPORT_BYTES,
     build_launch_argv,
-    humanize_grok_failure,
     implement_root,
     launch_payload,
     parse_unittest_output,
@@ -80,27 +78,6 @@ def _proven_grok_capabilities(*, models: tuple[str, ...] = ("grok-build",)) -> G
                 "check",
             )
         ),
-    )
-
-
-def _fake_bounded_result(
-    *,
-    stdout: str = "",
-    stderr: str = "",
-    exit_code: int = 0,
-    timed_out: bool = False,
-) -> implement_module._BoundedProcessResult:
-    stdout_bytes = stdout.encode()
-    stderr_bytes = stderr.encode()
-    return implement_module._BoundedProcessResult(
-        exit_code=124 if timed_out else exit_code,
-        timed_out=timed_out,
-        stdout_window=stdout,
-        stderr_window=stderr,
-        stdout_digest=hashlib.sha256(stdout_bytes).hexdigest()[:16],
-        stderr_digest=hashlib.sha256(stderr_bytes).hexdigest()[:16],
-        stdout_bytes=len(stdout_bytes),
-        stderr_bytes=len(stderr_bytes),
     )
 
 
@@ -405,23 +382,6 @@ class BuildLaunchArgvTests(unittest.TestCase):
         self.assertIn("--print", argv)
 
 
-class HumanizeGrokFailureTests(unittest.TestCase):
-    def test_tools_allowlist_requirement_error(self) -> None:
-        msg = humanize_grok_failure(
-            stderr="RequirementError: run_terminal_cmd background param with --tools"
-        )
-        self.assertIn("disallowed-tools", msg)
-        self.assertNotIn("thread '", msg)
-
-    def test_auth_failure(self) -> None:
-        msg = humanize_grok_failure(stdout="Error: not logged in")
-        self.assertIn("not authenticated", msg.lower())
-
-    def test_empty_with_exit_code(self) -> None:
-        msg = humanize_grok_failure(exit_code=2)
-        self.assertIn("2", msg)
-
-
 class PrepareImplementTests(unittest.TestCase):
     def test_prepare_rejects_fugu_implementation_route_before_state_write(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -436,6 +396,17 @@ class PrepareImplementTests(unittest.TestCase):
                 raised.exception.code,
                 "fugu_implementation_route_blocked",
             )
+            self.assertFalse(state_path(root).exists())
+
+    def test_prepare_refuses_omp_before_state_write(self) -> None:
+        # B4-A3: the legacy route has no working omp path.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(ValidationIssue) as raised:
+                prepare_implement(root, adapter="omp-cli", session_id=TEST_GROK_SESSION)
+            self.assertEqual(raised.exception.code, "implement_omp_use_full_run")
+            self.assertIn("full-run-prepare --adapter omp-cli", raised.exception.hint)
+            self.assertIn("native-worker --host omp", raised.exception.hint)
             self.assertFalse(state_path(root).exists())
 
     def test_regular_default_model_defers_to_live_catalog(self) -> None:
@@ -616,7 +587,7 @@ class LaunchAndResumeTests(unittest.TestCase):
             "cobbler_runtime.worker_routing.probe_grok_capabilities",
             return_value=_proven_grok_capabilities(),
         )
-        self.capability_probe.start()
+        self.probe = self.capability_probe.start()
         self.addCleanup(self.capability_probe.stop)
 
     def test_launch_payload_print_only_and_persists(self) -> None:
@@ -629,7 +600,6 @@ class LaunchAndResumeTests(unittest.TestCase):
                 root,
                 packet=packet,
                 batch=1,
-                exec_process=False,
             )
             self.assertTrue(payload["ok"])
             self.assertFalse(payload["launched"])
@@ -651,6 +621,24 @@ class LaunchAndResumeTests(unittest.TestCase):
             self.assertEqual(payload["batch"], 2)
             self.assertIn("--resume", payload["argv"])
 
+    def test_launch_refuses_saved_omp_state_before_probe_or_write(self) -> None:
+        # B4-A3: a state that an older prepare saved with omp-cli.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prepare_implement(root, session_id=TEST_GROK_SESSION, worktree=root)
+            saved = json.loads(state_path(root).read_text(encoding="utf-8"))
+            saved["adapter"] = "omp-cli"
+            state_path(root).write_text(json.dumps(saved), encoding="utf-8")
+            before = state_path(root).read_bytes()
+            packet = root / "batch.md"
+            packet.write_text("batch\n", encoding="utf-8")
+            with self.assertRaises(ValidationIssue) as raised:
+                launch_payload(root, packet=packet, batch=2)
+            self.assertEqual(raised.exception.code, "implement_omp_use_full_run")
+            self.assertIn("full-run-prepare --adapter omp-cli", raised.exception.hint)
+            self.probe.assert_not_called()
+            self.assertEqual(state_path(root).read_bytes(), before)
+
     def test_legacy_launch_rejects_alias_or_model_absent_from_live_catalog(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -658,7 +646,7 @@ class LaunchAndResumeTests(unittest.TestCase):
             packet = root / "batch.md"
             packet.write_text("batch\n", encoding="utf-8")
             with self.assertRaises(ValidationIssue) as caught:
-                launch_payload(root, packet=packet, exec_process=False)
+                launch_payload(root, packet=packet)
             self.assertEqual(caught.exception.code, "grok_model_not_in_live_catalog")
 
 
@@ -1468,6 +1456,40 @@ class CliIntegrationTests(unittest.TestCase):
             self.assertEqual(rejected.returncode, 2)
             self.assertIn("non-negative", rejected.stderr)
 
+    def test_cli_exec_is_refused_and_leaves_state_unchanged(self) -> None:
+        # B4-A1: 2.46.0 removed --exec from launch and resume-batch.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_grok = _write_fake_grok(root / "grok")
+            prep = _run_cli(
+                root,
+                "implement",
+                "prepare",
+                "--session-id",
+                TEST_GROK_SESSION,
+                "--executable",
+                str(fake_grok),
+            )
+            self.assertEqual(prep.returncode, 0, prep.stderr)
+            packet = root / "batch.md"
+            packet.write_text("packet\n", encoding="utf-8")
+            before = state_path(root).read_bytes()
+            for action in ("launch", "resume-batch"):
+                with self.subTest(action=action):
+                    result = _run_cli(
+                        root,
+                        "implement",
+                        action,
+                        "--packet",
+                        str(packet),
+                        "--batch",
+                        "3",
+                        "--exec",
+                    )
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("--exec", result.stderr)
+                    self.assertEqual(state_path(root).read_bytes(), before)
+
     def test_cli_launch_rejects_dontask(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -1712,629 +1734,6 @@ class GateProcessTests(unittest.TestCase):
                 if signum == signal.SIGTERM:
                     # The sender sees a process that ended by SIGTERM.
                     self.assertEqual(harness.returncode, -signal.SIGTERM)
-
-
-class LaunchExecOptionalTests(unittest.TestCase):
-    def setUp(self) -> None:
-        self.capability_probe = mock.patch(
-            "cobbler_runtime.worker_routing.probe_grok_capabilities",
-            return_value=_proven_grok_capabilities(),
-        )
-        self.capability_probe.start()
-        self.addCleanup(self.capability_probe.stop)
-    def test_linux_same_uid_unreadable_environment_fails_closed(self) -> None:
-        stat_fields = ["S", "1", "4242", *("0" for _ in range(16)), "99"]
-        raw_stat = f"4242 (fixture) {' '.join(stat_fields)}"
-        with mock.patch.object(
-            implement_module.Path,
-            "read_text",
-            return_value=raw_stat,
-        ), mock.patch.object(
-            implement_module.Path,
-            "read_bytes",
-            side_effect=PermissionError("fixture non-dumpable"),
-        ), mock.patch.object(
-            implement_module.Path,
-            "stat",
-            return_value=mock.Mock(st_uid=os.geteuid()),
-        ):
-            with self.assertRaisesRegex(ValidationIssue, "same-UID Linux"):
-                implement_module._linux_process_record(4242, marker="fixture")
-
-    @unittest.skipUnless(sys.platform == "darwin", "Darwin audit-token API required")
-    def test_darwin_generation_signal_preflight_is_real(self) -> None:
-        identity = implement_module._darwin_process_record(os.getpid())
-        self.assertIsNotNone(identity)
-        assert identity is not None
-        self.assertTrue(
-            implement_module._darwin_signal_audit_token(
-                identity.darwin_audit_token,
-                signal.SIGCONT,
-            )
-        )
-
-    def test_darwin_process_scan_never_requests_environment(self) -> None:
-        completed = subprocess.CompletedProcess(
-            args=[],
-            returncode=0,
-            stdout="",
-            stderr="",
-        )
-        with mock.patch.object(
-            implement_module.sys,
-            "platform",
-            "darwin",
-        ), mock.patch.object(
-            implement_module.subprocess,
-            "run",
-            return_value=completed,
-        ) as run:
-            records = implement_module._scan_implement_processes("fixture")
-
-        self.assertEqual(records, {})
-        argv = run.call_args.args[0]
-        self.assertEqual(
-            argv,
-            ["/bin/ps", "-axo", "pid=,ppid=,pgid=,command="],
-        )
-        self.assertNotIn("e", argv)
-        self.assertNotIn("-E", argv)
-
-    @unittest.skipUnless(sys.platform == "darwin", "Darwin boundary required")
-    def test_darwin_bounded_executor_fails_before_popen(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
-            implement_module.subprocess,
-            "Popen",
-        ) as popen:
-            with self.assertRaises(ValidationIssue) as caught:
-                implement_module._execute_bounded_process(
-                    [sys.executable, "-c", "raise SystemExit(99)"],
-                    cwd=Path(tmp),
-                    env={"PATH": "/usr/bin:/bin"},
-                )
-
-        self.assertEqual(
-            caught.exception.code,
-            "implement_recursive_containment_unavailable",
-        )
-        popen.assert_not_called()
-
-    def test_bounded_executor_preflights_cleanup_before_launch(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
-            implement_module,
-            "_require_implement_supervision_capability",
-            side_effect=ValidationIssue(
-                "implement_pidfd_unavailable",
-                "pidfd denied by fixture",
-            ),
-        ), mock.patch.object(implement_module.subprocess, "Popen") as popen:
-            with self.assertRaisesRegex(ValidationIssue, "pidfd denied"):
-                implement_module._execute_bounded_process(
-                    [sys.executable, "-c", "raise SystemExit(99)"],
-                    cwd=Path(tmp),
-                    env={"PATH": os.environ.get("PATH", "")},
-                )
-
-        popen.assert_not_called()
-
-    def test_linux_clean_env_escape_fails_before_popen(self) -> None:
-        escape_script = (
-            "import os; "
-            "pid = os.fork(); "
-            "pid and os._exit(0); "
-            "os.setsid(); "
-            "pid = os.fork(); "
-            "pid and os._exit(0); "
-            "os.execve('/bin/sleep', ['sleep', '30'], {})"
-        )
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
-            implement_module.sys,
-            "platform",
-            "linux",
-        ), mock.patch.object(implement_module.subprocess, "Popen") as popen:
-            with self.assertRaises(ValidationIssue) as caught:
-                implement_module._execute_bounded_process(
-                    [sys.executable, "-c", escape_script],
-                    cwd=Path(tmp),
-                    env={"PATH": os.environ.get("PATH", "")},
-                )
-
-        self.assertEqual(
-            caught.exception.code,
-            "implement_recursive_containment_unavailable",
-        )
-        popen.assert_not_called()
-
-    def test_selector_setup_failure_happens_before_launch(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
-            implement_module,
-            "_require_implement_supervision_capability",
-            return_value=None,
-        ), mock.patch.object(
-            implement_module.selectors,
-            "DefaultSelector",
-            side_effect=OSError("fixture selector exhaustion"),
-        ), mock.patch.object(implement_module.subprocess, "Popen") as popen:
-            with self.assertRaisesRegex(OSError, "selector exhaustion"):
-                implement_module._execute_bounded_process(
-                    [sys.executable, "-c", "raise SystemExit(99)"],
-                    cwd=Path(tmp),
-                    env={"PATH": os.environ.get("PATH", "")},
-                )
-
-        popen.assert_not_called()
-
-    def test_post_launch_attach_failure_reaps_worker_and_closes_pipes(self) -> None:
-        real_popen = subprocess.Popen
-        processes: list[subprocess.Popen[bytes]] = []
-
-        def capture_launch(*args, **kwargs):
-            proc = real_popen(*args, **kwargs)
-            argv = args[0] if args else kwargs.get("args", ())
-            if argv and argv[0] == sys.executable:
-                processes.append(proc)
-            return proc
-
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
-            implement_module,
-            "_require_implement_supervision_capability",
-            return_value=None,
-        ), mock.patch.object(
-            implement_module.subprocess,
-            "Popen",
-            side_effect=capture_launch,
-        ), mock.patch.object(
-            implement_module._ImplementDescendantSupervisor,
-            "attach",
-            side_effect=RuntimeError("fixture attach failure"),
-        ), mock.patch.object(
-            implement_module._ImplementDescendantSupervisor,
-            "terminate_known_descendants",
-            return_value=None,
-        ):
-            with self.assertRaisesRegex(RuntimeError, "attach failure"):
-                implement_module._execute_bounded_process(
-                    [sys.executable, "-c", "import time; time.sleep(30)"],
-                    cwd=Path(tmp),
-                    env={"PATH": os.environ.get("PATH", "")},
-                    term_grace_seconds=0.05,
-                    kill_grace_seconds=0.5,
-                )
-
-        self.assertEqual(len(processes), 1)
-        self.assertIsNotNone(processes[0].returncode)
-        assert processes[0].stdout is not None
-        assert processes[0].stderr is not None
-        self.assertTrue(processes[0].stdout.closed)
-        self.assertTrue(processes[0].stderr.closed)
-
-    def test_cleanup_failure_retries_and_best_effort_reaps_live_worker(self) -> None:
-        real_popen = subprocess.Popen
-        processes: list[subprocess.Popen[bytes]] = []
-
-        def capture_launch(*args, **kwargs):
-            proc = real_popen(*args, **kwargs)
-            argv = args[0] if args else kwargs.get("args", ())
-            if argv and argv[0] == sys.executable:
-                proc.poll = mock.Mock(
-                    side_effect=AssertionError("cleanup must not poll before killpg")
-                )
-                processes.append(proc)
-            return proc
-
-        cleanup_failure = ValidationIssue(
-            "fixture_cleanup_failed",
-            "fixture cleanup proof failed",
-        )
-        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
-            implement_module,
-            "_require_implement_supervision_capability",
-            return_value=None,
-        ), mock.patch.object(
-            implement_module.subprocess,
-            "Popen",
-            side_effect=capture_launch,
-        ), mock.patch.object(
-            implement_module._ImplementDescendantSupervisor,
-            "attach",
-            return_value=None,
-        ), mock.patch.object(
-            implement_module._ImplementDescendantSupervisor,
-            "root_exited",
-            return_value=False,
-        ), mock.patch.object(
-            implement_module,
-            "_terminate_and_reap_process_group",
-            side_effect=cleanup_failure,
-        ) as cleanup:
-            with self.assertRaises(ValidationIssue) as caught:
-                implement_module._execute_bounded_process(
-                    [sys.executable, "-c", "import time; time.sleep(30)"],
-                    cwd=Path(tmp),
-                    env={"PATH": os.environ.get("PATH", "")},
-                    timeout_seconds=0.05,
-                    kill_grace_seconds=0.5,
-                )
-
-        self.assertEqual(caught.exception.code, "implement_cleanup_failed")
-        self.assertEqual(cleanup.call_count, 2)
-        self.assertEqual(len(processes), 1)
-        self.assertIsNotNone(processes[0].returncode)
-
-    def test_exec_invokes_subprocess(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            prepare_implement(root, session_id=TEST_GROK_SESSION, executable="true")
-            packet = root / "p.md"
-            packet.write_text("p\n", encoding="utf-8")
-            # On Unix `true` succeeds; argv[0] is "true" with flags that true ignores.
-            with mock.patch(
-                "cobbler_runtime.implement._execute_bounded_process",
-                return_value=_fake_bounded_result(),
-            ) as execute_mock:
-                payload = launch_payload(
-                    root,
-                    packet=packet,
-                    exec_process=True,
-                    executable="true",
-                )
-            self.assertTrue(payload["launched"])
-            self.assertTrue(payload["ok"])
-            execute_mock.assert_called_once()
-            self.assertIn("stdout_digest", payload)
-            self.assertEqual(payload["stdout_tail"], "")
-            self.assertEqual(payload["stderr_tail"], "")
-            # Minimal env: no wholesale host secret inheritance in call kwargs.
-            env = execute_mock.call_args.kwargs.get("env") or {}
-            self.assertNotIn("OPENAI_API_KEY", env)
-            self.assertFalse(Path(env["HOME"]).exists())
-            self.assertFalse(Path(env["TMPDIR"]).exists())
-
-    def test_nonzero_exit_redacts_grants_and_cleans_scoped_env(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            prepare_implement(root, session_id=TEST_GROK_SESSION, executable="tool")
-            packet = root / "p.md"
-            packet.write_text("p\n", encoding="utf-8")
-            secret = "xai-failure-secret-123456789"
-            with (
-                mock.patch.dict(os.environ, {"XAI_API_KEY": secret}, clear=False),
-                mock.patch(
-                    "cobbler_runtime.implement._execute_bounded_process",
-                    return_value=_fake_bounded_result(
-                        stdout=secret,
-                        stderr=f"provider failed: {secret}",
-                        exit_code=17,
-                    ),
-                ) as execute_mock,
-            ):
-                payload = launch_payload(
-                    root,
-                    packet=packet,
-                    exec_process=True,
-                    executable="tool",
-                )
-
-            self.assertFalse(payload["ok"])
-            self.assertEqual(payload["exit_code"], 17)
-            self.assertNotIn(secret, json.dumps(payload, sort_keys=True))
-            child_env = execute_mock.call_args.kwargs["env"]
-            self.assertEqual(child_env["XAI_API_KEY"], secret)
-            self.assertFalse(Path(child_env["HOME"]).exists())
-            self.assertFalse(Path(child_env["TMPDIR"]).exists())
-
-    def test_spawn_error_redacts_grants_and_cleans_scoped_env(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            prepare_implement(root, session_id=TEST_GROK_SESSION, executable="tool")
-            packet = root / "p.md"
-            packet.write_text("p\n", encoding="utf-8")
-            secret = "xai-spawn-secret-123456789"
-            with (
-                mock.patch.dict(os.environ, {"XAI_API_KEY": secret}, clear=False),
-                mock.patch(
-                    "cobbler_runtime.implement._execute_bounded_process",
-                    side_effect=OSError(f"cannot start {secret}"),
-                ) as execute_mock,
-                self.assertRaises(ValidationIssue) as ctx,
-            ):
-                launch_payload(
-                    root,
-                    packet=packet,
-                    exec_process=True,
-                    executable="tool",
-                )
-
-            self.assertEqual(ctx.exception.code, "implement_launch_spawn_failed")
-            self.assertNotIn(secret, ctx.exception.message)
-            child_env = execute_mock.call_args.kwargs["env"]
-            self.assertFalse(Path(child_env["HOME"]).exists())
-            self.assertFalse(Path(child_env["TMPDIR"]).exists())
-
-    def test_resume_batch_exec_preserves_bounded_redacted_legacy_tails(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            prepare_implement(root, session_id=TEST_GROK_SESSION, executable="tool")
-            packet = root / "p.md"
-            packet.write_text("p\n", encoding="utf-8")
-            with mock.patch(
-                "cobbler_runtime.implement._execute_bounded_process",
-                return_value=_fake_bounded_result(
-                    stdout="x" * 5000,
-                    stderr="y" * 5000,
-                ),
-            ):
-                payload = resume_batch_payload(
-                    root,
-                    batch=2,
-                    packet=packet,
-                    exec_process=True,
-                    executable="tool",
-                )
-            self.assertEqual(payload["action"], "resume-batch")
-            self.assertEqual(len(payload["stdout_tail"]), 4000)
-            self.assertEqual(len(payload["stderr_tail"]), 4000)
-
-    def test_timeout_result_preserves_legacy_payload_shape(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            prepare_implement(root, session_id=TEST_GROK_SESSION, executable="tool")
-            packet = root / "p.md"
-            packet.write_text("p\n", encoding="utf-8")
-            with mock.patch(
-                "cobbler_runtime.implement._execute_bounded_process",
-                return_value=_fake_bounded_result(
-                    stdout="before timeout",
-                    stderr="still running",
-                    timed_out=True,
-                ),
-            ) as execute_mock:
-                payload = launch_payload(
-                    root,
-                    packet=packet,
-                    exec_process=True,
-                    executable="tool",
-                )
-            self.assertFalse(payload["ok"])
-            self.assertEqual(payload["exit_code"], 124)
-            self.assertIn("process group terminated", payload["error_human"])
-            self.assertEqual(payload["stdout_tail"], "before timeout")
-            child_env = execute_mock.call_args.kwargs["env"]
-            self.assertFalse(Path(child_env["HOME"]).exists())
-            self.assertFalse(Path(child_env["TMPDIR"]).exists())
-
-    def test_bounded_executor_streams_chatty_stdout_and_stderr(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            chunk_bytes = 64 * 1024
-            chunk_count = 32
-            capture_bytes = 8192
-            script = (
-                "import os; "
-                f"chunk_out = b'x' * {chunk_bytes}; "
-                f"chunk_err = b'y' * {chunk_bytes}; "
-                f"[(os.write(1, chunk_out), os.write(2, chunk_err)) for _ in range({chunk_count})]"
-            )
-
-            real_read_bytes = Path.read_bytes
-
-            def readable_test_environment(path: Path) -> bytes:
-                try:
-                    return real_read_bytes(path)
-                except PermissionError:
-                    if (
-                        sys.platform.startswith("linux")
-                        and path.name == "environ"
-                        and path.parent.name.isdigit()
-                        and path.parent.parent == Path("/proc")
-                    ):
-                        # GitHub-hosted Linux mounts /proc with same-UID
-                        # environment reads denied. This test targets rolling
-                        # pipe capture, while a separate regression proves that
-                        # the production supervisor fails closed on that denial.
-                        return b""
-                    raise
-
-            with mock.patch.object(
-                implement_module,
-                "_require_implement_supervision_capability",
-                return_value=None,
-            ), mock.patch.object(
-                Path,
-                "read_bytes",
-                new=readable_test_environment,
-            ):
-                result = implement_module._execute_bounded_process(
-                    [sys.executable, "-c", script],
-                    cwd=root,
-                    env={"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"},
-                    timeout_seconds=10,
-                    term_grace_seconds=0.1,
-                    kill_grace_seconds=0.5,
-                    capture_window_bytes=capture_bytes,
-                )
-
-            expected_bytes = chunk_bytes * chunk_count
-            self.assertFalse(result.timed_out)
-            self.assertEqual(result.exit_code, 0)
-            self.assertEqual(result.stdout_bytes, expected_bytes)
-            self.assertEqual(result.stderr_bytes, expected_bytes)
-            self.assertLessEqual(len(result.stdout_window.encode()), capture_bytes)
-            self.assertLessEqual(len(result.stderr_window.encode()), capture_bytes)
-            self.assertEqual(result.stdout_window, "x" * capture_bytes)
-            self.assertEqual(result.stderr_window, "y" * capture_bytes)
-            self.assertEqual(
-                result.stdout_digest,
-                hashlib.sha256(b"x" * expected_bytes).hexdigest()[:16],
-            )
-            self.assertEqual(
-                result.stderr_digest,
-                hashlib.sha256(b"y" * expected_bytes).hexdigest()[:16],
-            )
-
-    @unittest.skip(
-        "legacy bounded implementer fails closed without a qualified PID namespace"
-    )
-    def test_bounded_executor_times_out_descendant_that_holds_pipes(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pid_path = root / "descendant.pid"
-            child_script = (
-                "import os, pathlib, signal, sys, time; "
-                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8'); "
-                "print('descendant-ready', flush=True); "
-                "time.sleep(30)"
-            )
-            script = (
-                "import subprocess, sys, time; "
-                "subprocess.Popen("
-                f"[sys.executable, '-c', {child_script!r}, sys.argv[1]], "
-                "start_new_session=True); "
-                "print('parent-running', flush=True); "
-                "time.sleep(30)"
-            )
-            descendant_pid: int | None = None
-            started = time.monotonic()
-            try:
-                result = implement_module._execute_bounded_process(
-                    [sys.executable, "-c", script, str(pid_path)],
-                    cwd=root,
-                    env={"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"},
-                    timeout_seconds=0.3,
-                    term_grace_seconds=0.2,
-                    kill_grace_seconds=0.5,
-                    capture_window_bytes=4096,
-                )
-                elapsed = time.monotonic() - started
-                descendant_pid = int(pid_path.read_text(encoding="utf-8"))
-
-                self.assertTrue(result.timed_out)
-                self.assertEqual(result.exit_code, 124)
-                self.assertIn("parent-running", result.stdout_window)
-                self.assertIn("descendant-ready", result.stdout_window)
-                self.assertLess(elapsed, 3.0)
-
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline:
-                    if not _pid_is_executable(descendant_pid):
-                        break
-                    time.sleep(0.02)
-                else:
-                    self.fail("setsid pipe-holding descendant survived timeout cleanup")
-            finally:
-                if descendant_pid is not None:
-                    try:
-                        os.kill(descendant_pid, 9)
-                    except ProcessLookupError:
-                        pass
-
-    @unittest.skip(
-        "legacy bounded implementer fails closed without a qualified PID namespace"
-    )
-    def test_bounded_executor_success_cleans_setsid_pipe_holder(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pid_path = root / "success-descendant.pid"
-            child_script = (
-                "import os, pathlib, signal, sys, time; "
-                "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
-                "pathlib.Path(sys.argv[1]).write_text(str(os.getpid()), encoding='utf-8'); "
-                "print('success-descendant-ready', flush=True); "
-                "time.sleep(30)"
-            )
-            script = (
-                "import subprocess, sys; "
-                "subprocess.Popen("
-                f"[sys.executable, '-c', {child_script!r}, sys.argv[1]], "
-                "start_new_session=True); "
-                "print('leader-success', flush=True)"
-            )
-            descendant_pid: int | None = None
-            started = time.monotonic()
-            try:
-                result = implement_module._execute_bounded_process(
-                    [sys.executable, "-c", script, str(pid_path)],
-                    cwd=root,
-                    env={"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"},
-                    timeout_seconds=5.0,
-                    term_grace_seconds=0.1,
-                    kill_grace_seconds=0.5,
-                    capture_window_bytes=4096,
-                )
-                elapsed = time.monotonic() - started
-                self.assertTrue(pid_path.exists(), "pipe-holder fixture did not start")
-                descendant_pid = int(pid_path.read_text(encoding="utf-8"))
-                self.assertFalse(result.timed_out)
-                self.assertEqual(result.exit_code, 0)
-                self.assertIn("leader-success", result.stdout_window)
-                self.assertIn("success-descendant-ready", result.stdout_window)
-                self.assertLess(elapsed, 3.0)
-                self.assertFalse(_pid_is_executable(descendant_pid))
-            finally:
-                if descendant_pid is not None:
-                    try:
-                        os.kill(descendant_pid, 9)
-                    except ProcessLookupError:
-                        pass
-
-    @unittest.skip(
-        "legacy bounded implementer fails closed without a qualified PID namespace"
-    )
-    def test_bounded_executor_cleans_double_fork_after_success(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pid_path = root / "double-fork.pid"
-            script = r'''
-import os, pathlib, signal, sys, time
-pid_path = pathlib.Path(sys.argv[1])
-if os.fork() == 0:
-    os.setsid()
-    if os.fork():
-        os._exit(0)
-    devnull = os.open(os.devnull, os.O_RDWR)
-    os.dup2(devnull, 1)
-    os.dup2(devnull, 2)
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    pid_path.write_text(str(os.getpid()), encoding='utf-8')
-    time.sleep(30)
-    os._exit(0)
-for _ in range(200):
-    if pid_path.exists():
-        break
-    time.sleep(0.01)
-print('leader-complete', flush=True)
-'''
-            daemon_pid: int | None = None
-            try:
-                result = implement_module._execute_bounded_process(
-                    [sys.executable, "-c", script, str(pid_path)],
-                    cwd=root,
-                    env={"PATH": os.environ.get("PATH", ""), "LANG": "C.UTF-8"},
-                    timeout_seconds=5.0,
-                    term_grace_seconds=0.1,
-                    kill_grace_seconds=0.5,
-                    capture_window_bytes=4096,
-                )
-                self.assertTrue(pid_path.exists(), "double-fork fixture did not start")
-                daemon_pid = int(pid_path.read_text(encoding="utf-8"))
-                self.assertFalse(result.timed_out)
-                self.assertEqual(result.exit_code, 0)
-                self.assertIn("leader-complete", result.stdout_window)
-
-                deadline = time.monotonic() + 2.0
-                while time.monotonic() < deadline:
-                    if not _pid_is_executable(daemon_pid):
-                        break
-                    time.sleep(0.02)
-                else:
-                    self.fail("double-fork descendant survived successful cleanup")
-            finally:
-                if daemon_pid is not None:
-                    try:
-                        os.kill(daemon_pid, 9)
-                    except ProcessLookupError:
-                        pass
 
 
 if __name__ == "__main__":

@@ -139,8 +139,7 @@ python3 scripts/cobbler_agents.py implement prepare \
 
 python3 scripts/cobbler_agents.py implement launch \
   --session-id <uuid> --packet .elves/runtime/packets/batch-1.md --cwd <worktree>
-# Prints exact Grok argv. Current supported OSes have no qualified recursive
-# boundary for legacy --exec, so that option fails closed before spawn.
+# Prints exact Grok argv; the host starts the worker from it.
 
 python3 scripts/cobbler_agents.py implement gate --batch B0 --cwd <worktree>
 
@@ -148,6 +147,16 @@ python3 scripts/cobbler_agents.py implement resume-batch \
   --batch 1 --packet .elves/runtime/packets/batch-1.md
 
 python3 scripts/cobbler_agents.py implement status
+```
+
+To cancel a legacy worker, stop it with the host's own process control, because Elves does not
+track legacy workers. Then gate the batch that the legacy worker was on, and resume that batch in
+the same session with the exact session id (never `latest` or `continue`):
+
+```bash
+python3 scripts/cobbler_agents.py implement gate --cwd <worktree> --batch N
+python3 scripts/cobbler_agents.py implement resume-batch \
+  --session-id <id> --batch N --packet .elves/runtime/packets/batch-N.md
 ```
 
 Runtime metadata lives under `.elves/runtime/implement/` (mode `0700` dirs). Network is not required
@@ -167,7 +176,6 @@ for `prepare` / `status` / argv emission.
 | Explicit model | exact member returned by the live catalog | every id is invalid unless returned live |
 | Optional verify | `--check` on `full-run-prepare` (or legacy `launch` / `resume-batch`) | passes Grok CLI `--check` (post-work verification; higher latency — opt-in) |
 | Git default | `branch_progress` (Mode A1) | Grok commits/pushes progress slices on the feature branch |
-| Failure UX | `error_human` on failed `--exec` | short mapped messages for auth / tool-config / rate-limit dumps |
 
 ### Version applicability
 

@@ -146,8 +146,8 @@ the inherited landing-authority protocol trust model, not a profile sandbox.
 Hard external subprocess lanes require a recursive boundary acquired atomically with the child.
 The current Python runtime cannot prove that boundary on Linux or Darwin—even when Linux has a
 bubblewrap PID namespace—so optional routes fall back host-native and required routes block before
-snapshot creation or spawn. The legacy bounded `--exec` convenience has no
-qualified boundary on either supported OS and fails before spawn. Its print-only argv workflow and
+snapshot creation or spawn. Elves 2.46.0 removed the legacy bounded `--exec` convenience, which
+had no qualified boundary on either supported OS. The legacy print-only argv workflow and
 the separate trusted full-run route remain available; the latter operates under an explicit
 same-user policy boundary and does not claim malicious-worker recursive containment.
 

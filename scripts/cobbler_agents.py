@@ -2556,21 +2556,13 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 executable=args.executable,
                 create=bool(args.create),
                 batch=args.batch,
-                exec_process=bool(args.exec),
                 effort=getattr(args, "effort", None),
                 check=bool(getattr(args, "check", False)),
             )
             if args.json:
-                return _emit_json(
-                    payload,
-                    exit_code=0 if payload.get("ok") else int(payload.get("exit_code") or 1),
-                )
+                return _emit_json(payload, exit_code=0)
             # Default human surface: exact argv line (host/human launches).
             print(payload["argv_joined"])
-            if payload.get("error_human"):
-                print(f"error: {payload['error_human']}", file=sys.stderr)
-            if payload.get("launched"):
-                return int(payload.get("exit_code") or 0)
             return 0
 
         if action == "resume-batch":
@@ -2583,20 +2575,12 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 model=args.model,
                 permission_mode=args.permission_mode,
                 executable=args.executable,
-                exec_process=bool(args.exec),
                 effort=getattr(args, "effort", None),
                 check=bool(getattr(args, "check", False)),
             )
             if args.json:
-                return _emit_json(
-                    payload,
-                    exit_code=0 if payload.get("ok") else int(payload.get("exit_code") or 1),
-                )
+                return _emit_json(payload, exit_code=0)
             print(payload["argv_joined"])
-            if payload.get("error_human"):
-                print(f"error: {payload['error_human']}", file=sys.stderr)
-            if payload.get("launched"):
-                return int(payload.get("exit_code") or 0)
             return 0
 
         if action == "gate":
@@ -3937,7 +3921,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     i_launch = implement_sub.add_parser(
         "launch",
-        help="Emit exact implementer argv (print-only by default; --exec optional)",
+        help="Emit exact implementer argv for the host to run (print-only)",
     )
     _add_common_flags(i_launch)
     i_launch.add_argument(
@@ -3995,14 +3979,6 @@ def build_parser() -> argparse.ArgumentParser:
         "--create",
         action="store_true",
         help="Use --session-id (create) instead of --resume",
-    )
-    i_launch.add_argument(
-        "--exec",
-        action="store_true",
-        help=(
-            "Request bounded spawn; fails closed unless a qualified recursive "
-            "boundary exists (default: print argv only)"
-        ),
     )
     i_launch.set_defaults(func=cmd_implement)
 
@@ -4081,14 +4057,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Permission mode (default: auto)",
     )
     i_resume.add_argument("--executable", default=None, help="CLI executable")
-    i_resume.add_argument(
-        "--exec",
-        action="store_true",
-        help=(
-            "Request bounded spawn; fails closed unless a qualified recursive "
-            "boundary exists (default: print argv only)"
-        ),
-    )
     i_resume.set_defaults(func=cmd_implement)
 
     i_status = implement_sub.add_parser(

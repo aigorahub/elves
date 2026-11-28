@@ -371,11 +371,8 @@ auth file and every ancestor must also pass owner, mode, link, and supported-pla
 Hard external subprocess lanes require a recursive boundary acquired atomically with the child.
 The current Python runtime cannot prove that boundary on Linux or macOS—even with bubblewrap—so
 optional external routes fall back to the host-native lane and required routes block before
-snapshot creation or spawn. Legacy bounded `launch --exec` and
-`resume-batch --exec` have no qualified boundary on either supported OS and fail before spawn; use
-their default print-only argv workflow or the separate trusted full-run route. Trusted full-run
-remains an explicit same-user policy boundary and does not claim malicious-worker recursive
-containment.
+snapshot creation or spawn. Trusted full-run remains an explicit same-user policy boundary and does
+not claim malicious-worker recursive containment.
 
 ### Legacy bounded lifecycle (Grok or OpenCode)
 
@@ -400,8 +397,7 @@ python3 scripts/cobbler_agents.py implement prepare --json \
   --model openrouter/qwen/qwen3-max \
   --executable opencode
 
-# Host prints argv. Legacy --exec currently fails closed before spawn because
-# neither supported OS has a qualified recursive boundary for this direct path:
+# Prints argv; the host starts the worker from it:
 python3 scripts/cobbler_agents.py implement launch --json \
   --packet .elves/runtime/packets/batch-N.md \
   --session-id <exact-id-if-known>

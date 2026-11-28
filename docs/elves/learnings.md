@@ -321,9 +321,8 @@ separately before marking acceptance complete.
   and escape between scans. A pidfd opened only after an asyncio child is returned is not an atomic
   generation binding either. Until a boundary is acquired atomically with spawn, hard external
   council lanes fail before snapshot creation or spawn on Linux and Darwin; optional routes fall
-  back native and required routes block. Legacy bounded
-  `--exec` has no qualified boundary on either supported OS and must fail before spawn. Keep the
-  trusted same-user full-run lane separate and describe its cleanup boundary honestly.
+  back native and required routes block. Elves 2.46.0 removed the legacy bounded `--exec` flag.
+  Keep the trusted same-user full-run lane separate and describe its cleanup boundary honestly.
 - [L57] [2026-04-11] Elves is intentionally lightweight. Borrow architectural ideas from richer systems,
   but avoid pulling in hydration, skeleton generation, or opaque automation unless the repo
   genuinely needs them.
