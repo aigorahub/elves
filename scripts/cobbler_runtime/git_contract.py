@@ -136,16 +136,30 @@ def _host_ephemeral_ref(ref_name: str) -> bool:
     return ref_name.startswith("refs/codex/turn-diffs/")
 
 
+def _routine_local_ref(ref_name: str) -> bool:
+    """Return local refs that routine host Git activity moves during a full run.
+
+    ``git stash`` in any linked worktree moves the shared ``refs/stash``, and any
+    fetch moves ``refs/remotes/origin/*``. Neither changes what origin holds, and
+    the full run's remote audit reads origin itself. The native worker has no
+    remote audit, so it keeps these refs in its snapshot.
+    """
+    return ref_name == "refs/stash" or ref_name.startswith("refs/remotes/origin/")
+
+
 def snapshot_protected_refs(
     repo_root: Path,
     *,
     feature_branch: str | None = None,
     include_remote: bool = True,
+    exclude_routine_local_refs: bool = False,
 ) -> dict[str, str]:
     """Snapshot every ref namespace except the exact assigned feature refs.
 
     When ``include_remote`` is False, skip the uncached remote all-ref audit
     (used by incremental healthy polls). Terminal/safety paths always pass True.
+    ``exclude_routine_local_refs`` is for full runs only (see
+    ``_routine_local_ref``).
     """
     result = run_git(
         repo_root,
@@ -174,6 +188,7 @@ def snapshot_protected_refs(
             len(parts) == 2
             and parts[0] not in excluded
             and not _host_ephemeral_ref(parts[0])
+            and not (exclude_routine_local_refs and _routine_local_ref(parts[0]))
         ):
             snaps[parts[0]] = parts[1]
     if include_remote:
@@ -197,16 +212,23 @@ def verify_protected_refs_unchanged(
     *,
     feature_branch: str | None = None,
     include_remote: bool = True,
+    exclude_routine_local_refs: bool = False,
 ) -> list[str]:
     """Any observed protected-ref movement blocks readiness (policy trust, not OS sandbox)."""
     errors: list[str] = []
     current = snapshot_protected_refs(
-        repo_root, feature_branch=feature_branch, include_remote=include_remote
+        repo_root,
+        feature_branch=feature_branch,
+        include_remote=include_remote,
+        exclude_routine_local_refs=exclude_routine_local_refs,
     )
+    # Compare the same projection on both sides: a snapshot staged before the
+    # exclusion still holds the routine refs, and they must not read as missing.
     expected_now = {
         ref: tip
         for ref, tip in expected.items()
-        if include_remote or not ref.startswith("remote::")
+        if (include_remote or not ref.startswith("remote::"))
+        and not (exclude_routine_local_refs and _routine_local_ref(ref))
     }
     for ref in sorted(set(current) - set(expected_now)):
         errors.append(f"new protected ref created: {ref}")

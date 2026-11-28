@@ -95,6 +95,8 @@ def monitor_full_run(
             remote_audit_due = age >= cadence
         except ValueError:
             remote_audit_due = True
+    if state.remote_ref_audit_deferred_at:
+        remote_audit_due = True
     resolved_depth = depth or monitor_depth_for_status(
         status=state.status,
         next_action=state.next_action,
@@ -594,18 +596,44 @@ def monitor_full_run(
 
     # Protected refs: any movement blocks readiness (policy trust, not OS sandbox).
     # Incremental healthy polls verify local refs only; remote all-ref audit runs
-    # on a bounded cadence and always at terminal/safety depth.
+    # on a bounded cadence and always at terminal/safety depth, until a validated
+    # completion freezes it.
+    audit_remote = include_remote_audit and state.remote_ref_audit_frozen_at is None
+    remote_read_ok = False
+    remote_unavailable: str | None = None
     try:
         protected_errors = verify_protected_refs_unchanged(
             Path(repo_root),
             state.protected_refs or {},
             feature_branch=state.branch,
-            include_remote=include_remote_audit,
+            include_remote=audit_remote,
+            exclude_routine_local_refs=True,
         )
+        remote_read_ok = audit_remote
     except ValidationIssue as issue:
-        protected_errors = [issue.message]
-    if include_remote_audit:
+        if issue.code != "full_run_remote_refs_unavailable":
+            protected_errors = [issue.message]
+        else:
+            # The failed read discarded the local comparison too, and local
+            # movement must still fail closed in this poll.
+            remote_unavailable = issue.message
+            try:
+                protected_errors = verify_protected_refs_unchanged(
+                    Path(repo_root),
+                    state.protected_refs or {},
+                    feature_branch=state.branch,
+                    include_remote=False,
+                    exclude_routine_local_refs=True,
+                )
+            except ValidationIssue as local_issue:
+                protected_errors = [local_issue.message]
+    if remote_read_ok:
         cache["last_remote_audit_at"] = _utc_now()
+        state.remote_ref_audit_deferred_at = None
+    elif remote_unavailable is not None:
+        state.remote_ref_audit_deferred_at = (
+            state.remote_ref_audit_deferred_at or _utc_now()
+        )
     if state.adapter != "fixture":
         try:
             if (
@@ -799,6 +827,23 @@ def monitor_full_run(
             state.next_action = initial_next_action or "final_readiness"
         state.completed_at = initial_completed_at or state.completed_at
 
+    # A deferred remote audit holds a completed run short of readiness; the next
+    # successful read releases it.
+    deferred_wake = "driver_wake_remote_audit_deferred"
+    if state.status == "complete" and state.next_action in {
+        "final_readiness",
+        deferred_wake,
+    }:
+        if state.remote_ref_audit_deferred_at:
+            state.next_action = deferred_wake
+            if remote_unavailable is not None:
+                state.blocker = (
+                    f"remote protected-ref audit deferred: {remote_unavailable}"
+                )
+        elif state.next_action == deferred_wake:
+            state.next_action = "final_readiness"
+            state.blocker = None
+
     # Production finalization path: reconcile git + protected refs when complete.
     # Explicit fixture mode may use synthetic heads without mutating git.
     reconcile_payload: dict[str, Any] | None = None
@@ -812,10 +857,28 @@ def monitor_full_run(
                 repo_root, session_id=session_id
             )
         except ValidationIssue as issue:
-            state.status = "failed"
-            state.blocker = issue.message
-            state.next_action = "driver_wake_error"
             reconcile_payload = {"ok": False, "error": issue.message}
+            if issue.code != "full_run_remote_refs_unavailable":
+                state.status = "failed"
+                state.blocker = issue.message
+                state.next_action = "driver_wake_error"
+            elif state.remote_ref_audit_frozen_at is None:
+                state.remote_ref_audit_deferred_at = (
+                    state.remote_ref_audit_deferred_at or _utc_now()
+                )
+                state.next_action = deferred_wake
+                state.blocker = f"remote protected-ref audit deferred: {issue.message}"
+            # A frozen run's completion is already attested; an unreadable origin
+            # only withholds this poll's review context, and the next poll retries.
+
+    # The poll that confirms readiness with a successful remote read attests the
+    # validated completion, and the remote audit freezes there.
+    if (
+        remote_read_ok
+        and state.status == "complete"
+        and state.next_action == "final_readiness"
+    ):
+        state.remote_ref_audit_frozen_at = _utc_now()
 
     if state.blocker:
         state.blocker = _redact_full_run_text(
@@ -870,6 +933,9 @@ def monitor_full_run(
         state.status == "blocked"
         and state.next_action != "driver_wake_reconcile"
     )
+    # A deferred completion can still fail when origin is read again.
+    if state.next_action == deferred_wake:
+        settle_for_calibration = False
     if settle_for_calibration:
         try:
             from .confidence_sidecar import (  # noqa: PLC0415
@@ -918,7 +984,7 @@ def monitor_full_run(
         or state.next_action != "parked_monitor"
         or state.status != "healthy",
         "monitor_depth": resolved_depth,
-        "remote_all_ref_audit": include_remote_audit,
+        "remote_all_ref_audit": audit_remote,
         "goal_launch_mode": state.goal_launch_mode,
         "report_provenance": state.report_provenance,
         "wake_conditions": sorted(PARKED_MONITOR_WAKE_CONDITIONS),

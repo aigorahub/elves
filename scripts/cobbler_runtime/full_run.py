@@ -1830,6 +1830,14 @@ class FullRunState:
     # Bounded monitor cache: event file size/digest and last remote-audit stamp.
     # Used so unchanged healthy polls stay incremental.
     monitor_cache: dict[str, Any] = field(default_factory=dict)
+    # Set when origin could not be read for the remote protected-ref audit. An
+    # unreadable origin proves neither movement nor its absence, so the run keeps
+    # its status, the audit stays due, and readiness waits for one successful read.
+    remote_ref_audit_deferred_at: str | None = None
+    # Set by the first successful remote audit after a validated completion. Later
+    # origin movement is not the worker's, so the remote audit stops there; local
+    # refs are still verified.
+    remote_ref_audit_frozen_at: str | None = None
     # advertised_headless_entrypoint | headless_compatible_fallback | fixture | devin_prompt_file | unknown
     goal_launch_mode: str | None = None
     goal_entrypoint_advertised: bool = False
@@ -1893,6 +1901,8 @@ class FullRunState:
             "report_provenance",
             "provider_session_id",
             "runtime_dir",
+            "remote_ref_audit_deferred_at",
+            "remote_ref_audit_frozen_at",
         )
         for field_name in nullable_strings:
             value = data.get(field_name)
@@ -4113,7 +4123,7 @@ def prepare_full_run(
         credential_grant_names=normalized_grant_names,
         fixture_script=str(Path(fixture_script).resolve()) if fixture_script else None,
         protected_refs=snapshot_protected_refs(
-            Path(repo_root), feature_branch=branch
+            Path(repo_root), feature_branch=branch, exclude_routine_local_refs=True
         ),
         launch_start_head=start_head,
         origin_url=git_metadata.get("origin_url"),
@@ -4446,6 +4456,8 @@ def _archive_and_reset_resume_attempt(
     state.fingerprint = None
     state.exit_code = None
     state.exit_sidecar_pid = None
+    # A new attempt runs a live worker again, so its remote refs need the audit.
+    state.remote_ref_audit_frozen_at = None
     state.status = "pending"
     state.blocker = None
     state.completed_at = None
@@ -6169,6 +6181,7 @@ def _driver_visible_blocker(state: FullRunState) -> str | None:
         "driver_wake_stale_heartbeat": "shared OAuth worker heartbeat became stale",
         "driver_wake_provider_cancelled": "Grok provider cancelled before completion",
         "driver_wake_provider_limit": "Grok provider reached its configured turn limit",
+        "driver_wake_remote_audit_deferred": "origin could not be read; remote ref audit deferred",
         "driver_wake_error": "shared OAuth run requires driver error review",
         "stopped": "shared OAuth run was stopped",
     }
@@ -6719,8 +6732,17 @@ def reconstruct_missing_report(
             state.protected_refs or {},
             feature_branch=state.branch,
             include_remote=True,
+            exclude_routine_local_refs=True,
         )
     except ValidationIssue as issue:
+        if issue.code == "full_run_remote_refs_unavailable":
+            return {
+                "ok": False,
+                "session_id": session_id,
+                "next_action": "driver_wake_remote_audit_deferred",
+                "refused_reasons": ["remote_ref_audit_deferred"],
+                "provenance": "host_reconstructed",
+            }
         protected_errors = [issue.message]
     origin_ok = True
     try:
@@ -7130,6 +7152,8 @@ def reconcile_full_run_with_git(
         Path(repo_root),
         state.protected_refs or {},
         feature_branch=state.branch,
+        include_remote=state.remote_ref_audit_frozen_at is None,
+        exclude_routine_local_refs=True,
     )
     if protected_errors:
         raise ValidationIssue(
