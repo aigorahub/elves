@@ -142,7 +142,7 @@ python3 scripts/cobbler_agents.py implement launch \
 # Prints exact Grok argv. Current supported OSes have no qualified recursive
 # boundary for legacy --exec, so that option fails closed before spawn.
 
-python3 scripts/cobbler_agents.py implement gate --batch B0
+python3 scripts/cobbler_agents.py implement gate --batch B0 --cwd <worktree>
 
 python3 scripts/cobbler_agents.py implement resume-batch \
   --batch 1 --packet .elves/runtime/packets/batch-1.md
