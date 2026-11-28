@@ -32,6 +32,7 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 - **Landing outcome:** landable_pr
 - **Driver merge authorized:** no
 - **Worker merge authority:** false
+- **Worker continuity (John, 2026-11-28):** t4nf runs end to end without pausing for reviews. The lead fixes review findings in t4nf's wake, with Claude subagents, as Review-labeled commits in files of closed batches only. The reviewer whose finding a fix answers delta-reviews it. The lead never reviews its own fix.
 - **Re-read rule:** after every host commit and push, re-read this guide
 - **Plan path:** `docs/plans/lifecycle-repairs-2.46.0.md`
 - **Learnings path:** `docs/elves/learnings-lifecycle-repairs-2.46.0.md`
@@ -51,18 +52,18 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 
 | Batch | Status | Close commit | Reviewers | Verdict |
 |---|---|---|---|---|
-| B1 | pending | | | |
-| B2 | pending | | | |
-| B3 | pending | | | |
-| B4 | pending | | | |
+| B1 | reviewed | `3852e7a` | Neon, Carbon | APPROVE, APPROVE |
+| B2 | in progress | | | |
+| B3 | reviewed | `5bd99d5` | Neon, Carbon | APPROVE, APPROVE |
+| B4 | in progress | | | |
 | B5 | pending | | | |
-| B6 | pending | | | |
-| B8 | pending | | | |
+| B6 | revising | `07a9164` | Neon, Carbon | CHANGES REQUIRED, CHANGES REQUIRED |
+| B8 | in progress | | | |
 | B7 | pending | | | |
 
 ## Deferred Hygiene
 
-- none yet
+- B3: use `.expanduser().resolve()` on the recorded worktree in `run_gate` (Neon advisory).
 
 ## Decisions Made
 

@@ -5,55 +5,55 @@
    "acceptance": [
     {
      "criterion": "A copy of a ledger with a hot rollback journal returns its pre-crash state from `status()` instead of `OperationalError` (item 1, criterion T5 and its control), with the SQLite version recorded.",
-     "evidence": "",
+     "evidence": "tests/test_team_lanes.py test_hot_rollback_journal_copy_reads_its_pre_crash_state at 3852e7a, SQLite 3.54.1 (fails on 9e9f5bb); Neon and Carbon APPROVE.",
      "id": "B1-A1",
-     "met": false
+     "met": true
     },
     {
      "criterion": "After a refused linked `team-lanes init`, `status()` reports `team_lanes_state_missing` and a later `init` of the same path succeeds; a damaged non-empty database still reports an error (item 2, criterion C2).",
-     "evidence": "",
+     "evidence": "test_refused_linked_init_leaves_a_path_that_init_can_reuse at 3852e7a; Neon and Carbon APPROVE.",
      "id": "B1-A2",
-     "met": false
+     "met": true
     },
     {
      "criterion": "With the exact reserved merge at HEAD, `reconcile --outcome integrated` succeeds when the writer worktree is removed, dirty, or switched; with HEAD still at the reservation's `driver_head`, `reconcile --outcome not-applied` succeeds in the same three cases (item 3, criteria C1a, C1b, C1c).",
-     "evidence": "",
+     "evidence": "test_reconcile_proves_the_result_without_the_writer_worktree (6 subtests) at 3852e7a; Neon and Carbon APPROVE.",
      "id": "B1-A3",
-     "met": false
+     "met": true
     },
     {
      "criterion": "`references/parallelves.md` says to keep the writer worktree unchanged until `status` shows the lane `integrated`, and says the driver may then remove it (item 4).",
-     "evidence": "",
+     "evidence": "references/parallelves.md:185-186 at 3852e7a; Neon and Carbon APPROVE.",
      "id": "B1-A4",
-     "met": false
+     "met": true
     },
     {
      "criterion": "Repeating `complete` (same worker and `--result-head`), `fail`, `cancel`, or `abandon` on a lane or ledger already in the requested state returns ok with no state change and keeps the original result and reason; `cancel` on a `failed` lane still writes; a mutation reports success even when a second transaction would fail (item 7, criterion C11, one test with a subtest per verb).",
-     "evidence": "",
+     "evidence": "test_resent_terminal_request_returns_the_committed_state (subtest per verb) and the reason assert in test_failed_lane_requires_explicit_resolution_before_readiness at 3852e7a; Neon and Carbon APPROVE.",
      "id": "B1-A5",
-     "met": false
+     "met": true
     },
     {
      "criterion": "`readiness_check` reports storage errors as `team_lanes_storage_failed`, checked through `elves_landing_check` (item 7).",
-     "evidence": "",
+     "evidence": "test_landing_check_reports_an_unreadable_lane_ledger through elves_landing_check.run_checks at 3852e7a; Neon and Carbon APPROVE.",
      "id": "B1-A6",
-     "met": false
+     "met": true
     },
     {
      "criterion": "`register` refuses a new lane whose own `depends_on` names a cancelled or failed lane, with its own code; existing dependants still get the cancellation diagnosis at `start` (item 9, criterion C3).",
-     "evidence": "",
+     "evidence": "test_register_refuses_a_new_dependency_on_a_closed_lane (team_lanes_dependency_closed) at 3852e7a; Neon and Carbon APPROVE.",
      "id": "B1-A7",
-     "met": false
+     "met": true
     },
     {
      "criterion": "The existing team-lane tests still pass, including the pinned refusal at `tests/test_team_lanes.py:278-286`.",
-     "evidence": "",
+     "evidence": "tests.test_team_lanes and tests.test_elves_landing_check 99 OK at 3852e7a, pinned refusal unchanged; Neon and Carbon APPROVE.",
      "id": "B1-A8",
-     "met": false
+     "met": true
     }
    ],
    "id": "B1",
-   "status": "pending"
+   "status": "complete"
   },
   {
    "acceptance": [
@@ -89,37 +89,37 @@
     }
    ],
    "id": "B2",
-   "status": "pending"
+   "status": "in_progress"
   },
   {
    "acceptance": [
     {
      "criterion": "A gate whose test hangs ends within the bound, reaps the child group, writes a failed gate record, and returns a CLI failure; a gate whose test reads stdin gets end-of-file (item 5, criteria C10a and C10b).",
-     "evidence": "",
+     "evidence": "GateProcessTests.test_hung_test_is_stopped_at_the_timeout_with_a_failed_record and test_test_that_reads_stdin_gets_end_of_file at 5bd99d5; Neon and Carbon APPROVE.",
      "id": "B3-A1",
-     "met": false
+     "met": true
     },
     {
      "criterion": "`_git_rev_parse` runs with closed stdin and a timeout, and `detect_native_grok_goal` runs with closed stdin (item 5).",
-     "evidence": "",
+     "evidence": "Code at implement.py _git_rev_parse and detect_native_grok_goal (closed stdin, timeout) at 5bd99d5, checked by reading; Neon and Carbon APPROVE.",
      "id": "B3-A2",
-     "met": false
+     "met": true
     },
     {
      "criterion": "The gate records the HEAD it tested; if HEAD moved during the gate, or the tip read fails, the gate is not ok. Without `--cwd` it tests the prepared worktree, an explicit `--cwd` wins, and with no preparation it falls back to the repository root. The doc example passes `--cwd` (item 8, criteria C6 and C7).",
-     "evidence": "",
+     "evidence": "RunGateTests.test_gate_is_not_ok_unless_it_knows_the_head_it_tested and test_gate_tests_the_prepared_worktree_unless_cwd_is_given, launch-prompt --cwd example, at 5bd99d5; Neon and Carbon APPROVE.",
      "id": "B3-A3",
-     "met": false
+     "met": true
     },
     {
      "criterion": "SIGTERM or SIGINT to the gate leaves no live test child and no `elves-impl-*` directory, and a SIGTERM ends the gate by SIGTERM (item 19, criterion L2 extended), with redaction and the existing failure record preserved.",
-     "evidence": "",
+     "evidence": "GateProcessTests.test_signal_stops_the_test_group_and_removes_temp_dirs (SIGTERM and SIGINT) at 5bd99d5; Neon and Carbon APPROVE.",
      "id": "B3-A4",
-     "met": false
+     "met": true
     }
    ],
    "id": "B3",
-   "status": "pending"
+   "status": "complete"
   },
   {
    "acceptance": [
@@ -155,7 +155,7 @@
     }
    ],
    "id": "B4",
-   "status": "pending"
+   "status": "in_progress"
   },
   {
    "acceptance": [
@@ -209,7 +209,7 @@
     }
    ],
    "id": "B6",
-   "status": "pending"
+   "status": "revising"
   },
   {
    "acceptance": [
@@ -251,7 +251,7 @@
     }
    ],
    "id": "B8",
-   "status": "pending"
+   "status": "in_progress"
   }
  ],
  "branch": "feat/lifecycle-repairs-2.46.0",
