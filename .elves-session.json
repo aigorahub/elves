@@ -1,0 +1,286 @@
+{
+  "base_ref": "origin/main",
+  "batches": [
+    {
+      "acceptance": [
+        {
+          "criterion": "With a hot rollback journal, `status()` returns the pre-crash state instead of `OperationalError` (item 1, criterion T5 and its control).",
+          "evidence": "",
+          "id": "B1-A1",
+          "met": false
+        },
+        {
+          "criterion": "After a refused linked `team-lanes init`, `status()` reports `team_lanes_state_missing` and an unlinked `init` succeeds (item 2, criterion C2).",
+          "evidence": "",
+          "id": "B1-A2",
+          "met": false
+        },
+        {
+          "criterion": "With the exact reserved merge at HEAD, `reconcile --outcome integrated` succeeds when the writer worktree is removed, dirty, or switched (item 3, criteria C1a, C1b, C1c).",
+          "evidence": "",
+          "id": "B1-A3",
+          "met": false
+        },
+        {
+          "criterion": "`references/parallelves.md` says to keep the writer worktree unchanged until `status` shows the lane `integrated` (item 4).",
+          "evidence": "",
+          "id": "B1-A4",
+          "met": false
+        },
+        {
+          "criterion": "Repeating `complete`, `fail`, `cancel`, or `abandon` with the same inputs returns ok with no write, and `readiness_check` maps storage errors to `team_lanes_storage_failed` (item 7, criterion C11 and the same shape for the other verbs).",
+          "evidence": "",
+          "id": "B1-A5",
+          "met": false
+        },
+        {
+          "criterion": "`register` refuses a dependency on a cancelled or failed lane with its own code (item 9, criterion C3).",
+          "evidence": "",
+          "id": "B1-A6",
+          "met": false
+        },
+        {
+          "criterion": "The existing team-lane tests still pass, including the pinned refusal at `tests/test_team_lanes.py:278-286`.",
+          "evidence": "",
+          "id": "B1-A7",
+          "met": false
+        }
+      ],
+      "id": "B1",
+      "status": "pending"
+    },
+    {
+      "acceptance": [
+        {
+          "criterion": "`reconcile --outcome integrated --merged-head M` records `merged_head = M` and `readiness_check` passes at HEAD, when M has the reserved parents and tree, is on HEAD's first-parent chain, and no owned path changed after M (item 13).",
+          "evidence": "",
+          "id": "B2-A1",
+          "met": false
+        },
+        {
+          "criterion": "The flag refuses a commit off the first-parent chain, wrong parents or tree, and a later owned-path edit; without the flag the pinned refusal stays (item 13).",
+          "evidence": "",
+          "id": "B2-A2",
+          "met": false
+        },
+        {
+          "criterion": "After a lane is cancelled, a new lane with the same surfaces on a fresh worktree, branch, and session registers as pending, including when another lane depended on the cancelled one (item 16, criterion T2 and its guard).",
+          "evidence": "",
+          "id": "B2-A3",
+          "met": false
+        },
+        {
+          "criterion": "A dependency on a cancelled lane gets a message that names the cancellation, and `references/parallelves.md` states the replacement rule (item 16).",
+          "evidence": "",
+          "id": "B2-A4",
+          "met": false
+        }
+      ],
+      "id": "B2",
+      "status": "pending"
+    },
+    {
+      "acceptance": [
+        {
+          "criterion": "A gate whose test hangs returns `ok: false` within the bound, and a gate whose test reads stdin gets end-of-file (item 5, criteria C10a and C10b).",
+          "evidence": "",
+          "id": "B3-A1",
+          "met": false
+        },
+        {
+          "criterion": "`_git_rev_parse` and `detect_native_grok_goal` run with closed stdin, and `_git_rev_parse` has a timeout (item 5).",
+          "evidence": "",
+          "id": "B3-A2",
+          "met": false
+        },
+        {
+          "criterion": "The gate records the HEAD it tested and reports not ok if HEAD moved during the gate; without `--cwd` it tests the prepared worktree, and the doc example passes `--cwd` (item 8, criteria C6 and C7).",
+          "evidence": "",
+          "id": "B3-A3",
+          "met": false
+        },
+        {
+          "criterion": "SIGTERM to the gate leaves no live test child and no `elves-impl-*` directory, and the gate exits by SIGTERM (item 19, criterion L2 extended).",
+          "evidence": "",
+          "id": "B3-A4",
+          "met": false
+        }
+      ],
+      "id": "B3",
+      "status": "pending"
+    },
+    {
+      "acceptance": [
+        {
+          "criterion": "`--exec`, `exec_process`, the dead bounded-exec code, `humanize_grok_failure`, and their mock-only tests are gone; `implement launch --exec` is refused and leaves `state.json` unchanged (item 17).",
+          "evidence": "",
+          "id": "B4-A1",
+          "met": false
+        },
+        {
+          "criterion": "The `--exec` and `error_human` doc lines are removed from the three references (item 12 part).",
+          "evidence": "",
+          "id": "B4-A2",
+          "met": false
+        },
+        {
+          "criterion": "Legacy `prepare_implement` and `launch_payload` refuse `omp-cli` with a hint to the omp full-run or native-worker route, and full-run omp tests still pass (item 18).",
+          "evidence": "",
+          "id": "B4-A3",
+          "met": false
+        },
+        {
+          "criterion": "A bare `implement prepare` rerun for the same session keeps the recorded worktree and route, including through the CLI; a new session clears `last_batch` and `last_packet` and is not bound to the old worktree (item 15, criteria L5, the L5 guard, C8, C9).",
+          "evidence": "",
+          "id": "B4-A4",
+          "met": false
+        }
+      ],
+      "id": "B4",
+      "status": "pending"
+    },
+    {
+      "acceptance": [
+        {
+          "criterion": "The separate-clone recipe forks from the exact completed trunk-batch tip after a fetch, and says to check the lane start (item 6).",
+          "evidence": "",
+          "id": "B5-A1",
+          "met": false
+        },
+        {
+          "criterion": "A `B0` trunk dependency is accepted; with a trunk list, a batch in two lanes or in a lane and the trunk is refused and a `B<n>` dependency resolves against the trunk; without a trunk list the pinned behavior holds (item 10, criteria C4, C5a, C5b).",
+          "evidence": "",
+          "id": "B5-A2",
+          "met": false
+        },
+        {
+          "criterion": "`LaneSupervisor`, `LaneRuntimeState`, `validate_lane_staging`, and the `supervisor` and `staging_ok` keys are gone, with their SKILL.md and AGENTS.md mentions, and the public API snapshot gate passes (item 11).",
+          "evidence": "",
+          "id": "B5-A3",
+          "met": false
+        },
+        {
+          "criterion": "The docs record where the driver keeps lane dispositions and the cross-lane review, document `--risk <highest batch risk>`, state that registered lanes integrate only through `team-lanes integrate`, add the legacy cancel paragraph, and say `status()[\"ready\"]` checks the ledger only (items 11 and 12).",
+          "evidence": "",
+          "id": "B5-A4",
+          "met": false
+        }
+      ],
+      "id": "B5",
+      "status": "pending"
+    },
+    {
+      "acceptance": [
+        {
+          "criterion": "A sibling push to origin during a full run produces a re-baseline wake that blocks readiness, and an explicit driver re-baseline of that exact delta clears it (criterion P1).",
+          "evidence": "",
+          "id": "B6-A1",
+          "met": false
+        },
+        {
+          "criterion": "An unreachable origin defers the audit, keeps the run status, and blocks readiness until one audit succeeds (criterion F1 unreachable origin).",
+          "evidence": "",
+          "id": "B6-A2",
+          "met": false
+        },
+        {
+          "criterion": "A push to origin after `complete` keeps the run `complete`.",
+          "evidence": "",
+          "id": "B6-A3",
+          "met": false
+        },
+        {
+          "criterion": "`refs/stash` and `refs/remotes/origin/*` movement no longer fails the run; local tag, notes, replace, and protected-branch creation still fails (`tests/test_full_run_supervisor.py:7587-7604` and `7631-7676` unchanged).",
+          "evidence": "",
+          "id": "B6-A4",
+          "met": false
+        },
+        {
+          "criterion": "`tests/test_full_run_supervisor.py:7678-7706` expects the wake instead of a sticky failure, and the docs describe the re-baseline.",
+          "evidence": "",
+          "id": "B6-A5",
+          "met": false
+        }
+      ],
+      "id": "B6",
+      "status": "pending"
+    },
+    {
+      "acceptance": [
+        {
+          "criterion": "Version strings read 2.46.0 everywhere the release gate checks, and `CHANGELOG.md` describes every behavior change and removal.",
+          "evidence": "",
+          "id": "B7-A1",
+          "met": false
+        },
+        {
+          "criterion": "`python3 scripts/verify_repo.py --ci --base-ref origin/main` is green at the final tip.",
+          "evidence": "",
+          "id": "B7-A2",
+          "met": false
+        }
+      ],
+      "id": "B7",
+      "status": "pending"
+    }
+  ],
+  "branch": "feat/lifecycle-repairs-2.46.0",
+  "cobbler": {
+    "default_for_session": true
+  },
+  "continuation_guard": {
+    "reason": "staging; plan review pending",
+    "stop_allowed": true
+  },
+  "delegation_scope": "all",
+  "driver_merge_authorized": false,
+  "e2e_mode": "chat-to-work",
+  "execution_log_path": "docs/elves/execution-log-lifecycle-repairs-2.46.0.md",
+  "git_mode": "branch_progress",
+  "implementation_lane": "fast",
+  "landing_outcome": "landable_pr",
+  "learnings_path": "docs/elves/learnings-lifecycle-repairs-2.46.0.md",
+  "master_acceptance": [
+    {
+      "criterion": "Every action-list item 1 to 19 is done with its criterion, or recorded as impossible with a reason and a proposed alternative.",
+      "evidence": "",
+      "id": "M-A1",
+      "met": false
+    },
+    {
+      "criterion": "`python3 scripts/verify_repo.py --ci --base-ref origin/main` is green at the final tip.",
+      "evidence": "",
+      "id": "M-A2",
+      "met": false
+    },
+    {
+      "criterion": "Two independent reviewers who did not write the batch approve each batch, and a final review by Codex, Neon, and Carbon of the cumulative diff has no blocking finding.",
+      "evidence": "",
+      "id": "M-A3",
+      "met": false
+    },
+    {
+      "criterion": "The result is a landable PR that is not merged.",
+      "evidence": "",
+      "id": "M-A4",
+      "met": false
+    }
+  ],
+  "message_board": "/Users/john/aigora/dev/elves/.git/elves/runtime/board/run-lifecycle_repairs_2_46_0-8681d5bc5b20c0f0/message-board.jsonl",
+  "notes": {
+    "merge_policy": "John merges; never merge without his explicit approval in the current session"
+  },
+  "plan_path": "docs/plans/lifecycle-repairs-2.46.0.md",
+  "risk_posture": "high",
+  "run_id": "lifecycle-repairs-2.46.0-20261128",
+  "schema_version": 1,
+  "session_id": "lifecycle-repairs-2.46.0-stage-1",
+  "start_head": "9e9f5bb27a8032839e2592383b3586b65910a3db",
+  "status": "staging",
+  "survival_guide_path": "docs/elves/survival-guide-lifecycle-repairs-2.46.0.md",
+  "trust_mode": "trusted",
+  "work_driver": "native-claude-session-t4nf",
+  "worker_merge_authority": false,
+  "worker_packet_path": "docs/elves/worker-packet-lifecycle-repairs-2.46.0.md",
+  "worktree_path": "/Users/john/aigora/dev/elves-lifecycle-repairs-2-46-0"
+}

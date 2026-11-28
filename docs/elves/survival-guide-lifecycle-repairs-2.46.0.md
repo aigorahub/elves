@@ -1,0 +1,68 @@
+# READ THIS FILE FIRST AFTER ANY COMPACTION OR RESTART
+
+> Survival guide for the lifecycle repairs run (Elves 2.46.0). Trust this file over chat memory.
+
+## Mission
+
+Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the dead surfaces John chose to delete. Deliver a landable PR for 2.46.0.
+
+## Run Control
+
+- **Run mode:** finite
+- **Stop policy:** Master Acceptance met, or John stops the run, or a hard blocker
+- **User intent:** plan and stage an Elves run, get feedback from all agents, revise, then manage the run; the Opus xhigh Claude agent does the work with many subagents; Codex, Neon, and Carbon review; no silly limits or neurotic code
+- **Workspace ownership:** dedicated worktree from `./scripts/preflight.sh --create-worktree feat/lifecycle-repairs-2.46.0 --base origin/main`, path `/Users/john/aigora/dev/elves-lifecycle-repairs-2-46-0`
+- **Branch tip at start (collision tripwire):** `9e9f5bb27a8032839e2592383b3586b65910a3db`
+- **Merge policy:** John merges. Never merge without his explicit approval in the current session.
+- **Final-response policy:** allowed when staged, when blocked, or when the finite run completes
+- **Coordination mode:** Cobbler-first
+- **E2E mode:** chat-to-work
+- **Work driver:** separate Claude Code session t4nf (Opus 5.5 xhigh), John's explicit route choice, with native subagents
+- **Implementation lane:** fast
+- **Delegation scope:** all batches
+- **Git mode:** branch_progress (worker may commit and push this feature branch only)
+- **Worker packet:** `docs/elves/worker-packet-lifecycle-repairs-2.46.0.md` (also `worker_packet_path`)
+- **Handoff validation:** v2.8 advisory path
+- **Driver:** Opus 5.5 high t4ny, manages the run, owns run docs, PR, review routing, and verdicts
+- **Driver review policy:** each batch reviewed by two read-only reviewers who did not write it; delta review of each fix by the reviewer whose finding it answers; final cumulative review by Codex t4nz, Neon t4p0, and Carbon t4p1
+- **Reviewer quota note:** Sol (Codex) had 8% weekly left at staging; assign it B6 and the final review; use the Lantern reset helper per its rules if it stops at a limit
+- **Saved Codex usage resets:** Lantern space `sp2cd705ecfaadf1816fb86047b17c01fa`, registered lead terminal t4ny, standard team; helper `/Users/john/aigora/dev/herdr-lantern/bin/codex_resets.py`
+- **Risk posture:** high (B6 touches protected-ref safety)
+- **Trust mode:** trusted
+- **Landing outcome:** landable_pr
+- **Driver merge authorized:** no
+- **Worker merge authority:** false
+- **Re-read rule:** after every host commit and push, re-read this guide
+- **Plan path:** `docs/plans/lifecycle-repairs-2.46.0.md`
+- **Learnings path:** `docs/elves/learnings-lifecycle-repairs-2.46.0.md`
+- **Execution log:** `docs/elves/execution-log-lifecycle-repairs-2.46.0.md`
+- **Board:** `/Users/john/aigora/dev/elves/.git/elves/runtime/board/run-lifecycle_repairs_2_46_0-8681d5bc5b20c0f0/message-board.jsonl`
+
+## Stop Gate
+
+- **Stop allowed right now:** yes (staging; plan review pending)
+- **continuation_guard.stop_allowed:** true
+
+## Current State
+
+- Phase: staging. Plan drafted. Next: plan feedback from t4nf, t4nz, t4p0, t4p1; revise; launch.
+
+## Batch Status
+
+| Batch | Status | Close commit | Reviewers | Verdict |
+|---|---|---|---|---|
+| B1 | pending | | | |
+| B2 | pending | | | |
+| B3 | pending | | | |
+| B4 | pending | | | |
+| B5 | pending | | | |
+| B6 | pending | | | |
+| B7 | pending | | | |
+
+## Deferred Hygiene
+
+- none yet
+
+## Decisions Made
+
+- Decisions D1 to D7 follow Neon's advice, adopted by John (see the plan's source line).
