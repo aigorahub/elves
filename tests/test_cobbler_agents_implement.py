@@ -669,6 +669,9 @@ class LaunchAndResumeTests(unittest.TestCase):
                 first = root / "b1.md"
                 first.write_text("b1\n", encoding="utf-8")
                 launch_payload(root, packet=first, batch=1)
+                saved = json.loads(state_path(root).read_text(encoding="utf-8"))
+                created_at = saved["created_at"] = "2000-01-01T00:00:00+00:00"
+                state_path(root).write_text(json.dumps(saved), encoding="utf-8")
                 prepare_implement(root, **rerun)
                 saved = json.loads(state_path(root).read_text(encoding="utf-8"))
                 self.assertEqual(
@@ -680,6 +683,22 @@ class LaunchAndResumeTests(unittest.TestCase):
                 argv = launch_payload(root, packet=second, batch=2)["argv"]
                 expected = lane_worktree if same_session else root
                 self.assertEqual(argv[argv.index("--cwd") + 1], str(expected.resolve()))
+                saved = json.loads(state_path(root).read_text(encoding="utf-8"))
+                self.assertEqual(saved["created_at"] == created_at, same_session)
+
+        with self.subTest("session id reported after the first prepare"), tempfile.TemporaryDirectory() as tmp:
+            # OpenCode reports its session id only after the first turn.
+            root = Path(tmp) / "repo"
+            lane_worktree = Path(tmp) / "lane"
+            root.mkdir()
+            lane_worktree.mkdir()
+            prepare_implement(root, adapter="opencode-cli", worktree=lane_worktree)
+            prepare_implement(root, session_id="ses_1")
+            saved = json.loads(state_path(root).read_text(encoding="utf-8"))
+            self.assertEqual(
+                (saved["adapter"], saved["session_id"], saved["worktree"]),
+                ("opencode-cli", "ses_1", str(lane_worktree.resolve())),
+            )
 
     def test_launch_refuses_saved_omp_state_before_probe_or_write(self) -> None:
         # B4-A3: a state that an older prepare saved with omp-cli.

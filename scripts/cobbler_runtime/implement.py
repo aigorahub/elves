@@ -384,7 +384,7 @@ def prepare_implement(
         session_id=(requested_sid or recorded_sid) if prior else requested_sid,
         executable=exe_value,
         subagents=True,
-        created_at=existing.created_at if existing and existing.created_at else now,
+        created_at=prior.created_at if prior and prior.created_at else now,
         updated_at=now,
         last_batch=prior.last_batch if prior else None,
         last_packet=prior.last_packet if prior else None,
