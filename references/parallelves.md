@@ -182,6 +182,8 @@ checks the live store, exact Git head, integrated ancestry, contributor retentio
 and terminal dispositions. After integration, these checks use the recorded
 commits in the driver checkout. The writer worktree can be removed or reused.
 Before integration, its worktree must still match the registered result.
+Keep the writer worktree unchanged until `status` shows the lane `integrated`.
+The driver may then remove it.
 Without `--session`, the store remains a standalone
 instrument and does not attest canonical run readiness. Use linked mode for an
 Elves team run.
