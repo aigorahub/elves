@@ -349,6 +349,9 @@ class LaneStore:
     def _dependencies(state: dict[str, Any], lane: dict[str, Any], head: str) -> None:
         for dependency in lane["depends_on"]:
             dep = state["lanes"][dependency]
+            _require(dep["status"] not in {"cancelled", "failed"}, "dependency_unmet",
+                     f"Lane {dependency} is {dep['status']} and can never integrate, so lane {lane['id']} "
+                     "can never start. Cancel this lane and register a replacement with new dependencies.")
             _require(dep["status"] == "integrated" and
                      _ancestor(lane["worktree"], dep["integration"]["merged_head"], head),
                      "dependency_unmet", f"Lane {dependency} must be integrated in the lane base first.")
@@ -497,8 +500,11 @@ class LaneStore:
         _git(worktree, "merge", "--no-ff", "--no-edit", reservation["lane_head"])
         return self.reconcile(actor=actor, lane_id=lane_id, outcome="integrated")
 
-    def reconcile(self, *, actor: dict[str, str], lane_id: str, outcome: str) -> dict[str, Any]:
+    def reconcile(self, *, actor: dict[str, str], lane_id: str, outcome: str,
+                  merged_head: str | None = None) -> dict[str, Any]:
         _require(outcome in {"integrated", "not-applied"}, "outcome_invalid", "Choose integrated or not-applied.")
+        _require(merged_head is None or outcome == "integrated", "outcome_invalid",
+                 "A merged head applies only to the integrated outcome.")
         with self._transaction() as (db, state):
             self._driver(state, actor)
             lane = self._lane(state, lane_id)
@@ -513,13 +519,23 @@ class LaneStore:
                          "The driver changed. Do not retry this integration.")
                 lane.update(status="completed", integration=None)
             else:
-                parents = _git(driver["worktree"], "show", "-s", "--format=%P", current["head"]).split()
-                tree = _git(driver["worktree"], "rev-parse", f"{current['head']}^{{tree}}")
+                merge = current["head"]
+                if merged_head is not None:
+                    merge = _git(driver["worktree"], "rev-parse", "--verify", "--end-of-options",
+                                 merged_head + "^{commit}")
+                    # The reserved merge was made on the driver branch, so the
+                    # branch must pass through it. A merge that HEAD reaches only
+                    # through a second parent was made on another branch.
+                    _require(merge in _git(driver["worktree"], "rev-list", "--first-parent",
+                                           f"{reservation['driver_head']}..{current['head']}").splitlines(),
+                             "reconcile_ambiguous", "The named merge is not on the driver branch's first-parent history.")
+                parents = _git(driver["worktree"], "show", "-s", "--format=%P", merge).split()
+                tree = _git(driver["worktree"], "rev-parse", f"{merge}^{{tree}}")
                 _require(parents == [reservation["driver_head"], reservation["lane_head"]] and
                          tree == reservation["expected_tree"], "reconcile_ambiguous",
                          "The integration does not match the reserved parents and tree.")
                 lane["status"] = "integrated"
-                reservation["merged_head"] = current["head"]
+                reservation["merged_head"] = merge
             self._save(db, state)
             return self._status_payload(state)
 
@@ -613,7 +629,8 @@ def _command(args: argparse.Namespace) -> int:
             elif action in {"fail", "cancel"}:
                 result = store.stop(actor=actor, lane_id=args.lane, reason=args.reason, cancelled=action == "cancel")
             elif action == "reconcile":
-                result = store.reconcile(actor=actor, lane_id=args.lane, outcome=args.outcome)
+                result = store.reconcile(actor=actor, lane_id=args.lane, outcome=args.outcome,
+                                         merged_head=args.merged_head)
             elif action == "abandon":
                 result = store.abandon(actor=actor, reason=args.reason)
             else:
@@ -663,3 +680,4 @@ def add_parser(subparsers: Any) -> None:
             command.add_argument("--reason", required=True)
         elif action == "reconcile":
             command.add_argument("--outcome", required=True, choices=("integrated", "not-applied"))
+            command.add_argument("--merged-head", help="The reserved merge commit when the driver committed after it")

@@ -170,11 +170,18 @@ Use `reconcile --lane L1 --outcome integrated` only when the exact merge parents
 and result tree prove completion. `--outcome not-applied` requires proof that the
 reservation made no Git change. Ambiguous results stay blocked for inspection.
 
+If the driver committed after the reserved merge, inspect the driver history.
+When the exact reserved merge is on the first-parent history of the driver branch,
+pass it with `reconcile --lane L1 --outcome integrated --merged-head SHA`. The
+store checks that this merge has the reserved driver and lane commits as parents
+and the reserved merge tree. Never rewrite the driver branch to reconcile a lane.
+
 `status` reads durable state after restart. Pending, running, completed, and
 integrating lanes are not terminal. A failed lane blocks readiness until the
 driver resolves it. `cancel --lane L1 --reason TEXT` records a disposition only.
 Stop the exact worker through its existing adapter first. Cancellation never
-removes a contributor from the review exclusion ledger.
+removes a contributor from the review exclusion ledger. A cancelled lane releases
+its owned surfaces to a replacement lane on a fresh worktree, branch, and session.
 
 A linked session records `team_lanes` with the state path and run ID. Registration
 records writer contributors before committing its lane record. Final readiness

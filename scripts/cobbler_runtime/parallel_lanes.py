@@ -354,6 +354,10 @@ def validate_lane_partition(lanes: Sequence[Mapping[str, Any]]) -> list[Validati
     # case-sensitive filesystem would distinguish the two paths.
     for i, left in enumerate(lanes):
         for right in lanes[i + 1:]:
+            # A cancelled team lane can never integrate, so a replacement lane
+            # may own its surfaces. Plan lanes carry no status.
+            if "cancelled" in (left.get("status"), right.get("status")):
+                continue
             for left_surface in left.get("owned_surfaces", []):
                 left_norm = _normalized_surface(str(left_surface)).casefold()
                 for right_surface in right.get("owned_surfaces", []):
