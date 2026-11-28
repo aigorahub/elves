@@ -169,6 +169,47 @@ class WriterLanesTests(unittest.TestCase):
         self.assertIssue("team_lanes_dependency_unmet", self.store.start,
                          actor=self.actor, lane_id="L3", worker=dependant)
 
+    def test_cancelled_lane_releases_its_surfaces_to_a_fresh_replacement(self):
+        self.register("L1", owns=["src/"])
+        self.register("L2", owns=["docs/"], deps=["L1"])
+        self.store.stop(actor=self.actor, lane_id="L1", reason="Writer died", cancelled=True)
+        old = self.root / "L1"
+        self.git(old, "switch", "-q", "-c", "writer/moved")
+        self.git(self.repo, "worktree", "add", "-q", str(self.root / "R1"), "writer/L1")
+        self.git(self.repo, "worktree", "add", "-q", "-b", "writer/R2", str(self.root / "R2"))
+        reuse = {"worktree": (old, "writer/moved", "writer-new"),
+                 "branch": (self.root / "R1", "writer/L1", "writer-new"),
+                 "session": (self.root / "R2", "writer/R2", "writer-L1")}
+        for reused, (worktree, branch, session) in reuse.items():
+            with self.subTest(reused=reused):
+                self.assertIssue("team_lanes_identity_reused", self.store.register, actor=self.actor,
+                                 lane_id="L9", worktree=worktree, branch=branch,
+                                 worker=dict(self.worker, session=session), owns=["free/"])
+        self.register("L3", owns=["src/"])
+        self.assertEqual(self.store.status()["pending"], ["L2", "L3"])
+        with self.assertRaises(ValidationIssue) as caught:
+            self.register("L4", owns=["src/nested/"])
+        self.assertEqual(caught.exception.code, "parallel_lanes_surface_overlap")
+
+    def test_dependant_of_a_cancelled_lane_is_replaced_and_starts_after_the_replacement(self):
+        self.register("L1", owns=["src/"])
+        _, blocked = self.register("L2", owns=["docs/"], deps=["L1"])
+        self.store.stop(actor=self.actor, lane_id="L1", reason="Writer died", cancelled=True)
+        with self.assertRaises(ValidationIssue) as caught:
+            self.store.start(actor=self.actor, lane_id="L2", worker=blocked)
+        self.assertEqual(caught.exception.code, "team_lanes_dependency_unmet")
+        self.assertIn("L1 is cancelled", caught.exception.message)
+        self.store.stop(actor=self.actor, lane_id="L2", reason="Its dependency was cancelled", cancelled=True)
+        path, worker = self.register("L3", owns=["src/"])
+        replacement, replacement_worker = self.register("L4", owns=["docs/"], deps=["L3"])
+        self.store.start(actor=self.actor, lane_id="L3", worker=worker)
+        head = self.commit(path, "src/work.txt", "replacement\n")
+        self.store.complete(actor=self.actor, lane_id="L3", worker=worker, result_head=head)
+        self.store.integrate(actor=self.actor, lane_id="L3")
+        self.git(replacement, "merge", "-q", "--ff-only", "feature/team")
+        state = self.store.start(actor=self.actor, lane_id="L4", worker=replacement_worker)
+        self.assertEqual(state["running"], ["L4"])
+
     def test_sequential_dependencies_require_integrated_base(self):
         self.completed()
         path, worker = self.register("L2", deps=["L1"])
@@ -327,6 +368,49 @@ class WriterLanesTests(unittest.TestCase):
                 changes[change](path)
                 state = self.store.reconcile(actor=self.actor, lane_id=lid, outcome=outcome)
                 self.assertEqual(state["lanes"][lid]["status"], expected[outcome])
+
+    def test_cli_reconcile_names_the_reserved_merge_after_the_driver_commits_again(self):
+        self.link_session()
+        _, _, head = self.completed()
+        self.reserve()
+        self.git(self.repo, "merge", "--no-ff", "--no-edit", head)
+        merge = self.git(self.repo, "rev-parse", "HEAD")
+        # A later driver edit to a lane path is normal after integration.
+        tip = self.commit(self.repo, "L1/driver.txt", "later\n")
+        parser = argparse.ArgumentParser()
+        tl.add_parser(parser.add_subparsers())
+        args = parser.parse_args(["team-lanes", "reconcile", "--state", str(self.path),
+                                  "--actor-session", self.actor["session"], "--actor-kind", self.actor["kind"],
+                                  "--actor-model", self.actor["model"], "--lane", "L1",
+                                  "--outcome", "integrated", "--merged-head", merge])
+        output = io.StringIO()
+        with redirect_stdout(output):
+            code = args.func(args)
+        self.assertEqual(code, 0, output.getvalue())
+        lane = json.loads(output.getvalue())["result"]["lanes"]["L1"]
+        self.assertEqual((lane["status"], lane["integration"]["merged_head"]), ("integrated", merge))
+        tl.readiness_check(json.loads(self.session_path.read_text()), tip)
+
+    def test_merged_head_must_be_the_reserved_merge_on_the_driver_branch(self):
+        self.completed()
+        self.reserve()
+        reservation = self.store.status()["lanes"]["L1"]["integration"]
+        driver, lane, tree = (reservation[key] for key in ("driver_head", "lane_head", "expected_tree"))
+
+        def commit(tree, *parents):
+            return self.git(self.repo, "commit-tree", "-m", "Candidate",
+                            *(arg for parent in parents for arg in ("-p", parent)), tree)
+
+        other_tree = commit(self.git(self.repo, "rev-parse", driver + "^{tree}"), driver, lane)
+        other_parents = commit(tree, other_tree)
+        second_parent_only = commit(tree, driver, lane)
+        self.git(self.repo, "merge", "-q", "--ff-only", commit(tree, other_parents, second_parent_only))
+        for name, candidate in (("other tree", other_tree), ("other parents", other_parents),
+                                ("second parent only", second_parent_only)):
+            with self.subTest(candidate=name):
+                self.assertIssue("team_lanes_reconcile_ambiguous", self.store.reconcile, actor=self.actor,
+                                 lane_id="L1", outcome="integrated", merged_head=candidate)
+        self.assertEqual(self.store.status()["integrating"], ["L1"])
 
     def test_driver_required_for_state_mutations(self):
         self.completed()
