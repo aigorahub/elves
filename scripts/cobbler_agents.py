@@ -146,6 +146,7 @@ from cobbler_runtime.review_routes import (  # noqa: E402
 )
 from cobbler_runtime.sessions import SessionRegistry  # noqa: E402
 from cobbler_runtime.implement import (  # noqa: E402
+    GATE_TIMEOUT_SECONDS,
     launch_payload,
     prepare_implement,
     resume_batch_payload,
@@ -216,6 +217,14 @@ def _nonnegative_batch_arg(value: str) -> int:
             "batch must be B0, B1+, or an unambiguous non-negative integer"
         )
     return batch
+
+
+def _positive_seconds_arg(value: str) -> float:
+    seconds = float(value)
+    # `not seconds > 0` also refuses nan.
+    if not seconds > 0:
+        raise argparse.ArgumentTypeError("must be a positive number of seconds")
+    return seconds
 
 
 WORKER_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024
@@ -2596,6 +2605,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 batch=int(args.batch),
                 focused=bool(args.focused),
                 cwd=args.cwd,
+                timeout_seconds=args.timeout_seconds,
             )
             if args.json:
                 return _emit_json(payload, exit_code=0 if payload.get("ok") else 1)
@@ -4015,7 +4025,19 @@ def build_parser() -> argparse.ArgumentParser:
     i_gate.add_argument(
         "--cwd",
         default=None,
-        help="CWD for test run (default: repo root)",
+        help=(
+            "CWD for test run (default: the worktree recorded by implement "
+            "prepare, else the repo root)"
+        ),
+    )
+    i_gate.add_argument(
+        "--timeout-seconds",
+        type=_positive_seconds_arg,
+        default=GATE_TIMEOUT_SECONDS,
+        help=(
+            "Stop the test run after this many seconds and record a failed "
+            f"gate (default: {GATE_TIMEOUT_SECONDS})"
+        ),
     )
     i_gate.set_defaults(func=cmd_implement)
 

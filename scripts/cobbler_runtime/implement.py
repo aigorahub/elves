@@ -18,13 +18,15 @@ import selectors
 import signal
 import subprocess
 import sys
+import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterator, Mapping
 
 from .acceptance import normalize_batch_id
 from .adapters import reject_fugu_implementation_route
@@ -1395,6 +1397,7 @@ def detect_native_grok_goal(
                 }
                 proc = subprocess.run(
                     [resolved, "--help"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=8,
@@ -2289,6 +2292,12 @@ def resume_batch_payload(
     return payload
 
 
+# SKILL.md:926-927 requires closed stdin and an explicit timeout for gate helper
+# subprocesses. A local HEAD read returns at once unless git is stuck, for example
+# on an unresponsive network filesystem, so a short bound is enough.
+_GIT_REV_PARSE_TIMEOUT_SECONDS = 60.0
+
+
 def _git_rev_parse(
     cwd: Path,
     *,
@@ -2299,11 +2308,13 @@ def _git_rev_parse(
             ["git", "rev-parse", "HEAD"],
             cwd=str(cwd),
             env=dict(env) if env is not None else None,
+            stdin=subprocess.DEVNULL,
             check=False,
             capture_output=True,
             text=True,
+            timeout=_GIT_REV_PARSE_TIMEOUT_SECONDS,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
     if result.returncode != 0:
         return None
@@ -2470,6 +2481,116 @@ def _redact_gate_record_in_place(
     record.update(redacted)
 
 
+# SKILL.md:926-927 requires closed stdin and an explicit timeout for every gate,
+# so an unattended run fails instead of hanging on a stuck test.
+GATE_TIMEOUT_SECONDS = 60 * 60
+# Time a test run gets to exit after SIGTERM before its process group is killed.
+_GATE_TERM_GRACE_SECONDS = 5.0
+# poll() takes its timeout in C int milliseconds (about 24.8 days), so a longer
+# gate bound waits in slices instead of failing with OverflowError.
+_GATE_WAIT_SLICE_SECONDS = 24 * 60 * 60
+
+
+class _GateTerminated(BaseException):
+    """SIGTERM reached the gate while its default action was to end the process."""
+
+
+@contextmanager
+def _gate_sigterm_scope() -> Iterator[None]:
+    """Run the gate's cleanup on SIGTERM, then end the process by SIGTERM."""
+    # Only the main thread may set handlers. A caller's own handler already
+    # turns SIGTERM into an exception that reaches the gate cleanup, and
+    # SIG_IGN means the caller chose to keep running.
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGTERM) is not signal.SIG_DFL
+    ):
+        yield
+        return
+
+    def _on_sigterm(signum: int, frame: object) -> None:
+        # A repeated SIGTERM must not interrupt the cleanup the first one started.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        raise _GateTerminated()
+
+    previous = signal.signal(signal.SIGTERM, _on_sigterm)
+    try:
+        yield
+    except _GateTerminated:
+        # Callers enter this scope outside _managed_implement_env, so its
+        # temporary HOME and TMP are gone before the default action ends the
+        # process with the SIGTERM status the sender expects.
+        signal.signal(signal.SIGTERM, previous)
+        os.kill(os.getpid(), signal.SIGTERM)
+        raise
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+
+
+def _signal_gate_group(pgid: int, signum: int) -> None:
+    try:
+        os.killpg(pgid, signum)
+    except (ProcessLookupError, PermissionError):
+        # ESRCH: the group is gone. Darwin reports EPERM instead when only the
+        # unreaped leader remains.
+        pass
+
+
+def _decoded_output(value: str | bytes | None) -> str:
+    # TimeoutExpired carries raw bytes even when the pipes are in text mode.
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")
+    return value or ""
+
+
+def _stop_gate_child(proc: subprocess.Popen[str]) -> tuple[str, str]:
+    """End the gate child's process group, reap the child, and return its output."""
+    stdout = stderr = ""
+    try:
+        _signal_gate_group(proc.pid, signal.SIGTERM)
+        # communicate() keeps draining the pipes, so a test that writes while
+        # it exits cannot block on a full pipe during the grace period.
+        stdout, stderr = proc.communicate(timeout=_GATE_TERM_GRACE_SECONDS)
+    except subprocess.TimeoutExpired as exc:
+        stdout, stderr = _decoded_output(exc.stdout), _decoded_output(exc.stderr)
+    finally:
+        _signal_gate_group(proc.pid, signal.SIGKILL)
+        # A process that left the group can still hold a pipe open. Closing our
+        # ends keeps the final wait() from depending on it.
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                stream.close()
+        proc.wait()
+    return stdout, stderr
+
+
+def _wait_for_gate_child(
+    proc: subprocess.Popen[str],
+    *,
+    timeout_seconds: float,
+) -> tuple[str, str, bool]:
+    """Return stdout, stderr, and whether the gate bound stopped the child."""
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        while True:
+            remaining = max(0.0, deadline - time.monotonic())
+            try:
+                stdout, stderr = proc.communicate(
+                    timeout=min(remaining, _GATE_WAIT_SLICE_SECONDS)
+                )
+                return stdout, stderr, False
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline:
+                    break
+    except BaseException:
+        # Includes KeyboardInterrupt and SIGTERM. The child runs in its own
+        # session, so nothing else stops it when the gate dies.
+        _stop_gate_child(proc)
+        raise
+    stdout, stderr = _stop_gate_child(proc)
+    return stdout, stderr, True
+
+
 def run_gate(
     repo_root: Path,
     *,
@@ -2477,11 +2598,22 @@ def run_gate(
     focused: bool = False,
     test_command: list[str] | None = None,
     cwd: str | Path | None = None,
+    timeout_seconds: float = GATE_TIMEOUT_SECONDS,
 ) -> dict[str, Any]:
     """Run tests, record tip + counts under gates/batch-N.json. Non-zero on fail."""
     batch = _require_nonnegative_batch(batch)
     ensure_implement_dirs(repo_root)
-    work_cwd = Path(cwd).expanduser().resolve() if cwd else Path(repo_root).resolve()
+    if cwd:
+        work_cwd = Path(cwd).expanduser().resolve()
+    else:
+        # The gate must test the checkout `implement prepare` recorded, because
+        # the worker commits there and not in the repository root.
+        prepared = load_state(repo_root)
+        work_cwd = (
+            Path(prepared.worktree).resolve()
+            if prepared is not None and prepared.worktree
+            else Path(repo_root).resolve()
+        )
     # Exact parent secrets for output redaction only — never child inheritance.
     exact_secret_values = collect_secret_env_values()
 
@@ -2501,17 +2633,25 @@ def run_gate(
     else:
         cmd = [sys.executable, "-m", "unittest", "discover", "-s", "tests"]
 
-    with _managed_implement_env(
+    with _gate_sigterm_scope(), _managed_implement_env(
         adapter="gate",
         worktree=work_cwd,
     ) as gate_env:
+        # Read HEAD before the run: the record must name the commit the tests
+        # started on, not whatever the test command left behind.
+        tested_tip = _git_rev_parse(work_cwd, env=gate_env)
         try:
-            proc = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 cwd=str(work_cwd),
                 env=gate_env,
-                capture_output=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
+                # Its own process group lets cleanup stop every process the
+                # test run started, not only the direct child.
+                start_new_session=True,
             )
         except OSError as exc:
             message = redact_text(
@@ -2525,22 +2665,36 @@ def run_gate(
                     str(work_cwd), exact_values=exact_secret_values
                 ).text,
             ) from exc
-        combined = (proc.stdout or "") + (
-            "\n" + proc.stderr if proc.stderr else ""
+        stdout, stderr, timed_out = _wait_for_gate_child(
+            proc, timeout_seconds=timeout_seconds
         )
-        counts = parse_unittest_output(combined)
-        tip = _git_rev_parse(work_cwd, env=gate_env)
+        tip_after = _git_rev_parse(work_cwd, env=gate_env)
+    combined = (stdout or "") + ("\n" + stderr if stderr else "")
+    counts = parse_unittest_output(combined)
 
     # Redact before truncation so a tail boundary cannot retain a partial exact
     # secret that no longer matches the complete value.
     stdout_redacted = redact_text(
-        proc.stdout or "", exact_values=exact_secret_values
+        stdout or "", exact_values=exact_secret_values
     ).text
     stderr_redacted = redact_text(
-        proc.stderr or "", exact_values=exact_secret_values
+        stderr or "", exact_values=exact_secret_values
     ).text
 
     warnings: list[str] = []
+    if timed_out:
+        warnings.append(
+            f"gate test command ran longer than {timeout_seconds:g} s and was stopped"
+        )
+    if tested_tip is None:
+        warnings.append(
+            f"gate could not read HEAD in {work_cwd}, so no tested commit is recorded"
+        )
+    elif tip_after != tested_tip:
+        warnings.append(
+            f"HEAD changed during the gate from {tested_tip} to "
+            f"{tip_after or 'an unreadable HEAD'}, so the result is not tied to one commit"
+        )
     done_path = done_dir(repo_root) / f"batch-{int(batch)}.json"
     done_present, done_report, done_warning = _read_done_report(
         repo_root,
@@ -2557,10 +2711,16 @@ def run_gate(
 
     gate_path = gates_dir(repo_root) / f"batch-{int(batch)}.json"
     record = {
-        "ok": proc.returncode == 0 and counts["failed"] == 0,
+        "ok": (
+            proc.returncode == 0
+            and counts["failed"] == 0
+            and not timed_out
+            and tested_tip is not None
+            and tip_after == tested_tip
+        ),
         "action": "gate",
         "batch": int(batch),
-        "tip": tip,
+        "tip": tested_tip,
         "tests": counts,
         "exit_code": int(proc.returncode),
         "command": cmd,

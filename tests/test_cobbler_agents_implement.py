@@ -682,6 +682,34 @@ class ParseUnittestOutputTests(unittest.TestCase):
         self.assertEqual(counts["passed"], 1)
 
 
+_GIT_IDENTITY = (
+    "-c",
+    "user.name=Gate Test",
+    "-c",
+    "user.email=gate@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+)
+
+
+def _git_repo(path: Path) -> str:
+    """Make ``path`` a repository with one commit, because a gate needs a HEAD."""
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=path, check=True)
+    subprocess.run(
+        ["git", *_GIT_IDENTITY, "commit", "--allow-empty", "-q", "-m", "base"],
+        cwd=path,
+        check=True,
+    )
+    return subprocess.run(
+        ["git", "rev-parse", "HEAD"],
+        cwd=path,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
 class RunGateTests(unittest.TestCase):
     def test_gate_records_and_fails_on_nonzero(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -708,6 +736,7 @@ class RunGateTests(unittest.TestCase):
     def test_gate_ok_with_done_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            _git_repo(root)
             prepare_implement(root)
             done = implement_root(root) / "done" / "batch-1.json"
             done.write_text(
@@ -755,6 +784,7 @@ class RunGateTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            _git_repo(root)
             prepare_implement(root)
             done = implement_root(root) / "done" / "batch-5.json"
             for signal in (
@@ -874,6 +904,7 @@ class RunGateTests(unittest.TestCase):
         # [REDACTED:exact_grant] and the recorded gate_path no longer exists.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            _git_repo(root)
             prepare_implement(root)
             command = [
                 sys.executable,
@@ -1053,15 +1084,16 @@ class RunGateTests(unittest.TestCase):
                     os.environ, {"CUSTOM_GATE_SECRET": secret}, clear=False
                 ),
                 mock.patch(
-                    "cobbler_runtime.implement.subprocess.run",
+                    "cobbler_runtime.implement.subprocess.Popen",
                     side_effect=OSError(f"cannot execute {secret}"),
-                ) as run_mock,
+                ) as popen_mock,
                 self.assertRaises(ValidationIssue) as ctx,
             ):
                 run_gate(root, batch=5, test_command=[secret])
             self.assertEqual(ctx.exception.code, "implement_gate_spawn_failed")
             self.assertNotIn(secret, ctx.exception.message)
-            child_env = run_mock.call_args.kwargs["env"]
+            self.assertEqual(popen_mock.call_args.args[0], [secret])
+            child_env = popen_mock.call_args.kwargs["env"]
             self.assertNotIn("CUSTOM_GATE_SECRET", child_env)
             self.assertFalse(Path(child_env["HOME"]).exists())
             self.assertFalse(Path(child_env["TMPDIR"]).exists())
@@ -1075,31 +1107,73 @@ class RunGateTests(unittest.TestCase):
             # Make the 2,000-character tail start ten characters into the
             # secret. Redacting only after slicing would expose its suffix.
             stdout = prefix + secret + ("z" * (2010 - len(secret)))
-            test_result = subprocess.CompletedProcess(
-                args=["gate-test"], returncode=0, stdout=stdout, stderr=""
-            )
-            git_result = subprocess.CompletedProcess(
-                args=["git", "rev-parse", "HEAD"],
-                returncode=1,
-                stdout="",
-                stderr="",
-            )
-            with (
-                mock.patch.dict(
-                    os.environ, {"CUSTOM_GATE_SECRET": secret}, clear=False
-                ),
-                mock.patch(
-                    "cobbler_runtime.implement.subprocess.run",
-                    side_effect=[test_result, git_result],
-                ),
+            # write() without a newline keeps the stdout length exact.
+            command = [sys.executable, "-c", f"import sys; sys.stdout.write({stdout!r})"]
+            with mock.patch.dict(
+                os.environ, {"CUSTOM_GATE_SECRET": secret}, clear=False
             ):
-                record = run_gate(root, batch=6, test_command=["gate-test"])
+                record = run_gate(root, batch=6, test_command=command)
 
+            self.assertEqual(len(record["stdout_tail"]), 2000)
             self.assertNotIn(secret[10:], record["stdout_tail"])
             saved = (implement_root(root) / "gates" / "batch-6.json").read_text(
                 encoding="utf-8"
             )
             self.assertNotIn(secret[10:], saved)
+
+    def test_gate_is_not_ok_unless_it_knows_the_head_it_tested(self) -> None:
+        passing = "print('Ran 1 test in 0.0s'); print('OK')"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            before = _git_repo(root)
+            commit_during_test = (
+                "import subprocess; subprocess.run(['git', "
+                + ", ".join(repr(part) for part in _GIT_IDENTITY)
+                + ", 'commit', '--allow-empty', '-q', '-m', 'during'], check=True); "
+                + passing
+            )
+            record = run_gate(
+                root, batch=1, test_command=[sys.executable, "-c", commit_during_test]
+            )
+            self.assertEqual(record["tests"]["failed"], 0)
+            self.assertFalse(record["ok"], record["warnings"])
+            self.assertEqual(record["tip"], before)
+            self.assertTrue(
+                any("HEAD changed" in item for item in record["warnings"]),
+                record["warnings"],
+            )
+
+            # No prepared state and no cwd: the gate runs in the repository
+            # root, and a root without a readable HEAD cannot pass.
+            plain = Path(tmp) / "not-a-repo"
+            plain.mkdir()
+            record = run_gate(plain, batch=1, test_command=[sys.executable, "-c", passing])
+            self.assertEqual(record["cwd"], str(plain.resolve()))
+            self.assertIsNone(record["tip"])
+            self.assertFalse(record["ok"], record["warnings"])
+
+    def test_gate_tests_the_prepared_worktree_unless_cwd_is_given(self) -> None:
+        mark_cwd = [
+            sys.executable,
+            "-c",
+            "open('gate-ran-here', 'w').close(); print('Ran 1 test in 0.0s'); print('OK')",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            worktree = Path(tmp) / "lane"
+            _git_repo(root)
+            _git_repo(worktree)
+            prepare_implement(root, worktree=worktree)
+
+            record = run_gate(root, batch=1, test_command=mark_cwd)
+            self.assertEqual(record["cwd"], str(worktree.resolve()))
+            self.assertTrue((worktree / "gate-ran-here").exists())
+            self.assertFalse((root / "gate-ran-here").exists())
+            self.assertTrue(record["ok"], record["warnings"])
+
+            record = run_gate(root, batch=1, test_command=mark_cwd, cwd=root)
+            self.assertEqual(record["cwd"], str(root.resolve()))
+            self.assertTrue((root / "gate-ran-here").exists())
 
     def test_gate_rejects_hardlinked_done_report(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1496,6 +1570,148 @@ class CliIntegrationTests(unittest.TestCase):
             gate_path = Path(payload["gate_path"])
             self.assertTrue(gate_path.is_file())
             self.assertEqual(payload["batch"], 9)
+
+
+# The test starts a grandchild and records both PIDs in the gate cwd, so a
+# check can see whether the gate stopped the whole test process group.
+_HANGING_GATE_TEST = """\
+import os, subprocess, sys, time, unittest
+from pathlib import Path
+
+
+class Hang(unittest.TestCase):
+    def test_hang(self):
+        grandchild = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        Path("pids.tmp").write_text(f"{os.getpid()} {grandchild.pid}")
+        os.replace("pids.tmp", "pids")
+        time.sleep(60)
+"""
+
+_STDIN_GATE_TEST = """\
+import sys, unittest
+
+
+class ReadsStdin(unittest.TestCase):
+    def test_stdin_is_at_end_of_file(self):
+        self.assertEqual(sys.stdin.read(), "")
+"""
+
+
+@unittest.skipIf(os.name != "posix", "process groups and signals are POSIX-only")
+class GateProcessTests(unittest.TestCase):
+    """Run `implement gate` as its own process, the way an unattended driver does."""
+
+    def _start_gate(self, test_module: str, *extra: str) -> tuple[subprocess.Popen[bytes], Path]:
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        base = Path(scratch.name)
+        repo = base / "repo"
+        _git_repo(repo)
+        (repo / "tests").mkdir()
+        (repo / "tests" / "test_gate_child.py").write_text(test_module, encoding="utf-8")
+        (base / "tmpdir").mkdir()
+        with open(base / "gate.out", "wb") as out, open(base / "gate.err", "wb") as err:
+            harness = subprocess.Popen(
+                [
+                    sys.executable,
+                    str(CLI),
+                    "implement",
+                    "gate",
+                    "--batch",
+                    "1",
+                    "--cwd",
+                    str(repo),
+                    "--repo-root",
+                    str(repo),
+                    "--json",
+                    *extra,
+                ],
+                cwd=str(repo),
+                env={**os.environ, "TMPDIR": str(base / "tmpdir")},
+                # An open pipe nobody writes to: a test that inherits it blocks.
+                stdin=subprocess.PIPE,
+                stdout=out,
+                stderr=err,
+                start_new_session=True,
+            )
+        self.addCleanup(self._kill_leftovers, harness, repo / "pids")
+        return harness, base
+
+    @staticmethod
+    def _kill_leftovers(harness: subprocess.Popen[bytes], pids_file: Path) -> None:
+        if harness.poll() is None:
+            os.killpg(harness.pid, signal.SIGKILL)
+            harness.wait()
+        harness.stdin.close()
+        if pids_file.exists():
+            for pid in map(int, pids_file.read_text(encoding="utf-8").split()):
+                try:
+                    os.kill(pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    def _finish(self, harness: subprocess.Popen[bytes], seconds: float) -> None:
+        try:
+            harness.wait(timeout=seconds)
+        except subprocess.TimeoutExpired:
+            self.fail(f"implement gate did not return within {seconds} s")
+
+    def _wait_for_pids(self, harness: subprocess.Popen[bytes], pids_file: Path) -> list[int]:
+        deadline = time.monotonic() + 30
+        while not pids_file.exists():
+            if harness.poll() is not None or time.monotonic() > deadline:
+                self.fail(f"gate test never started (exit {harness.returncode})")
+            time.sleep(0.05)
+        return [int(pid) for pid in pids_file.read_text(encoding="utf-8").split()]
+
+    @staticmethod
+    def _still_running(pids: list[int]) -> list[int]:
+        deadline = time.monotonic() + 5
+        while True:
+            alive = [pid for pid in pids if _pid_is_executable(pid)]
+            if not alive or time.monotonic() > deadline:
+                return alive
+            time.sleep(0.05)
+
+    def test_hung_test_is_stopped_at_the_timeout_with_a_failed_record(self) -> None:
+        harness, base = self._start_gate(_HANGING_GATE_TEST, "--timeout-seconds", "3")
+        self._finish(harness, 30)
+        self.assertEqual(
+            harness.returncode, 1, (base / "gate.err").read_text(encoding="utf-8")
+        )
+        payload = json.loads((base / "gate.out").read_text(encoding="utf-8"))
+        self.assertFalse(payload["ok"])
+        self.assertTrue(
+            any("longer than 3 s" in item for item in payload["warnings"]),
+            payload["warnings"],
+        )
+        saved = json.loads(Path(payload["gate_path"]).read_text(encoding="utf-8"))
+        self.assertFalse(saved["ok"])
+        pids = [int(pid) for pid in (base / "repo" / "pids").read_text().split()]
+        self.assertEqual(self._still_running(pids), [])
+
+    def test_test_that_reads_stdin_gets_end_of_file(self) -> None:
+        harness, base = self._start_gate(_STDIN_GATE_TEST)
+        self._finish(harness, 20)
+        payload = json.loads((base / "gate.out").read_text(encoding="utf-8"))
+        self.assertEqual(payload["tests"]["passed"], 1, payload["stderr_tail"])
+        self.assertTrue(payload["ok"], payload["warnings"])
+
+    def test_signal_stops_the_test_group_and_removes_temp_dirs(self) -> None:
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=signum.name):
+                harness, base = self._start_gate(_HANGING_GATE_TEST)
+                pids = self._wait_for_pids(harness, base / "repo" / "pids")
+                harness.send_signal(signum)
+                self._finish(harness, 30)
+                self.assertEqual(self._still_running(pids), [])
+                self.assertEqual(
+                    sorted(path.name for path in (base / "tmpdir").glob("elves-impl-*")),
+                    [],
+                )
+                if signum == signal.SIGTERM:
+                    # The sender sees a process that ended by SIGTERM.
+                    self.assertEqual(harness.returncode, -signal.SIGTERM)
 
 
 class LaunchExecOptionalTests(unittest.TestCase):
