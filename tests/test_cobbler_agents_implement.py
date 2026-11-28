@@ -409,6 +409,37 @@ class PrepareImplementTests(unittest.TestCase):
             self.assertIn("native-worker --host omp", raised.exception.hint)
             self.assertFalse(state_path(root).exists())
 
+    def test_prepare_adapter_change_drops_provider_values_and_checks_merged_mode(self) -> None:
+        # B4-A4: a rerun that changes the adapter keeps the session route but not
+        # the old provider's model and executable, and the merged mode is checked.
+        for mode in ("acceptEdits", "dontAsk"):
+            with self.subTest(recorded_mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                prepare_implement(
+                    root,
+                    adapter="opencode-cli",
+                    session_id=TEST_GROK_SESSION,
+                    model="openrouter/vendor/model",
+                    executable="opencode-custom",
+                    lane="untrusted",
+                    permission_mode=mode,
+                )
+                if mode == "dontAsk":
+                    before = state_path(root).read_bytes()
+                    with self.assertRaises(ValidationIssue) as raised:
+                        prepare_implement(root, adapter="grok-build")
+                    self.assertEqual(raised.exception.code, "implement_dontask_forbidden")
+                    self.assertEqual(state_path(root).read_bytes(), before)
+                    continue
+                state = prepare_implement(root, adapter="grok-build")["state"]
+                self.assertEqual(
+                    {key: state[key] for key in ("adapter", "model", "executable")},
+                    {"adapter": "grok-build", "model": DEFAULT_MODEL, "executable": "grok"},
+                )
+                self.assertEqual(state["lane"], "untrusted")
+                self.assertEqual(state["permission_mode"], mode)
+                self.assertEqual(state["session_id"], TEST_GROK_SESSION)
+
     def test_regular_default_model_defers_to_live_catalog(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             payload = prepare_implement(Path(tmp), session_id="composer-default")
@@ -620,6 +651,35 @@ class LaunchAndResumeTests(unittest.TestCase):
             self.assertEqual(payload["action"], "resume-batch")
             self.assertEqual(payload["batch"], 2)
             self.assertIn("--resume", payload["argv"])
+
+    def test_prepare_rerun_keeps_the_session_worktree_and_a_new_session_drops_it(self) -> None:
+        # B4-A4 (L5, the L5 guard, the same-session case, and C9).
+        other_session = "22222222-2222-2222-2222-222222222222"
+        for label, rerun, same_session in (
+            ("session omitted", {}, True),
+            ("session repeated", {"session_id": TEST_GROK_SESSION}, True),
+            ("new session", {"session_id": other_session}, False),
+        ):
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / "repo"
+                lane_worktree = Path(tmp) / "lane"
+                root.mkdir()
+                lane_worktree.mkdir()
+                prepare_implement(root, session_id=TEST_GROK_SESSION, worktree=lane_worktree)
+                first = root / "b1.md"
+                first.write_text("b1\n", encoding="utf-8")
+                launch_payload(root, packet=first, batch=1)
+                prepare_implement(root, **rerun)
+                saved = json.loads(state_path(root).read_text(encoding="utf-8"))
+                self.assertEqual(
+                    (saved["last_batch"], saved["last_packet"]),
+                    (1, str(first.resolve())) if same_session else (None, None),
+                )
+                second = root / "b2.md"
+                second.write_text("b2\n", encoding="utf-8")
+                argv = launch_payload(root, packet=second, batch=2)["argv"]
+                expected = lane_worktree if same_session else root
+                self.assertEqual(argv[argv.index("--cwd") + 1], str(expected.resolve()))
 
     def test_launch_refuses_saved_omp_state_before_probe_or_write(self) -> None:
         # B4-A3: a state that an older prepare saved with omp-cli.
@@ -1455,6 +1515,50 @@ class CliIntegrationTests(unittest.TestCase):
             )
             self.assertEqual(rejected.returncode, 2)
             self.assertIn("non-negative", rejected.stderr)
+
+    def test_cli_bare_prepare_rerun_keeps_the_recorded_route(self) -> None:
+        # B4-A4 (C8): a bare rerun of a non-default route for the same session.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            lane_worktree = Path(tmp) / "lane"
+            root.mkdir()
+            lane_worktree.mkdir()
+            first = _run_cli(
+                root,
+                "implement",
+                "prepare",
+                "--adapter",
+                "opencode-cli",
+                "--session-id",
+                "ses_synthetic01",
+                "--model",
+                "openrouter/vendor/model",
+                "--executable",
+                "opencode-custom",
+                "--worktree",
+                str(lane_worktree),
+                "--branch",
+                "feat/route",
+                "--lane",
+                "untrusted",
+                "--git-mode",
+                "driver_only",
+                "--permission-mode",
+                "acceptEdits",
+            )
+            self.assertEqual(first.returncode, 0, first.stderr)
+            keys = (
+                "adapter", "model", "executable", "worktree", "branch",
+                "lane", "git_mode", "permission_mode", "session_id",
+            )
+            before = json.loads(state_path(root).read_text(encoding="utf-8"))
+            rerun = _run_cli(root, "implement", "prepare")
+            self.assertEqual(rerun.returncode, 0, rerun.stderr)
+            after = json.loads(state_path(root).read_text(encoding="utf-8"))
+            self.assertEqual(
+                {key: after[key] for key in keys},
+                {key: before[key] for key in keys},
+            )
 
     def test_cli_exec_is_refused_and_leaves_state_unchanged(self) -> None:
         # B4-A1: 2.46.0 removed --exec from launch and resume-batch.
