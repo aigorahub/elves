@@ -281,42 +281,44 @@ def prepare_implement(
     repo_root: Path,
     *,
     worktree: str | Path | None = None,
-    model: str = GROK_LIVE_DEFAULT,
+    model: str | None = None,
     session_id: str | None = None,
     branch: str | None = None,
-    lane: str = DEFAULT_LANE,
-    git_mode: str = DEFAULT_GIT_MODE,
-    permission_mode: str = DEFAULT_PERMISSION_MODE,
-    executable: str = DEFAULT_EXECUTABLE,
-    adapter: str = "grok-build",
+    lane: str | None = None,
+    git_mode: str | None = None,
+    permission_mode: str | None = None,
+    executable: str | None = None,
+    adapter: str | None = None,
 ) -> dict[str, Any]:
-    """Record implementer metadata. Creates dirs mode 0700. No network."""
-    wt = str(Path(worktree).expanduser().resolve()) if worktree else str(Path(repo_root).resolve())
-    mode = (permission_mode or DEFAULT_PERMISSION_MODE).strip()
-    if not mode:
-        mode = DEFAULT_PERMISSION_MODE
-    adapter_name = (adapter or "grok-build").strip().lower() or "grok-build"
+    """Record implementer metadata. Creates dirs mode 0700. No network.
+
+    A rerun for the recorded session keeps every recorded value that the call
+    omits. A different session id starts from the first-call defaults.
+    """
+    existing = load_state(repo_root)
+    requested_sid = (session_id or "").strip() or None
+    recorded_sid = existing.session_id if existing else None
+    # A state saved before the provider reported its session id (OpenCode
+    # captures it after the first turn) belongs to the session named next.
+    prior = (
+        existing
+        if existing is not None
+        and (requested_sid is None or recorded_sid is None or requested_sid == recorded_sid)
+        else None
+    )
+
+    adapter_name = (
+        (adapter or "").strip().lower()
+        or (prior.adapter if prior else "")
+        or "grok-build"
+    )
     if adapter_name in {"opencode", "opencode-labor"}:
         adapter_name = "opencode-cli"
-    reject_fugu_implementation_route(
-        adapter_name,
-        executable,
-        requested_model=model,
-    )
-    _reject_legacy_omp(adapter_name)
+    # Model and executable belong to one provider, so a changed adapter must not
+    # carry them across.
+    route = prior if prior is not None and prior.adapter == adapter_name else None
     is_opencode = adapter_name == "opencode-cli"
     is_devin = adapter_name == "devin-cli"
-    if mode == FORBIDDEN_DEFAULT_PERMISSION and not is_opencode:
-        # Explicit dontAsk is allowed only if the operator forces it; prepare still
-        # warns by refusing to treat it as the lane default — block as product rule.
-        raise ValidationIssue(
-            "implement_dontask_forbidden",
-            "permission_mode=dontAsk is forbidden for Lane A prepare (use auto or acceptEdits)",
-            hint="Default is auto; never default headless to dontAsk",
-        )
-
-    existing = load_state(repo_root)
-    now = _utc_now()
     default_model = (
         "openrouter/qwen/qwen3-max" if is_opencode else
         "swe-1-7-lightning" if is_devin else
@@ -327,12 +329,40 @@ def prepare_implement(
         "devin" if is_devin else
         DEFAULT_EXECUTABLE
     )
-    raw_model = (model or "").strip() or default_model
+    raw_model = (model or "").strip() or (route.model if route else "") or default_model
+    exe_value = (
+        (executable or "").strip() or (route.executable if route else "") or default_exe
+    )
+    mode = (
+        (permission_mode or "").strip()
+        or (prior.permission_mode if prior else "")
+        or DEFAULT_PERMISSION_MODE
+    )
+    reject_fugu_implementation_route(
+        adapter_name,
+        exe_value,
+        requested_model=raw_model,
+    )
+    _reject_legacy_omp(adapter_name)
+    if mode == FORBIDDEN_DEFAULT_PERMISSION and not is_opencode:
+        # Explicit dontAsk is allowed only if the operator forces it; prepare still
+        # warns by refusing to treat it as the lane default — block as product rule.
+        raise ValidationIssue(
+            "implement_dontask_forbidden",
+            "permission_mode=dontAsk is forbidden for Lane A prepare (use auto or acceptEdits)",
+            hint="Default is auto; never default headless to dontAsk",
+        )
+
+    now = _utc_now()
     resolved_model, _resolved_effort, alias_notes = resolve_implement_model(
         raw_model, adapter=adapter_name
     )
-    model_value = resolved_model
-    exe_value = (executable or "").strip() or default_exe
+    if worktree:
+        wt = str(Path(worktree).expanduser().resolve())
+    elif prior is not None and prior.worktree:
+        wt = prior.worktree
+    else:
+        wt = str(Path(repo_root).resolve())
     default_note = {
         "opencode-cli": "OpenCode implement labor (Claude Code–like agent; OpenRouter/other models)",
         "devin-cli": "Devin CLI implement labor (SWE-1.7 Lightning; exact --resume only)",
@@ -342,21 +372,22 @@ def prepare_implement(
         "devin-cli": "Devin: host captures provider session id; never bare --continue/-c; never --cwd",
     }.get(adapter_name, "Never pass --no-subagents; never default permission to dontAsk")
     state = ImplementState(
-        lane=(lane or DEFAULT_LANE).strip() or DEFAULT_LANE,
-        git_mode=(git_mode or DEFAULT_GIT_MODE).strip() or DEFAULT_GIT_MODE,
+        lane=(lane or "").strip() or (prior.lane if prior else "") or DEFAULT_LANE,
+        git_mode=(
+            (git_mode or "").strip() or (prior.git_mode if prior else "") or DEFAULT_GIT_MODE
+        ),
         adapter=adapter_name,
-        model=model_value,
+        model=resolved_model,
         permission_mode=mode,
         worktree=wt,
-        branch=branch,
-        session_id=(session_id.strip() if session_id else None)
-        or (existing.session_id if existing else None),
+        branch=branch or (prior.branch if prior else None),
+        session_id=(requested_sid or recorded_sid) if prior else requested_sid,
         executable=exe_value,
         subagents=True,
         created_at=existing.created_at if existing and existing.created_at else now,
         updated_at=now,
-        last_batch=existing.last_batch if existing else None,
-        last_packet=existing.last_packet if existing else None,
+        last_batch=prior.last_batch if prior else None,
+        last_packet=prior.last_packet if prior else None,
         notes=[
             default_note,
             "Host/human launches; CLI prints argv",

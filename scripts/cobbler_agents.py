@@ -2541,7 +2541,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 git_mode=args.git_mode,
                 permission_mode=args.permission_mode,
                 executable=args.executable,
-                adapter=getattr(args, "adapter", None) or "grok-build",
+                adapter=args.adapter,
             )
             return _emit_json(payload, exit_code=0)
 
@@ -3870,6 +3870,11 @@ def build_parser() -> argparse.ArgumentParser:
     i_prepare = implement_sub.add_parser(
         "prepare",
         help="Record implementer metadata under .elves/runtime/implement/ (no network)",
+        description=(
+            "Record implementer metadata under .elves/runtime/implement/ (no network). "
+            "A rerun for the recorded session keeps every recorded value it omits; "
+            "a different --session-id starts from the defaults below."
+        ),
     )
     _add_common_flags(i_prepare)
     i_prepare.add_argument(
@@ -3885,7 +3890,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     i_prepare.add_argument(
         "--adapter",
-        default="grok-build",
+        default=None,
         help="Implementer adapter: grok-build (default) or opencode-cli",
     )
     i_prepare.add_argument(
@@ -3898,18 +3903,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     i_prepare.add_argument(
         "--lane",
-        default="fast",
+        default=None,
         choices=["fast", "untrusted"],
         help="implementation_lane (default: fast)",
     )
     i_prepare.add_argument(
         "--git-mode",
-        default="branch_progress",
+        default=None,
         help="Git ownership mode (default: branch_progress)",
     )
     i_prepare.add_argument(
         "--permission-mode",
-        default="auto",
+        default=None,
         help="Grok permission mode (default: auto; never dontAsk)",
     )
     i_prepare.add_argument(
