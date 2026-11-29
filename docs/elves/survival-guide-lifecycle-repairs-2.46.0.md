@@ -40,12 +40,12 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 
 ## Stop Gate
 
-- **Stop allowed right now:** no (batches pending)
-- **continuation_guard.stop_allowed:** false
+- **Stop allowed right now:** yes (owner disposition required for acceptance proof)
+- **continuation_guard.stop_allowed:** true
 
 ## Current State
 
-- Phase: executing. B8 has two approvals. Neon approved the reconstruction fix at `aca4f38`. Next, finish the 2.46.0 release commit and route B7.
+- Phase: blocked on acceptance evidence. B7 and B8 have two approvals each. Both final reviewers approved `9e9f5bb..1b2ae18`. PR CI `46218190388` and required consistency `46218190405` passed at that product tip. The PR remains draft. The local execution log records the blocker and the exact resume step. Lantern has the request for John's decision.
 
 ## Batch Status
 
@@ -58,7 +58,7 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 | B5 | reviewed | `3c56fee` | Neon, Carbon | APPROVE, APPROVE |
 | B6 | reviewed | `b853f75` | Neon, Carbon | APPROVE, APPROVE (after one fix) |
 | B8 | reviewed | `f23cec5`, delta `aca4f38` | Neon, Carbon | APPROVE, APPROVE |
-| B7 | pending | | | |
+| B7 | reviewed, acceptance pending | `1b2ae18` | Neon, Carbon | APPROVE, APPROVE |
 
 ## Deferred Hygiene
 

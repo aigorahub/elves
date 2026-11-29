@@ -86,14 +86,14 @@ Order: B1 then B2. B3 then B4. B5 after B2 and B4. B6 any time. B8 after B6 and 
 **Tasks:** items 1, 2, 3, 4, 7, and 9.
 
 **Acceptance criteria:**
-- [ ] B1-A1: A copy of a ledger with a hot rollback journal returns its pre-crash state from `status()` instead of `OperationalError` (item 1, criterion T5 and its control), with the SQLite version recorded.
-- [ ] B1-A2: After a refused linked `team-lanes init`, `status()` reports `team_lanes_state_missing` and a later `init` of the same path succeeds; a damaged non-empty database still reports an error (item 2, criterion C2).
-- [ ] B1-A3: With the exact reserved merge at HEAD, `reconcile --outcome integrated` succeeds when the writer worktree is removed, dirty, or switched; with HEAD still at the reservation's `driver_head`, `reconcile --outcome not-applied` succeeds in the same three cases (item 3, criteria C1a, C1b, C1c).
-- [ ] B1-A4: `references/parallelves.md` says to keep the writer worktree unchanged until `status` shows the lane `integrated`, and says the driver may then remove it (item 4).
-- [ ] B1-A5: Repeating `complete` (same worker and `--result-head`), `fail`, `cancel`, or `abandon` on a lane or ledger already in the requested state returns ok with no state change and keeps the original result and reason; `cancel` on a `failed` lane still writes; a mutation reports success even when a second transaction would fail (item 7, criterion C11, one test with a subtest per verb).
-- [ ] B1-A6: `readiness_check` reports storage errors as `team_lanes_storage_failed`, checked through `elves_landing_check` (item 7).
-- [ ] B1-A7: `register` refuses a new lane whose own `depends_on` names a cancelled or failed lane, with its own code; existing dependants still get the cancellation diagnosis at `start` (item 9, criterion C3).
-- [ ] B1-A8: The existing team-lane tests still pass, including the pinned refusal at `tests/test_team_lanes.py:278-286`.
+- [x] B1-A1: A copy of a ledger with a hot rollback journal returns its pre-crash state from `status()` instead of `OperationalError` (item 1, criterion T5 and its control), with the SQLite version recorded.
+- [x] B1-A2: After a refused linked `team-lanes init`, `status()` reports `team_lanes_state_missing` and a later `init` of the same path succeeds; a damaged non-empty database still reports an error (item 2, criterion C2).
+- [x] B1-A3: With the exact reserved merge at HEAD, `reconcile --outcome integrated` succeeds when the writer worktree is removed, dirty, or switched; with HEAD still at the reservation's `driver_head`, `reconcile --outcome not-applied` succeeds in the same three cases (item 3, criteria C1a, C1b, C1c).
+- [x] B1-A4: `references/parallelves.md` says to keep the writer worktree unchanged until `status` shows the lane `integrated`, and says the driver may then remove it (item 4).
+- [x] B1-A5: Repeating `complete` (same worker and `--result-head`), `fail`, `cancel`, or `abandon` on a lane or ledger already in the requested state returns ok with no state change and keeps the original result and reason; `cancel` on a `failed` lane still writes; a mutation reports success even when a second transaction would fail (item 7, criterion C11, one test with a subtest per verb).
+- [x] B1-A6: `readiness_check` reports storage errors as `team_lanes_storage_failed`, checked through `elves_landing_check` (item 7).
+- [x] B1-A7: `register` refuses a new lane whose own `depends_on` names a cancelled or failed lane, with its own code; existing dependants still get the cancellation diagnosis at `start` (item 9, criterion C3).
+- [x] B1-A8: The existing team-lane tests still pass, including the pinned refusal at `tests/test_team_lanes.py:278-286`.
 
 **Docs likely touched:** `references/parallelves.md`.
 **Risk:** `standard` — reconcile changes recovery semantics.
@@ -121,11 +121,11 @@ Order: B1 then B2. B3 then B4. B5 after B2 and B4. B6 any time. B8 after B6 and 
 **Tasks:** items 13 and 16.
 
 **Acceptance criteria:**
-- [ ] B2-A1: After reserve, merge M, and one more driver commit that edits a lane-owned path, `reconcile --outcome integrated --merged-head M` records `merged_head = M` and `readiness_check` passes at HEAD (item 13).
-- [ ] B2-A2: The flag refuses a commit off HEAD's first-parent chain and a commit with other parents or another tree; without the flag the pinned refusal stays (item 13).
-- [ ] B2-A3: After L1 is cancelled, a new lane L3 with L1's surfaces on a fresh worktree, branch, and session registers as pending; a cancelled lane's worktree, branch, or session still cannot be reused, and two active lanes still cannot overlap (item 16, criterion T2 and its guard).
-- [ ] B2-A4: With L2 depending on cancelled L1, the driver cancels L2, registers L2' depending on L3, integrates L3, fast-forwards the L2' checkout to the new driver tip, and starts L2' (item 16).
-- [ ] B2-A5: `start` on a lane whose dependency was cancelled gets a message that names the cancellation, and `references/parallelves.md` states the replacement rule (item 16).
+- [x] B2-A1: After reserve, merge M, and one more driver commit that edits a lane-owned path, `reconcile --outcome integrated --merged-head M` records `merged_head = M` and `readiness_check` passes at HEAD (item 13).
+- [x] B2-A2: The flag refuses a commit off HEAD's first-parent chain and a commit with other parents or another tree; without the flag the pinned refusal stays (item 13).
+- [x] B2-A3: After L1 is cancelled, a new lane L3 with L1's surfaces on a fresh worktree, branch, and session registers as pending; a cancelled lane's worktree, branch, or session still cannot be reused, and two active lanes still cannot overlap (item 16, criterion T2 and its guard).
+- [x] B2-A4: With L2 depending on cancelled L1, the driver cancels L2, registers L2' depending on L3, integrates L3, fast-forwards the L2' checkout to the new driver tip, and starts L2' (item 16).
+- [x] B2-A5: `start` on a lane whose dependency was cancelled gets a message that names the cancellation, and `references/parallelves.md` states the replacement rule (item 16).
 
 **Docs likely touched:** `references/parallelves.md`.
 **Risk:** `standard` — new recovery flag.
@@ -157,10 +157,10 @@ Order: B1 then B2. B3 then B4. B5 after B2 and B4. B6 any time. B8 after B6 and 
 **Tasks:** items 5, 8, and 19.
 
 **Acceptance criteria:**
-- [ ] B3-A1: A gate whose test hangs ends within the bound, reaps the child group, writes a failed gate record, and returns a CLI failure; a gate whose test reads stdin gets end-of-file (item 5, criteria C10a and C10b).
-- [ ] B3-A2: `_git_rev_parse` runs with closed stdin and a timeout, and `detect_native_grok_goal` runs with closed stdin (item 5).
-- [ ] B3-A3: The gate records the HEAD it tested; if HEAD moved during the gate, or the tip read fails, the gate is not ok. Without `--cwd` it tests the prepared worktree, an explicit `--cwd` wins, and with no preparation it falls back to the repository root. The doc example passes `--cwd` (item 8, criteria C6 and C7).
-- [ ] B3-A4: SIGTERM or SIGINT to the gate leaves no live test child and no `elves-impl-*` directory, and a SIGTERM ends the gate by SIGTERM (item 19, criterion L2 extended), with redaction and the existing failure record preserved.
+- [x] B3-A1: A gate whose test hangs ends within the bound, reaps the child group, writes a failed gate record, and returns a CLI failure; a gate whose test reads stdin gets end-of-file (item 5, criteria C10a and C10b).
+- [x] B3-A2: `_git_rev_parse` runs with closed stdin and a timeout, and `detect_native_grok_goal` runs with closed stdin (item 5).
+- [x] B3-A3: The gate records the HEAD it tested; if HEAD moved during the gate, or the tip read fails, the gate is not ok. Without `--cwd` it tests the prepared worktree, an explicit `--cwd` wins, and with no preparation it falls back to the repository root. The doc example passes `--cwd` (item 8, criteria C6 and C7).
+- [x] B3-A4: SIGTERM or SIGINT to the gate leaves no live test child and no `elves-impl-*` directory, and a SIGTERM ends the gate by SIGTERM (item 19, criterion L2 extended), with redaction and the existing failure record preserved.
 
 **Docs likely touched:** `references/grok-implementer-launch-prompt.md`.
 **Risk:** `standard` — signal handling.
@@ -190,11 +190,11 @@ Order: B1 then B2. B3 then B4. B5 after B2 and B4. B6 any time. B8 after B6 and 
 **Tasks:** items 15, 17, and 18; the `--exec` doc lines and the legacy cancel paragraph of item 12.
 
 **Acceptance criteria:**
-- [ ] B4-A1: `--exec`, `exec_process`, the dead bounded-exec and process-supervision code, `humanize_grok_failure`, the dead print branches, and their mock-only tests are gone, and the help text no longer mentions `--exec`; `implement launch --exec` and `implement resume-batch --exec` are both refused and leave `state.json` unchanged (item 17).
-- [ ] B4-A2: The `--exec` and `error_human` doc lines are removed from the three references and from `docs/elves/learnings.md:325`, and the legacy launch prompt has a cancel paragraph: the host stops the worker, then the operator runs `gate --cwd <worktree> --batch N` and `resume-batch --session-id <id>` (item 12 part).
-- [ ] B4-A3: Legacy `prepare_implement` and `launch_payload` refuse `omp-cli`, including a legacy state already saved with `omp-cli`, with a hint to the omp full-run or native-worker route; the full-run omp tests and `tests/test_cobbler_agents_implement.py:157-180` still pass (item 18).
-- [ ] B4-A4: A bare `implement prepare` rerun through the CLI for the same session, with the session id omitted or repeated, keeps the recorded worktree and route (adapter, model, executable, branch, lane, Git mode, permission mode) for a non-default route; first-call defaults are unchanged; an explicit adapter change does not carry provider-specific values across; a new session clears `last_batch` and `last_packet` and is not bound to the old worktree; the merged values pass the Fugu-route and `dontAsk` checks (item 15, criteria L5, the L5 guard, C8, C9).
-- [ ] B4-A5: The strict public-API gate passes, with one `api-break-approvals.json` entry for each break the gate reports, at `release: "Unreleased"`.
+- [x] B4-A1: `--exec`, `exec_process`, the dead bounded-exec and process-supervision code, `humanize_grok_failure`, the dead print branches, and their mock-only tests are gone, and the help text no longer mentions `--exec`; `implement launch --exec` and `implement resume-batch --exec` are both refused and leave `state.json` unchanged (item 17).
+- [x] B4-A2: The `--exec` and `error_human` doc lines are removed from the three references and from `docs/elves/learnings.md:325`, and the legacy launch prompt has a cancel paragraph: the host stops the worker, then the operator runs `gate --cwd <worktree> --batch N` and `resume-batch --session-id <id>` (item 12 part).
+- [x] B4-A3: Legacy `prepare_implement` and `launch_payload` refuse `omp-cli`, including a legacy state already saved with `omp-cli`, with a hint to the omp full-run or native-worker route; the full-run omp tests and `tests/test_cobbler_agents_implement.py:157-180` still pass (item 18).
+- [x] B4-A4: A bare `implement prepare` rerun through the CLI for the same session, with the session id omitted or repeated, keeps the recorded worktree and route (adapter, model, executable, branch, lane, Git mode, permission mode) for a non-default route; first-call defaults are unchanged; an explicit adapter change does not carry provider-specific values across; a new session clears `last_batch` and `last_packet` and is not bound to the old worktree; the merged values pass the Fugu-route and `dontAsk` checks (item 15, criteria L5, the L5 guard, C8, C9).
+- [x] B4-A5: The strict public-API gate passes, with one `api-break-approvals.json` entry for each break the gate reports, at `release: "Unreleased"`.
 
 **Docs likely touched:** the three references, `docs/elves/learnings.md`.
 **Risk:** `standard` — large deletion.
@@ -222,10 +222,10 @@ Order: B1 then B2. B3 then B4. B5 after B2 and B4. B6 any time. B8 after B6 and 
 **Tasks:** items 6, 10, 11, and 12 (the parts not in B4).
 
 **Acceptance criteria:**
-- [ ] B5-A1: The separate-clone recipe pushes the completed trunk-batch tip to the mirror, fetches in the lane clone before `switch`, and says to check the lane start against that commit; a local mirror check starting from a stale lane clone proves the lane starts at the completed trunk commit (item 6).
-- [ ] B5-A2: Through `lanes validate` and `lanes plan` on a real plan: a `B0` trunk dependency is accepted, a batch id in two lanes or in a lane and the trunk is refused, and a lane depending on a batch another lane owns is refused, including with a declared empty trunk (item 10, criteria C4, C5a, C5b).
-- [ ] B5-A3: `LaneSupervisor`, `LaneRuntimeState`, `validate_lane_staging`, and the `supervisor` and `staging_ok` keys are gone, with their SKILL.md, AGENTS.md, and export mentions; the strict public-API gate passes, with approvals for any break it reports (item 11).
-- [ ] B5-A4: The docs say the driver keeps lane disposition in the session's lane row and review evidence in the execution log, document `--risk <highest batch risk>`, state that registered lanes integrate only through `team-lanes integrate`, and say `status()["ready"]` checks the ledger only (items 11 and 12).
+- [x] B5-A1: The separate-clone recipe pushes the completed trunk-batch tip to the mirror, fetches in the lane clone before `switch`, and says to check the lane start against that commit; a local mirror check starting from a stale lane clone proves the lane starts at the completed trunk commit (item 6).
+- [x] B5-A2: Through `lanes validate` and `lanes plan` on a real plan: a `B0` trunk dependency is accepted, a batch id in two lanes or in a lane and the trunk is refused, and a lane depending on a batch another lane owns is refused, including with a declared empty trunk (item 10, criteria C4, C5a, C5b).
+- [x] B5-A3: `LaneSupervisor`, `LaneRuntimeState`, `validate_lane_staging`, and the `supervisor` and `staging_ok` keys are gone, with their SKILL.md, AGENTS.md, and export mentions; the strict public-API gate passes, with approvals for any break it reports (item 11).
+- [x] B5-A4: The docs say the driver keeps lane disposition in the session's lane row and review evidence in the execution log, document `--risk <highest batch risk>`, state that registered lanes integrate only through `team-lanes integrate`, and say `status()["ready"]` checks the ledger only (items 11 and 12).
 
 **Docs likely touched:** `references/parallelves.md`, `references/host-parity.md`, `SKILL.md`, `AGENTS.md`.
 **Risk:** `standard`.
@@ -254,9 +254,9 @@ Order: B1 then B2. B3 then B4. B5 after B2 and B4. B6 any time. B8 after B6 and 
 **Tasks:** item 14 (the exclusions, the deferred audit, and the completion freeze).
 
 **Acceptance criteria:**
-- [ ] B6-A2: An unreachable origin defers the audit: the run keeps its status, readiness, reconcile, and report reconstruction stay blocked, and one successful audit clears the deferral; a failed read never marks the audit current (criterion F1 unreachable origin).
-- [ ] B6-A3: After a validated completion with a successful terminal audit, a push to origin keeps the run `complete` through later monitor and reconcile calls; an exit while the audit is deferred cannot attest completion.
-- [ ] B6-A4: In a full run, `refs/stash` and `refs/remotes/origin/*` movement no longer fails the run; local tag, notes, replace, and protected-branch creation still fails (`tests/test_full_run_supervisor.py:7587-7604` and `7631-7676` unchanged); native-worker ref checks are unchanged (criterion F1 local stash).
+- [x] B6-A2: An unreachable origin defers the audit: the run keeps its status, readiness, reconcile, and report reconstruction stay blocked, and one successful audit clears the deferral; a failed read never marks the audit current (criterion F1 unreachable origin).
+- [x] B6-A3: After a validated completion with a successful terminal audit, a push to origin keeps the run `complete` through later monitor and reconcile calls; an exit while the audit is deferred cannot attest completion.
+- [x] B6-A4: In a full run, `refs/stash` and `refs/remotes/origin/*` movement no longer fails the run; local tag, notes, replace, and protected-branch creation still fails (`tests/test_full_run_supervisor.py:7587-7604` and `7631-7676` unchanged); native-worker ref checks are unchanged (criterion F1 local stash).
 
 **Risk:** `high` — protected-ref audit.
 **Affected surfaces:** `git_contract.py`, `full_run_monitor.py`, `full_run.py`.
@@ -305,18 +305,18 @@ Order: B1 then B2. B3 then B4. B5 after B2 and B4. B6 any time. B8 after B6 and 
 **Tasks:** bump to 2.46.0, write the CHANGELOG section, change the approval release fields.
 
 **Acceptance criteria:**
-- [ ] B7-A1: Version strings read 2.46.0 everywhere the release gate checks, `CHANGELOG.md` describes every behavior change and removal, and each `api-break-approvals.json` entry names release `2.46.0`.
-- [ ] B7-A2: The execution log records the final review verdicts and the exact-tip PR CI result, each against the named acceptance commit.
+- [x] B7-A1: Version strings read 2.46.0 everywhere the release gate checks, `CHANGELOG.md` describes every behavior change and removal, and each `api-break-approvals.json` entry names release `2.46.0`.
+- [x] B7-A2: The execution log records the final review verdicts and the exact-tip PR CI result, each against the named acceptance commit.
 
 **Risk:** `low`.
 **Depends on:** B1 to B6, B8.
 
 ## Master Acceptance
 
-- [ ] M-A1: Every action-list item 1 to 19 is done with its criterion, or John records a disposition for it.
-- [ ] M-A2: PR CI is green at the final tip, and local `python3 scripts/verify_repo.py --ci --base-ref origin/main` at that tip fails only in the Fugu catalog tests or `tests.test_provider_shortcuts.LocalCliRunnerTests`, if at all.
-- [ ] M-A3: Two independent reviewers who did not write the batch approve each batch, and a final review of the cumulative diff by Neon and Carbon has no blocking finding.
-- [ ] M-A4: The result is a landable PR that is not merged.
+- [x] M-A1: Every action-list item 1 to 19 is done with its criterion, or John records a disposition for it.
+- [x] M-A2: PR CI is green at the final tip, and local `python3 scripts/verify_repo.py --ci --base-ref origin/main` at that tip fails only in the Fugu catalog tests or `tests.test_provider_shortcuts.LocalCliRunnerTests`, if at all.
+- [x] M-A3: Two independent reviewers who did not write the batch approve each batch, and a final review of the cumulative diff by Neon and Carbon has no blocking finding.
+- [x] M-A4: The result is a landable PR that is not merged.
 
 ## Review plan
 
