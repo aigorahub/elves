@@ -51,17 +51,33 @@ lanes:
 
 
 def _lane(lane_id, surfaces, depends_on=()):
+    # Each lane owns its own batch so fixtures never share a batch id, which the
+    # validator refuses. Ln owns B(n+1), so B1 stays an unowned trunk batch.
+    number = lane_id[1:]
+    batch = f"B{int(number) + 1}" if lane_id.startswith("L") and number.isdigit() else "B2"
     return {
         "id": lane_id,
         "name": f"Lane {lane_id}",
         "depends_on": list(depends_on),
         "owned_surfaces": list(surfaces),
-        "batches": ["B2"],
+        "batches": [batch],
     }
 
 
 def _plan_with_block(block_body: str) -> str:
     return f"# Plan\n\n## Lanes\n\n```yaml\n{block_body}```\n"
+
+
+def _two_lane_plan(trunk: str, *, batches=("B2", "B3"), depends_on=((), ())) -> str:
+    lanes = "".join(
+        f"  - id: L{n}\n"
+        f"    name: Lane {n}\n"
+        f"    depends_on: [{', '.join(deps)}]\n"
+        f"    owned_surfaces: [dir{n}/]\n"
+        f"    batches: [{batch}]\n"
+        for n, (batch, deps) in enumerate(zip(batches, depends_on), start=1)
+    )
+    return _plan_with_block(f"{trunk}lanes:\n{lanes}")
 
 
 class LanesGrammarTests(unittest.TestCase):
@@ -283,13 +299,16 @@ class WidthTestTests(unittest.TestCase):
         )
 
     def test_cross_lane_dependency_declines_structural_width(self) -> None:
-        lanes = [_lane("L1", ["a/"]), _lane("L2", ["b/"], depends_on=["L1"])]
-        result = pl.width_test(lanes, timings=self.GOOD_TIMINGS)
-        self.assertFalse(result["parallel"])
-        self.assertIn(
-            "parallel_declined:structural_width:cross_lane_dependency",
-            result["declined"],
-        )
+        # L1 owns B2, so a dependency on B2 waits for L1 as surely as one on L1.
+        for dependency in ("L1", "B2"):
+            with self.subTest(dependency=dependency):
+                lanes = [_lane("L1", ["a/"]), _lane("L2", ["b/"], depends_on=[dependency])]
+                result = pl.width_test(lanes, timings=self.GOOD_TIMINGS)
+                self.assertFalse(result["parallel"])
+                self.assertIn(
+                    "parallel_declined:structural_width:cross_lane_dependency",
+                    result["declined"],
+                )
 
     def test_trunk_dependency_does_not_fail_structural_width(self) -> None:
         lanes = [_lane("L1", ["a/"], depends_on=["B1"]), _lane("L2", ["b/"])]
@@ -673,6 +692,79 @@ class LanesCliTests(unittest.TestCase):
             payload["issues"][0]["code"], "parallel_lanes_surface_overlap"
         )
         self.assertEqual(payload["parallel_preference"], "auto")
+
+    def _validate_and_plan(self, content: str):
+        # Timings and the auto preference pass every width gate, so only the
+        # partition check can stop `lanes plan` from recommending parallel lanes.
+        with tempfile.TemporaryDirectory() as raw:
+            base = Path(raw)
+            plan = self._write_plan(base, content)
+            timings = base / "timings.json"
+            timings.write_text(
+                json.dumps({"worker_seconds": 100, "driver_seconds": 10}),
+                encoding="utf-8",
+            )
+            env = self._parallel_env(base, "auto")
+            validate = self._run("validate", "--plan", str(plan), "--json", env=env)
+            recommend = self._run(
+                "plan", "--plan", str(plan), "--timings", str(timings), "--json", env=env
+            )
+        return json.loads(validate.stdout), validate.returncode, json.loads(recommend.stdout)
+
+    def test_shared_or_sibling_lane_batch_is_refused(self) -> None:
+        cases = {
+            "C5a_batch_in_two_lanes": (
+                _two_lane_plan("trunk: [B1]\n", batches=("B2", "B2")),
+                "parallel_lanes_batch_shared",
+            ),
+            "batch_in_lane_and_trunk": (
+                _two_lane_plan("trunk: [B1]\n", batches=("B1", "B3")),
+                "parallel_lanes_batch_in_trunk",
+            ),
+            "C5b_depends_on_sibling_lane_batch": (
+                _two_lane_plan("trunk: [B1]\n", depends_on=((), ("B2",))),
+                "parallel_lanes_dependency_cross_lane",
+            ),
+            "C5b_with_declared_empty_trunk": (
+                _two_lane_plan("trunk: []\n", depends_on=((), ("B2",))),
+                "parallel_lanes_dependency_cross_lane",
+            ),
+        }
+        for case, (content, code) in cases.items():
+            with self.subTest(case=case):
+                payload, exit_code, decision = self._validate_and_plan(content)
+                self.assertEqual(exit_code, 1, f"validate accepted the plan: {payload}")
+                self.assertFalse(payload["ok"], payload)
+                self.assertEqual([i["code"] for i in payload["issues"]], [code])
+                self.assertIn(
+                    pl.DECLINE_PARTITION_INVALID,
+                    decision["declined"],
+                    f"plan did not refuse: {decision}",
+                )
+                self.assertFalse(decision["parallel"], decision)
+                self.assertEqual([i["code"] for i in decision["issues"]], [code])
+
+    def test_b0_and_unowned_batch_dependencies_are_accepted(self) -> None:
+        cases = {
+            # C4: the plan template treats B0 and B1 as equal starts.
+            "C4_B0_trunk_dependency": _two_lane_plan(
+                "trunk: [B0]\n", depends_on=(("B0",), ("B0",))
+            ),
+            "C4_B0_dependency_without_trunk": _two_lane_plan(
+                "", depends_on=(("B0",), ("B0",))
+            ),
+            # A batch dependency need not be listed in the trunk.
+            "batch_in_no_lane_and_not_in_trunk": _two_lane_plan(
+                "trunk: [B1]\n", depends_on=(("B7",), ())
+            ),
+        }
+        for case, content in cases.items():
+            with self.subTest(case=case):
+                payload, exit_code, decision = self._validate_and_plan(content)
+                self.assertEqual(exit_code, 0, f"validate refused the plan: {payload}")
+                self.assertEqual(payload["issues"], [])
+                self.assertTrue(decision["parallel"], decision)
+                self.assertEqual(decision["declined"], [])
 
     def test_plan_rejects_malformed_parallel_preference(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
