@@ -6948,6 +6948,16 @@ def reconstruct_missing_report(
     state.head = tip
     state.completed_at = state.completed_at or _utc_now()
     state.blocker = None
+    # The protected-ref check above read origin after the validated clean exit
+    # and found no movement. It attests this completion as the monitor's
+    # terminal audit would: any deferral ends and the remote audit freezes here.
+    audited_at = _utc_now()
+    state.remote_ref_audit_deferred_at = None
+    state.remote_ref_audit_frozen_at = audited_at
+    state.monitor_cache = {
+        **(state.monitor_cache or {}),
+        "last_remote_audit_at": audited_at,
+    }
     try:
         from .confidence_sidecar import (  # noqa: PLC0415
             latest_confidence_from_sidecars,

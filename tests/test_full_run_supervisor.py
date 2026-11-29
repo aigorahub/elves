@@ -7796,7 +7796,15 @@ class FullRunLifecycleTests(unittest.TestCase):
         # inside the audit cadence still reads origin.
         retried = monitor_full_run(self.repo, session_id=self.session)
         self.assertTrue(retried["remote_all_ref_audit"], retried)
+        # One successful read clears the deferral, and the cadence applies again.
+        away.rename(remote)
+        monitor_full_run(self.repo, session_id=self.session)
+        settled = monitor_full_run(self.repo, session_id=self.session)
+        self.assertFalse(settled["remote_all_ref_audit"], settled)
 
+        # Origin goes away inside the cadence, with no deferral recorded, and the
+        # worker exits. The poll that validates the exit still reads origin.
+        remote.rename(away)
         launch_full_run(self.repo, session_id=self.session)
         deadline = time.time() + 30
         status = monitor_full_run(self.repo, session_id=self.session, stale_after_seconds=60)
@@ -7822,6 +7830,46 @@ class FullRunLifecycleTests(unittest.TestCase):
         restored = monitor_full_run(self.repo, session_id=self.session)
         self.assertNotEqual(restored["next_action"], "final_readiness", restored)
         self.assertIn("remote::origin::refs/heads/teammate", restored["blocker"] or "")
+
+    def test_reconstructed_completion_freezes_its_remote_audit(self) -> None:
+        # Carbon B6 review: host reconstruction marked the run complete after a
+        # clean remote audit but left any deferral in place and did not freeze
+        # the remote audit, so a later teammate push failed the run and an
+        # offline origin took readiness back.
+        script = FAKE_DEVIN.replace(
+            "os.replace(_report_tmp, report)\n", "_report_tmp.unlink()\n"
+        )
+        with mock.patch.dict(os.environ, self._devin_clean_env(), clear=True):
+            remote = self._launch_fake_devin(script)
+            away = Path(self.tmp.name) / "origin-away.git"
+            exited = self._poll_until(
+                lambda s: s["state"] in {"complete", "failed", "blocked"}
+            )
+            self.assertEqual(exited["next_action"], "driver_wake_reconcile", exited)
+            remote.rename(away)
+            monitor_full_run(self.repo, session_id=self.session)
+            away.rename(remote)
+
+            reconstructed = reconstruct_missing_report(
+                self.repo, session_id=self.session, host_tests_pass=True
+            )
+            self.assertTrue(reconstructed["ok"], reconstructed)
+            subprocess.run(
+                ["git", "--git-dir", str(remote), "update-ref", "refs/heads/teammate", self.start_head],
+                check=True,
+            )
+            later = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(
+                (later["state"], later["next_action"]),
+                ("complete", "final_readiness"),
+                later,
+            )
+            remote.rename(away)
+            offline = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(offline["state"], "complete", offline)
+            self.assertNotEqual(
+                offline["next_action"], "driver_wake_remote_audit_deferred", offline
+            )
 
     def _launch_fake_devin(self, script: str) -> Path:
         """Prepare and launch a production Devin run against a local bare origin.
@@ -7859,10 +7907,9 @@ class FullRunLifecycleTests(unittest.TestCase):
         return status
 
     def test_unreachable_origin_at_production_finalization_defers_readiness(self) -> None:
-        # Follow-up finding 1: an unreadable origin failed a good run. The poll
-        # that sees the exit usually skips the monitor's own remote read, so the
-        # production finalization is the first to find origin unreachable. The run
-        # now stays complete, readiness waits, and one successful read releases it.
+        # Follow-up finding 1: an unreadable origin failed a good run at its
+        # production finalization. The run now stays complete, readiness and the
+        # finalization wait, and one successful read releases both.
         release = Path(self.tmp.name) / "release-worker"
         script = FAKE_DEVIN.replace(
             'pause = os.environ.get("ELVES_FAKE_DEVIN_PAUSE")',
@@ -7902,18 +7949,18 @@ class FullRunLifecycleTests(unittest.TestCase):
         # Follow-up finding 1: a teammate's push after completion demoted
         # `complete` to `failed`. The poll that confirms readiness with a
         # successful origin read freezes the remote audit, so later origin
-        # activity is not judged as worker movement.
+        # activity is not judged as worker movement. The push comes right after
+        # the first completed poll, as with one `full-run-await` call; that poll
+        # is usually incremental and reads origin only inside reconcile.
         with mock.patch.dict(os.environ, self._devin_clean_env(), clear=True):
             remote = self._launch_fake_devin(FAKE_DEVIN)
             completed = self._poll_until(lambda s: s["state"] in {"complete", "failed"})
-            self.assertEqual(completed["state"], "complete", completed)
-            attested = monitor_full_run(self.repo, session_id=self.session)
             self.assertEqual(
-                (attested["state"], attested["next_action"]),
+                (completed["state"], completed["next_action"]),
                 ("complete", "final_readiness"),
-                attested,
+                completed,
             )
-            self.assertTrue(attested["check_summary"]["reconcile_ok"], attested)
+            self.assertTrue(completed["check_summary"]["reconcile_ok"], completed)
 
             subprocess.run(
                 ["git", "--git-dir", str(remote), "update-ref", "refs/heads/teammate", self.start_head],

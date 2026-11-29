@@ -594,6 +594,13 @@ def monitor_full_run(
             "complete run omitted one or more planned high-risk checkpoints"
         )
 
+    # The poll that validates the worker's exit decides completion, so it reads
+    # origin even inside the audit cadence: a completion is never judged, or
+    # frozen, on a remote audit taken while the worker could still move refs.
+    if exit_record is not None and not include_remote_audit:
+        include_remote_audit = True
+        resolved_depth = "full"
+
     # Protected refs: any movement blocks readiness (policy trust, not OS sandbox).
     # Incremental healthy polls verify local refs only; remote all-ref audit runs
     # on a bounded cadence and always at terminal/safety depth, until a validated
