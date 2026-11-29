@@ -6960,9 +6960,10 @@ def reconstruct_missing_report(
     state.blocker = None
     # The protected-ref check above read origin after the validated clean exit
     # and found no movement. It attests this completion as the monitor's
-    # terminal audit would: any deferral ends and the remote audit freezes here.
+    # terminal audit would, so no prior deferral or pending delta remains.
     audited_at = _utc_now()
     state.remote_ref_audit_deferred_at = None
+    state.pending_remote_ref_delta = None
     state.remote_ref_audit_frozen_at = audited_at
     state.monitor_cache = {
         **(state.monitor_cache or {}),

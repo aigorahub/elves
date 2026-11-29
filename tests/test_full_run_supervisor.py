@@ -7890,16 +7890,27 @@ class FullRunLifecycleTests(unittest.TestCase):
                 lambda s: s["state"] in {"complete", "failed", "blocked"}
             )
             self.assertEqual(exited["next_action"], "driver_wake_reconcile", exited)
+            teammate_ref = "refs/heads/teammate"
+            subprocess.run(
+                ["git", "--git-dir", str(remote), "update-ref", teammate_ref, self.start_head],
+                check=True,
+            )
+            pending = monitor_full_run(self.repo, session_id=self.session)
+            self.assertIn(f"remote::origin::{teammate_ref}", pending["remote_ref_delta"])
             remote.rename(away)
             monitor_full_run(self.repo, session_id=self.session)
             away.rename(remote)
+            subprocess.run(
+                ["git", "--git-dir", str(remote), "update-ref", "-d", teammate_ref],
+                check=True,
+            )
 
             reconstructed = reconstruct_missing_report(
                 self.repo, session_id=self.session, host_tests_pass=True
             )
             self.assertTrue(reconstructed["ok"], reconstructed)
             subprocess.run(
-                ["git", "--git-dir", str(remote), "update-ref", "refs/heads/teammate", self.start_head],
+                ["git", "--git-dir", str(remote), "update-ref", teammate_ref, self.start_head],
                 check=True,
             )
             later = monitor_full_run(self.repo, session_id=self.session)
