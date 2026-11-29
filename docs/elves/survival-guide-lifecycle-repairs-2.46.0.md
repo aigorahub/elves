@@ -53,10 +53,10 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 | Batch | Status | Close commit | Reviewers | Verdict |
 |---|---|---|---|---|
 | B1 | reviewed | `3852e7a` | Neon, Carbon | APPROVE, APPROVE |
-| B2 | in progress | | | |
+| B2 | reviewed | `09a1b7f` | Carbon, Neon | APPROVE, APPROVE |
 | B3 | reviewed | `5bd99d5` | Neon, Carbon | APPROVE, APPROVE |
-| B4 | in progress | | | |
-| B5 | pending | | | |
+| B4 | reviewed | `8051e4f` | Carbon, Neon | APPROVE, APPROVE (delta APPROVE) |
+| B5 | in progress | | | |
 | B6 | revising | `07a9164` | Neon, Carbon | CHANGES REQUIRED, CHANGES REQUIRED |
 | B8 | in progress | | | |
 | B7 | pending | | | |

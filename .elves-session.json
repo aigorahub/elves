@@ -59,37 +59,37 @@
    "acceptance": [
     {
      "criterion": "After reserve, merge M, and one more driver commit that edits a lane-owned path, `reconcile --outcome integrated --merged-head M` records `merged_head = M` and `readiness_check` passes at HEAD (item 13).",
-     "evidence": "",
+     "evidence": "test_cli_reconcile_names_the_reserved_merge_after_the_driver_commits_again (later driver commit edits a lane-owned path) at 09a1b7f; Neon and Carbon APPROVE.",
      "id": "B2-A1",
-     "met": false
+     "met": true
     },
     {
      "criterion": "The flag refuses a commit off HEAD's first-parent chain and a commit with other parents or another tree; without the flag the pinned refusal stays (item 13).",
-     "evidence": "",
+     "evidence": "test_merged_head_must_be_the_reserved_merge_on_the_driver_branch (other tree, other parents, second-parent-only) at 09a1b7f; pinned test_reconcile_rejects_ambiguous_modified_merge unchanged; Neon and Carbon APPROVE.",
      "id": "B2-A2",
-     "met": false
+     "met": true
     },
     {
      "criterion": "After L1 is cancelled, a new lane L3 with L1's surfaces on a fresh worktree, branch, and session registers as pending; a cancelled lane's worktree, branch, or session still cannot be reused, and two active lanes still cannot overlap (item 16, criterion T2 and its guard).",
-     "evidence": "",
+     "evidence": "test_cancelled_lane_releases_its_surfaces_to_a_fresh_replacement (identity reuse refused, active overlap refused) at 09a1b7f; Neon and Carbon APPROVE.",
      "id": "B2-A3",
-     "met": false
+     "met": true
     },
     {
      "criterion": "With L2 depending on cancelled L1, the driver cancels L2, registers L2' depending on L3, integrates L3, fast-forwards the L2' checkout to the new driver tip, and starts L2' (item 16).",
-     "evidence": "",
+     "evidence": "test_dependant_of_a_cancelled_lane_is_replaced_and_starts_after_the_replacement (fast-forward to the driver tip before start) at 09a1b7f; Neon and Carbon APPROVE.",
      "id": "B2-A4",
-     "met": false
+     "met": true
     },
     {
      "criterion": "`start` on a lane whose dependency was cancelled gets a message that names the cancellation, and `references/parallelves.md` states the replacement rule (item 16).",
-     "evidence": "",
+     "evidence": "Same test: start names the cancelled dependency; references/parallelves.md replacement rule at 09a1b7f; Neon and Carbon APPROVE.",
      "id": "B2-A5",
-     "met": false
+     "met": true
     }
    ],
    "id": "B2",
-   "status": "in_progress"
+   "status": "complete"
   },
   {
    "acceptance": [
@@ -125,37 +125,37 @@
    "acceptance": [
     {
      "criterion": "`--exec`, `exec_process`, the dead bounded-exec and process-supervision code, `humanize_grok_failure`, the dead print branches, and their mock-only tests are gone, and the help text no longer mentions `--exec`; `implement launch --exec` and `implement resume-batch --exec` are both refused and leave `state.json` unchanged (item 17).",
-     "evidence": "",
+     "evidence": "CliIntegrationTests.test_cli_exec_is_refused_and_leaves_state_unchanged at 8f8b1c5 (deletions in fe61daa); Carbon and Neon APPROVE.",
      "id": "B4-A1",
-     "met": false
+     "met": true
     },
     {
      "criterion": "The `--exec` and `error_human` doc lines are removed from the three references and from `docs/elves/learnings.md:325`, and the legacy launch prompt has a cancel paragraph: the host stops the worker, then the operator runs `gate --cwd <worktree> --batch N` and `resume-batch --session-id <id>` (item 12 part).",
-     "evidence": "",
+     "evidence": "Doc edits in fe61daa (three references, learnings.md, .ai-docs) and the legacy cancel paragraph; Carbon and Neon APPROVE.",
      "id": "B4-A2",
-     "met": false
+     "met": true
     },
     {
      "criterion": "Legacy `prepare_implement` and `launch_payload` refuse `omp-cli`, including a legacy state already saved with `omp-cli`, with a hint to the omp full-run or native-worker route; the full-run omp tests and `tests/test_cobbler_agents_implement.py:157-180` still pass (item 18).",
-     "evidence": "",
+     "evidence": "test_prepare_refuses_omp_before_state_write and test_launch_refuses_saved_omp_state_before_probe_or_write (implement_omp_use_full_run) at 8f8b1c5; Carbon and Neon APPROVE.",
      "id": "B4-A3",
-     "met": false
+     "met": true
     },
     {
      "criterion": "A bare `implement prepare` rerun through the CLI for the same session, with the session id omitted or repeated, keeps the recorded worktree and route (adapter, model, executable, branch, lane, Git mode, permission mode) for a non-default route; first-call defaults are unchanged; an explicit adapter change does not carry provider-specific values across; a new session clears `last_batch` and `last_packet` and is not bound to the old worktree; the merged values pass the Fugu-route and `dontAsk` checks (item 15, criteria L5, the L5 guard, C8, C9).",
-     "evidence": "",
+     "evidence": "test_prepare_rerun_keeps_the_session_worktree_and_a_new_session_drops_it, test_cli_bare_prepare_rerun_keeps_the_recorded_route, test_prepare_adapter_change_drops_provider_values_and_checks_merged_mode at 8f8b1c5, extended in 8051e4f; Carbon and Neon APPROVE, delta APPROVE.",
      "id": "B4-A4",
-     "met": false
+     "met": true
     },
     {
      "criterion": "The strict public-API gate passes, with one `api-break-approvals.json` entry for each break the gate reports, at `release: \"Unreleased\"`.",
-     "evidence": "",
+     "evidence": "Strict public-API compatibility gate ok with 2 approvals at Unreleased (implement launch, implement resume-batch), checked by Carbon via verify_repo.check_public_api(release_version='Unreleased'); Carbon and Neon APPROVE.",
      "id": "B4-A5",
-     "met": false
+     "met": true
     }
    ],
    "id": "B4",
-   "status": "in_progress"
+   "status": "complete"
   },
   {
    "acceptance": [
@@ -185,7 +185,7 @@
     }
    ],
    "id": "B5",
-   "status": "pending"
+   "status": "in_progress"
   },
   {
    "acceptance": [
