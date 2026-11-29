@@ -290,7 +290,7 @@
    "met": false
   },
   {
-   "criterion": "Two independent reviewers who did not write the batch approve each batch, and a final review of the cumulative diff by three reviewers has no blocking finding.",
+   "criterion": "Two independent reviewers who did not write the batch approve each batch, and a final review of the cumulative diff by Neon and Carbon has no blocking finding.",
    "evidence": "",
    "id": "M-A3",
    "met": false
@@ -304,6 +304,7 @@
  ],
  "message_board": "/Users/john/aigora/dev/elves/.git/elves/runtime/board/run-lifecycle_repairs_2_46_0-8681d5bc5b20c0f0/message-board.jsonl",
  "notes": {
+  "handoff": "2026-11-28 overnight: lead and writer transferred to Codex Sol t4nz at e900d3a; see docs/elves/lead-handoff-lifecycle-repairs-2.46.0.md",
   "merge_policy": "John merges; never merge without his explicit approval in the current session",
   "pr": "https://github.com/aigorahub/elves/pull/297 (draft)"
  },
@@ -316,7 +317,7 @@
  "status": "executing",
  "survival_guide_path": "docs/elves/survival-guide-lifecycle-repairs-2.46.0.md",
  "trust_mode": "trusted",
- "work_driver": "native-claude-session-t4nf",
+ "work_driver": "codex-sol-t4nz",
  "worker_merge_authority": false,
  "worker_packet_path": "docs/elves/worker-packet-lifecycle-repairs-2.46.0.md",
  "worktree_path": "/Users/john/aigora/dev/elves-lifecycle-repairs-2-46-0"

@@ -46,7 +46,7 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 
 ## Current State
 
-- Phase: executing (resumed by John after the pause). t4nf on B5 gates and commit, then B6 suite rerun, B8, B7. B6 Review `b853f75` in delta review with Neon and Carbon.
+- Phase: executing. Driver and only writer: Codex Sol t4nz (John, overnight 2026-11-28). Read docs/elves/lead-handoff-lifecycle-repairs-2.46.0.md and .elves/runtime/handoff-t4nf/HANDOFF.md. Next: finish B8 from e900d3a.
 
 ## Batch Status
 

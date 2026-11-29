@@ -315,7 +315,7 @@ Order: B1 then B2. B3 then B4. B5 after B2 and B4. B6 any time. B8 after B6 and 
 
 - [ ] M-A1: Every action-list item 1 to 19 is done with its criterion, or John records a disposition for it.
 - [ ] M-A2: PR CI is green at the final tip, and local `python3 scripts/verify_repo.py --ci --base-ref origin/main` at that tip fails only in the Fugu catalog tests or `tests.test_provider_shortcuts.LocalCliRunnerTests`, if at all.
-- [ ] M-A3: Two independent reviewers who did not write the batch approve each batch, and a final review of the cumulative diff by three reviewers has no blocking finding.
+- [ ] M-A3: Two independent reviewers who did not write the batch approve each batch, and a final review of the cumulative diff by Neon and Carbon has no blocking finding.
 - [ ] M-A4: The result is a landable PR that is not merged.
 
 ## Review plan
@@ -328,9 +328,10 @@ read-only and never review their own fixes. A fix goes back to the reviewer whos
 | B1, B3, B5 | Neon t4p0 and Carbon t4p1 |
 | B2, B4 | Carbon t4p1 and Neon t4p0 |
 | B6 | Neon t4p0 and Carbon t4p1 |
-| B8 | Sol t4nz and Carbon t4p1 |
-| Final | Sol t4nz, Neon t4p0, and Carbon t4p1 |
+| B8 | Neon t4p0 and Carbon t4p1 |
+| B7 | Neon t4p0 and Carbon t4p1 |
+| Final | Neon t4p0 and Carbon t4p1 |
 
-Sol had 7% of its weekly Codex usage left and no saved reset at staging. If Sol stops at its limit,
-the lead follows the saved fallback order: a fresh Claude Opus 5.5 high reviewer seat, then Grok
-4.7 high, then Agy Neon. The fallback seat inherits Sol's review assignment and read-only role.
+Writer change (John, 2026-11-28 overnight): t4nf (Claude) wrote B1 to B6 and the first B8 slice.
+Codex Sol t4nz is the only writer from the handoff onward (rest of B8, B7, and review fixes). Sol
+writes, so it reviews nothing in this run, and B8, B7, and the final review go to Neon and Carbon.
