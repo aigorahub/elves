@@ -208,7 +208,7 @@ completed. The remote ref audit stays due, and readiness waits for one successfu
 origin stays unreadable, `full-run-reconcile` refuses with the reason `remote_ref_audit_deferred`.
 
 `driver_wake_remote_ref_rebaseline` means origin refs other than the feature branch moved.
-Readiness, reconcile, and report reconstruction stay blocked. The monitor output holds the delta
+Readiness, reconcile, and report reconstruction stay blocked. The monitor's `--json` output holds the delta
 in `remote_ref_delta` and its digest in `remote_ref_delta_digest`. The driver inspects the delta
 and decides. If the movement is acceptable, the driver runs `full-run-monitor` (or
 `full-run-await`) with `--ack-remote-ref-delta <digest>`. That re-baselines exactly the refs in
@@ -217,6 +217,10 @@ that delta, and the call returns when the wake clears. A healthy run then parks 
 delta is refused with `full_run_rebaseline_ack_stale`, and the refusal hint shows the current
 delta and its digest. An acknowledgement with no pending delta, or while origin cannot be read, is
 refused with `full_run_rebaseline_ack_invalid`. There is no blanket re-baseline.
+
+The trusted full-run contract assigns acknowledgement to the driver. The remote ref
+acknowledgement and `--ack-high-risk-checkpoint` use the same policy trust model. Neither
+command authenticates the caller separately from the worker's OS user.
 
 A completed run freezes its remote audit after one successful origin read at the validated exit.
 After that, the monitor does not audit origin refs for that run. A resume clears the freeze.

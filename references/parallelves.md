@@ -36,8 +36,8 @@ supervised session. Host-by-host invocation parity lives in the Parallelves pari
 A trusted full-run lane treats origin movement outside its own feature branch as the
 `driver_wake_remote_ref_rebaseline` wake, not as a lane failure. Full-run lanes that share one
 origin therefore wake each other, because each lane's branch push creates or moves a ref outside
-every other lane's feature branch. The driver inspects the delta in that lane's monitor output. If
-it names only sibling lane branches, the driver acknowledges its digest with
+every other lane's feature branch. The driver inspects the delta in that lane's monitor
+`--json` output. If the movement is acceptable, the driver acknowledges its digest with
 `--ack-remote-ref-delta` on that lane's monitor or await call. Otherwise the driver stops that lane
 with `full-run-stop`. A lane whose origin is its own bare mirror sees only pushes to that mirror.
 The full-run wake contract is in [`grok-open-source-worker.md`](grok-open-source-worker.md).

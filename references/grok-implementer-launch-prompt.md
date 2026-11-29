@@ -134,7 +134,8 @@ remote ref audit stays due, and readiness waits for one successful read. While o
 unreadable, `full-run-reconcile` refuses with the reason `remote_ref_audit_deferred`.
 `driver_wake_remote_ref_rebaseline` means origin refs other than the feature branch moved.
 Readiness, reconcile, and report reconstruction stay blocked. Inspect `remote_ref_delta` in the
-monitor output and decide. If the movement is acceptable, pass `remote_ref_delta_digest` to
+monitor's `--json` output and decide. If the movement is acceptable, pass
+`remote_ref_delta_digest` to
 `--ack-remote-ref-delta` on `full-run-monitor` or `full-run-await`. Otherwise end the run with
 `full-run-stop`. A digest of any other delta is refused with `full_run_rebaseline_ack_stale`, and
 the hint shows the current delta and its digest. There is no blanket re-baseline. A completed run

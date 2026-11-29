@@ -5837,6 +5837,44 @@ class EventSalvageAndDeliveryTests(unittest.TestCase):
                     stdout.getvalue(),
                 )
 
+    def test_cli_ack_remote_ref_delta_reaches_monitor_and_await(self) -> None:
+        import cobbler_agents as cli_mod
+
+        digest = "a" * 64
+        cases = (
+            (
+                "monitor_full_run",
+                ["implement", "full-run-monitor", "--session-id", "s1"],
+            ),
+            (
+                "await_full_run",
+                ["implement", "full-run-await", "--session-id", "s1", "--quiet"],
+            ),
+            # `full-run-monitor --wait` parses with the monitor parser and
+            # dispatches to await, so the monitor flag must reach await too.
+            (
+                "await_full_run",
+                ["implement", "full-run-monitor", "--session-id", "s1", "--wait"],
+            ),
+        )
+        for target, argv in cases:
+            for ack in (digest, None):
+                with self.subTest(target=target, argv=argv, ack=ack):
+                    flag = ["--ack-remote-ref-delta", ack] if ack else []
+                    with (
+                        mock.patch.object(
+                            cli_mod, target, return_value={"state": "healthy"}
+                        ) as called,
+                        mock.patch.object(sys, "stdout", io.StringIO()),
+                        mock.patch.object(sys, "stderr", io.StringIO()),
+                    ):
+                        code = cli_mod.main([*argv, *flag, "--json"])
+                    self.assertEqual(code, 0)
+                    called.assert_called_once()
+                    self.assertEqual(
+                        called.call_args.kwargs["acknowledge_remote_ref_delta"], ack
+                    )
+
 
 class WorkerEffortAuthorityTests(unittest.TestCase):
     """B2: one normalized default authority plus persisted explicitness."""
