@@ -1,5 +1,5 @@
 ---
-version: "2.45.1"
+version: "2.46.0"
 ---
 
 # Elves: Codex repository adapter
