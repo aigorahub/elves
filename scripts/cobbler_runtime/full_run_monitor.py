@@ -61,6 +61,7 @@ def monitor_full_run(
     session_id: str,
     stale_after_seconds: int = DEFAULT_STALE_SECONDS,
     acknowledge_high_risk_checkpoint: str | None = None,
+    acknowledge_remote_ref_delta: str | None = None,
     depth: str | None = None,
     force_full: bool = False,
 ) -> dict[str, Any]:
@@ -69,6 +70,8 @@ def monitor_full_run(
     ``depth`` may be ``incremental`` or ``full``. When omitted, healthy polls use
     incremental reconciliation (liveness + local refs + events) and terminal or
     safety wakes force full remote-audit + deep Git reconciliation.
+    ``acknowledge_remote_ref_delta`` is the digest of the pending origin delta;
+    it re-baselines exactly the refs in that delta.
     """
     _refresh_helpers()
     state = load_state(repo_root, session_id)
@@ -77,6 +80,7 @@ def monitor_full_run(
     initial_blocker = state.blocker
     initial_completed_at = state.completed_at
     initial_pending_checkpoint = state.pending_high_risk_checkpoint
+    initial_pending_remote_ref_delta = state.pending_remote_ref_delta
     initial_acknowledged_checkpoints = tuple(
         state.acknowledged_high_risk_checkpoints
     )
@@ -107,6 +111,7 @@ def monitor_full_run(
     if (
         force_full
         or acknowledge_high_risk_checkpoint is not None
+        or acknowledge_remote_ref_delta is not None
         or state.status in _TERMINAL_STATE_STATUSES
         or (state.next_action or "").startswith("driver_wake_")
     ):
@@ -601,42 +606,80 @@ def monitor_full_run(
         include_remote_audit = True
         resolved_depth = "full"
 
-    # Protected refs: any movement blocks readiness (policy trust, not OS sandbox).
-    # Incremental healthy polls verify local refs only; remote all-ref audit runs
-    # on a bounded cadence and always at terminal/safety depth, until a validated
-    # completion freezes it.
-    audit_remote = include_remote_audit and state.remote_ref_audit_frozen_at is None
-    remote_read_ok = False
-    remote_unavailable: str | None = None
+    # Protected refs (policy trust, not OS sandbox). Local movement fails the run.
+    # Origin is read on a bounded cadence and always at terminal/safety depth,
+    # until a validated completion freezes it. Anyone with push access can move
+    # origin, so a remote change is a driver wake that holds readiness until the
+    # driver acknowledges the digest of the exact delta; it is never a failure
+    # and never a silent re-baseline.
     try:
         protected_errors = verify_protected_refs_unchanged(
             Path(repo_root),
             state.protected_refs or {},
             feature_branch=state.branch,
-            include_remote=audit_remote,
+            include_remote=False,
             exclude_routine_local_refs=True,
         )
-        remote_read_ok = audit_remote
     except ValidationIssue as issue:
-        if issue.code != "full_run_remote_refs_unavailable":
-            protected_errors = [issue.message]
-        else:
-            # The failed read discarded the local comparison too, and local
-            # movement must still fail closed in this poll.
-            remote_unavailable = issue.message
-            try:
-                protected_errors = verify_protected_refs_unchanged(
-                    Path(repo_root),
-                    state.protected_refs or {},
-                    feature_branch=state.branch,
-                    include_remote=False,
-                    exclude_routine_local_refs=True,
-                )
-            except ValidationIssue as local_issue:
-                protected_errors = [local_issue.message]
+        protected_errors = [issue.message]
+    audit_remote = include_remote_audit and state.remote_ref_audit_frozen_at is None
+    remote_delta: dict[str, Any] | None = None
+    remote_unavailable: str | None = None
+    if audit_remote:
+        try:
+            remote_delta = remote_protected_ref_delta(
+                Path(repo_root),
+                state.protected_refs or {},
+                feature_branch=state.branch,
+            )
+        except ValidationIssue as issue:
+            if issue.code == "full_run_remote_refs_unavailable":
+                remote_unavailable = issue.message
+            else:
+                protected_errors.append(issue.message)
+    if acknowledge_remote_ref_delta is not None:
+        if not state.pending_remote_ref_delta:
+            raise ValidationIssue(
+                "full_run_rebaseline_ack_invalid",
+                "No remote ref re-baseline is pending for this run",
+            )
+        if remote_delta is None:
+            raise ValidationIssue(
+                "full_run_rebaseline_ack_invalid",
+                "Origin could not be read, so the re-baseline digest cannot be verified",
+            )
+        current_digest = remote_ref_delta_digest(remote_delta)
+        if str(acknowledge_remote_ref_delta) != current_digest:
+            raise ValidationIssue(
+                "full_run_rebaseline_ack_stale",
+                "The digest is not the digest of the current origin delta; inspect "
+                "the current delta in the hint and acknowledge its digest",
+                hint=json.dumps(
+                    {
+                        "remote_ref_delta": remote_delta,
+                        "remote_ref_delta_digest": current_digest,
+                    },
+                    sort_keys=True,
+                ),
+            )
+        rebaselined = dict(state.protected_refs or {})
+        for ref, row in remote_delta.items():
+            if row["after"] is None:
+                rebaselined.pop(ref, None)
+            else:
+                rebaselined[ref] = row["after"]
+        state.protected_refs = rebaselined
+        # Reconcile later in this poll reads the state file, so the acknowledged
+        # baseline is written now, apart from this poll's other changes.
+        persisted = load_state(repo_root, session_id)
+        persisted.protected_refs = rebaselined
+        save_state(repo_root, persisted)
+        remote_delta = {}
+    remote_read_ok = remote_delta is not None
     if remote_read_ok:
         cache["last_remote_audit_at"] = _utc_now()
         state.remote_ref_audit_deferred_at = None
+        state.pending_remote_ref_delta = remote_delta or None
     elif remote_unavailable is not None:
         state.remote_ref_audit_deferred_at = (
             state.remote_ref_audit_deferred_at or _utc_now()
@@ -834,21 +877,37 @@ def monitor_full_run(
             state.next_action = initial_next_action or "final_readiness"
         state.completed_at = initial_completed_at or state.completed_at
 
-    # A deferred remote audit holds a completed run short of readiness; the next
-    # successful read releases it.
+    # Remote wakes hold a run at its resting action without changing its status:
+    # a pending origin delta waits for the driver to acknowledge its digest, and
+    # a deferred audit holds a completed run until one successful read.
     deferred_wake = "driver_wake_remote_audit_deferred"
-    if state.status == "complete" and state.next_action in {
-        "final_readiness",
-        deferred_wake,
-    }:
-        if state.remote_ref_audit_deferred_at:
+    rebaseline_wake = "driver_wake_remote_ref_rebaseline"
+    remote_wakes = {deferred_wake, rebaseline_wake}
+    resting = {
+        "pending": "launch",
+        "healthy": "parked_monitor",
+        "complete": "final_readiness",
+    }.get(state.status)
+    if resting is not None and state.next_action in {resting, *remote_wakes}:
+        if state.pending_remote_ref_delta:
+            changes = "; ".join(
+                f"{ref} {row.get('change')}"
+                for ref, row in state.pending_remote_ref_delta.items()
+            )
+            state.next_action = rebaseline_wake
+            state.blocker = (
+                f"origin refs changed outside the feature branch ({changes}); "
+                "inspect remote_ref_delta, then acknowledge remote_ref_delta_digest "
+                "or stop the run"
+            )
+        elif state.status == "complete" and state.remote_ref_audit_deferred_at:
             state.next_action = deferred_wake
             if remote_unavailable is not None:
                 state.blocker = (
                     f"remote protected-ref audit deferred: {remote_unavailable}"
                 )
-        elif state.next_action == deferred_wake:
-            state.next_action = "final_readiness"
+        elif state.next_action in remote_wakes or initial_next_action in remote_wakes:
+            state.next_action = resting
             state.blocker = None
 
     # Production finalization path: reconcile git + protected refs when complete.
@@ -865,7 +924,12 @@ def monitor_full_run(
             )
         except ValidationIssue as issue:
             reconcile_payload = {"ok": False, "error": issue.message}
-            if issue.code != "full_run_remote_refs_unavailable":
+            if issue.code == "full_run_remote_ref_rebaseline_pending":
+                # Origin changed between this poll's read and reconcile's read;
+                # the next poll reads the delta and shows its digest.
+                state.next_action = rebaseline_wake
+                state.blocker = issue.message
+            elif issue.code != "full_run_remote_refs_unavailable":
                 state.status = "failed"
                 state.blocker = issue.message
                 state.next_action = "driver_wake_error"
@@ -905,6 +969,7 @@ def monitor_full_run(
         or state.blocker != initial_blocker
         or state.completed_at != initial_completed_at
         or state.pending_high_risk_checkpoint != initial_pending_checkpoint
+        or state.pending_remote_ref_delta != initial_pending_remote_ref_delta
         or tuple(state.acknowledged_high_risk_checkpoints)
         != initial_acknowledged_checkpoints
     )
@@ -940,8 +1005,8 @@ def monitor_full_run(
         state.status == "blocked"
         and state.next_action != "driver_wake_reconcile"
     )
-    # A deferred completion can still fail when origin is read again.
-    if state.next_action == deferred_wake:
+    # A completion held by a remote wake is not settled yet.
+    if state.next_action in remote_wakes:
         settle_for_calibration = False
     if settle_for_calibration:
         try:
@@ -992,6 +1057,12 @@ def monitor_full_run(
         or state.status != "healthy",
         "monitor_depth": resolved_depth,
         "remote_all_ref_audit": audit_remote,
+        "remote_ref_delta": state.pending_remote_ref_delta,
+        "remote_ref_delta_digest": (
+            remote_ref_delta_digest(state.pending_remote_ref_delta)
+            if state.pending_remote_ref_delta
+            else None
+        ),
         "goal_launch_mode": state.goal_launch_mode,
         "report_provenance": state.report_provenance,
         "wake_conditions": sorted(PARKED_MONITOR_WAKE_CONDITIONS),
@@ -1060,6 +1131,7 @@ def await_full_run(
     sleep_fn=None,
     monotonic_fn=None,
     acknowledge_high_risk_checkpoint: str | None = None,
+    acknowledge_remote_ref_delta: str | None = None,
     follow: bool = True,
     quiet: bool = False,
     stream_writer=None,
@@ -1097,6 +1169,7 @@ def await_full_run(
             session_id=session_id,
             stale_after_seconds=stale_after_seconds,
             acknowledge_high_risk_checkpoint=acknowledge_high_risk_checkpoint,
+            acknowledge_remote_ref_delta=acknowledge_remote_ref_delta,
         )
         if follow_enabled:
             try:

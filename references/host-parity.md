@@ -43,6 +43,13 @@ Missing/partial signals retain full baseline review, while low confidence, reser
 reservation counts, and source conflicts require deeper attention. Neither host may use high
 confidence to reduce review or gates.
 
+The trusted full-run remote ref wakes are the same on every host. Local ref movement fails the
+run. Origin movement outside the feature branch raises `driver_wake_remote_ref_rebaseline`. The
+driver clears it with `--ack-remote-ref-delta <digest>` for the exact current delta, or stops the
+run. A completed run whose origin cannot be read raises `driver_wake_remote_audit_deferred` until
+one read succeeds. No host has a blanket re-baseline. The full contract is in
+[`grok-open-source-worker.md`](grok-open-source-worker.md).
+
 ## Exact-session prewalk parity
 
 Normal prewalk is supported only through a behaviorally qualified supervised transport. Required

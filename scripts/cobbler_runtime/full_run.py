@@ -149,6 +149,8 @@ from .git_contract import (
     _origin_config_digest,
     _origin_present,
     _remote_refs,
+    remote_protected_ref_delta,
+    remote_ref_delta_digest,
     snapshot_protected_refs,
     verify_protected_refs_unchanged,
 )
@@ -341,6 +343,8 @@ STATUS_KEYS = frozenset(
         "material_transition",
         "monitor_depth",
         "remote_all_ref_audit",
+        "remote_ref_delta",
+        "remote_ref_delta_digest",
         "goal_launch_mode",
         "report_provenance",
         "wake_conditions",
@@ -1838,6 +1842,10 @@ class FullRunState:
     # origin movement is not the worker's, so the remote audit stops there; local
     # refs are still verified.
     remote_ref_audit_frozen_at: str | None = None
+    # Origin refs outside the feature branch that differ from the snapshot, as
+    # last read. Anyone with push access can move them, so the driver inspects the
+    # delta and acknowledges its digest before the run can reach readiness.
+    pending_remote_ref_delta: dict[str, Any] | None = None
     # advertised_headless_entrypoint | headless_compatible_fallback | fixture | devin_prompt_file | unknown
     goal_launch_mode: str | None = None
     goal_entrypoint_advertised: bool = False
@@ -1963,6 +1971,7 @@ class FullRunState:
             "fingerprint",
             "closed_process_identity",
             "interruption_evidence",
+            "pending_remote_ref_delta",
         )
         for field_name in nullable_mapping_fields:
             value = data.get(field_name)
@@ -6182,6 +6191,7 @@ def _driver_visible_blocker(state: FullRunState) -> str | None:
         "driver_wake_provider_cancelled": "Grok provider cancelled before completion",
         "driver_wake_provider_limit": "Grok provider reached its configured turn limit",
         "driver_wake_remote_audit_deferred": "origin could not be read; remote ref audit deferred",
+        "driver_wake_remote_ref_rebaseline": "origin refs changed outside the feature branch",
         "driver_wake_error": "shared OAuth run requires driver error review",
         "stopped": "shared OAuth run was stopped",
     }
@@ -7162,13 +7172,22 @@ def reconcile_full_run_with_git(
         Path(repo_root),
         state.protected_refs or {},
         feature_branch=state.branch,
-        include_remote=state.remote_ref_audit_frozen_at is None,
+        include_remote=False,
         exclude_routine_local_refs=True,
     )
     if protected_errors:
         raise ValidationIssue(
             "protected_ref_moved",
             "; ".join(protected_errors),
+        )
+    # Origin movement waits for the driver's acknowledgement in the monitor.
+    if state.remote_ref_audit_frozen_at is None and remote_protected_ref_delta(
+        Path(repo_root), state.protected_refs or {}, feature_branch=state.branch
+    ):
+        raise ValidationIssue(
+            "full_run_remote_ref_rebaseline_pending",
+            "Origin refs outside the feature branch changed; the driver must "
+            "acknowledge the delta digest through the monitor first",
         )
     # Local + remote feature head / ancestry when remotes are present.
     local_head = tip

@@ -7709,7 +7709,13 @@ class FullRunLifecycleTests(unittest.TestCase):
             check=True,
         )
         status = monitor_full_run(self.repo, session_id=self.session)
-        self.assertEqual(status["state"], "failed", status)
+        # Origin movement is a driver wake, not a sticky failure: anyone with push
+        # access can move origin, so the driver inspects the delta.
+        self.assertEqual(status["state"], "pending", status)
+        self.assertEqual(status["next_action"], "driver_wake_remote_ref_rebaseline", status)
+        self.assertIn(
+            "remote::origin::refs/notes/remote-sentinel", status["remote_ref_delta"]
+        )
         self.assertIn(
             "remote::origin::refs/notes/remote-sentinel", status["blocker"]
         )
@@ -7944,6 +7950,97 @@ class FullRunLifecycleTests(unittest.TestCase):
                 released,
             )
             self.assertTrue(released["check_summary"]["reconcile_ok"], released)
+
+    def test_sibling_push_wakes_for_a_rebaseline_only_its_current_digest_clears(self) -> None:
+        # Criterion P1: a sibling lane's push to the shared origin failed this run
+        # for good. It is now a driver wake that carries the readable delta and its
+        # digest. Readiness, reconcile, and reconstruction wait, a worker exit while
+        # it is pending attests nothing, and only the digest of the current delta
+        # re-baselines exactly those refs.
+        with mock.patch.dict(os.environ, self._devin_clean_env(), clear=True):
+            remote = self._launch_fake_devin(FAKE_DEVIN)
+            sibling = Path(self.tmp.name) / "sibling"
+            subprocess.run(["git", "clone", "-q", str(remote), str(sibling)], check=True)
+            subprocess.run(
+                ["git", "-C", str(sibling), "push", "-q", "origin", f"{self.start_head}:refs/heads/lane-b"],
+                check=True,
+            )
+            exited = self._poll_until(lambda s: s["state"] in {"complete", "failed"})
+            self.assertEqual(exited["state"], "complete", exited)
+            self.assertEqual(
+                exited["next_action"], "driver_wake_remote_ref_rebaseline", exited
+            )
+            self.assertEqual(
+                exited["remote_ref_delta"],
+                {
+                    "remote::origin::refs/heads/lane-b": {
+                        "before": None,
+                        "after": self.start_head,
+                        "change": "created",
+                    }
+                },
+            )
+            first_digest = exited["remote_ref_delta_digest"]
+            with self.assertRaises(ValidationIssue) as pending:
+                reconcile_full_run_with_git(self.repo, session_id=self.session)
+            self.assertEqual(pending.exception.code, "full_run_remote_ref_rebaseline_pending")
+            refused = reconstruct_missing_report(
+                self.repo, session_id=self.session, host_tests_pass=True
+            )
+            self.assertFalse(refused["ok"], refused)
+
+            # The sibling pushes again before the driver acknowledges.
+            tip = subprocess.run(
+                ["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            subprocess.run(
+                ["git", "-C", str(sibling), "fetch", "-q", "origin"], check=True
+            )
+            subprocess.run(
+                ["git", "-C", str(sibling), "push", "-q", "-f", "origin", f"{tip}:refs/heads/lane-b"],
+                check=True,
+            )
+            with self.assertRaises(ValidationIssue) as stale:
+                monitor_full_run(
+                    self.repo,
+                    session_id=self.session,
+                    acknowledge_remote_ref_delta=first_digest,
+                )
+            self.assertEqual(stale.exception.code, "full_run_rebaseline_ack_stale")
+            current = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(
+                current["next_action"], "driver_wake_remote_ref_rebaseline", current
+            )
+            self.assertNotEqual(current["remote_ref_delta_digest"], first_digest)
+            self.assertIn(current["remote_ref_delta_digest"], stale.exception.hint)
+
+            cleared = await_full_run(
+                self.repo,
+                session_id=self.session,
+                acknowledge_remote_ref_delta=current["remote_ref_delta_digest"],
+                timeout_seconds=5.0,
+                quiet=True,
+            )
+            self.assertEqual(
+                (cleared["state"], cleared["next_action"]),
+                ("complete", "final_readiness"),
+                cleared,
+            )
+            self.assertIsNone(cleared["remote_ref_delta"], cleared)
+            self.assertTrue(cleared["check_summary"]["reconcile_ok"], cleared)
+            self.assertTrue(
+                reconcile_full_run_with_git(self.repo, session_id=self.session)["ok"]
+            )
+            with self.assertRaises(ValidationIssue) as repeated:
+                monitor_full_run(
+                    self.repo,
+                    session_id=self.session,
+                    acknowledge_remote_ref_delta=current["remote_ref_delta_digest"],
+                )
+            self.assertEqual(repeated.exception.code, "full_run_rebaseline_ack_invalid")
 
     def test_teammate_push_after_attested_completion_keeps_the_run_complete(self) -> None:
         # Follow-up finding 1: a teammate's push after completion demoted

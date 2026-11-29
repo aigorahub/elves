@@ -120,12 +120,25 @@ seconds). `chat_update_recommended: false` with `unchanged_healthy_poll_silent: 
 that: emit no chat, do not read raw output, and do not re-enter reasoning. The response exposes
 `user_heartbeat_seconds` (default 900); the host owns coalescing nonterminal progress into at most one
 1–3 sentence update in that window. Wake immediately only for blocked/stale/failed state, a safety
-tripwire, an explicitly planned high-risk checkpoint, explicit user input, or actual worker exit.
+tripwire, an explicitly planned high-risk checkpoint, a remote ref wake, explicit user input, or
+actual worker exit.
 Stage each checkpoint in the packet as `- High-risk checkpoint: <stable-id>`. The worker emits one
 matching `high_risk_checkpoint` event; after review the host passes that exact ID to
 `--ack-high-risk-checkpoint`. Missing or unacknowledged planned checkpoints block reconciliation,
 including when the provider completed before the next poll. Raw transcripts remain private unless
 explicitly requested.
+
+A remote ref wake holds the run at its current status. Local ref movement still fails the run.
+`driver_wake_remote_audit_deferred` means origin could not be read when the run completed: the
+remote ref audit stays due, and readiness waits for one successful read. While origin stays
+unreadable, `full-run-reconcile` refuses with the reason `remote_ref_audit_deferred`.
+`driver_wake_remote_ref_rebaseline` means origin refs other than the feature branch moved.
+Readiness, reconcile, and report reconstruction stay blocked. Inspect `remote_ref_delta` in the
+monitor output and decide. If the movement is acceptable, pass `remote_ref_delta_digest` to
+`--ack-remote-ref-delta` on `full-run-monitor` or `full-run-await`. Otherwise end the run with
+`full-run-stop`. A digest of any other delta is refused with `full_run_rebaseline_ack_stale`, and
+the hint shows the current delta and its digest. There is no blanket re-baseline. A completed run
+freezes its remote audit after one successful origin read at the validated exit.
 
 Legacy bounded-batch path (use only when the user selected a bounded task or legacy batch resume):
 
@@ -445,6 +458,7 @@ described above. Host still owns protected refs, merge, and final readiness.
 | During run | park; wait or poll at `poll_after_seconds`; stay silent on unchanged health; host-coalesce nonterminal updates using `user_heartbeat_seconds` |
 | Safety wake | handle blocked/stale/failed state or a safety tripwire |
 | Planned high-risk checkpoint | wake only for an exact staged ID; acknowledge that event after review, then re-park if healthy or continue final readiness if the worker already exited |
+| Remote ref wake | `driver_wake_remote_ref_rebaseline`: inspect `remote_ref_delta`, then acknowledge its exact `remote_ref_delta_digest` with `--ack-remote-ref-delta`, or stop the run. `driver_wake_remote_audit_deferred`: readiness waits for one successful origin read |
 | Worker exit | verify report, feature-branch ancestry, actual exit, and protected refs |
 | Final | attach terminal `review_context.review_prompt_block` verbatim; independent confidence-guided cumulative readiness; merge only if authorized |
 

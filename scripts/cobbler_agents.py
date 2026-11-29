@@ -2403,6 +2403,9 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 acknowledge_high_risk_checkpoint=getattr(
                     args, "ack_high_risk_checkpoint", None
                 ),
+                acknowledge_remote_ref_delta=getattr(
+                    args, "ack_remote_ref_delta", None
+                ),
                 force_full=bool(getattr(args, "full", False)),
             )
             if args.json:
@@ -2446,6 +2449,9 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 ),
                 acknowledge_high_risk_checkpoint=getattr(
                     args, "ack_high_risk_checkpoint", None
+                ),
+                acknowledge_remote_ref_delta=getattr(
+                    args, "ack_remote_ref_delta", None
                 ),
                 follow=follow,
                 quiet=bool(getattr(args, "quiet", False)),
@@ -3749,6 +3755,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Acknowledge the exact pending staged checkpoint after host review",
     )
     i_fr_monitor.add_argument(
+        "--ack-remote-ref-delta",
+        default=None,
+        metavar="DIGEST",
+        help=(
+            "Re-baseline exactly the pending origin ref delta whose "
+            "remote_ref_delta_digest the driver reviewed"
+        ),
+    )
+    i_fr_monitor.add_argument(
         "--full",
         action="store_true",
         help="Force full remote-ref audit and deep reconciliation depth",
@@ -3785,6 +3800,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--ack-high-risk-checkpoint",
         default=None,
         help="Acknowledge the exact pending staged checkpoint after host review",
+    )
+    i_fr_await.add_argument(
+        "--ack-remote-ref-delta",
+        default=None,
+        metavar="DIGEST",
+        help=(
+            "Re-baseline exactly the pending origin ref delta whose "
+            "remote_ref_delta_digest the driver reviewed"
+        ),
     )
     i_fr_await.add_argument(
         "--quiet",

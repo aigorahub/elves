@@ -708,6 +708,9 @@ A parallel native-worker lane needs its own clone with its own origin; a second 
 5. Native Grok goal mode only when capability-proven; otherwise record honest one-packet fallback.
 6. Wake on death, hangs, malformed completion, safety, blockers, material scope/assumption change,
    checkpoint, user input, or exit. Pushed progress survives recovery from the verified tip.
+   Origin ref movement outside the feature branch is a re-baseline wake, not a failure. Inspect
+   the delta, then acknowledge its exact digest or stop the run. A completed run freezes its
+   remote audit after one successful origin read; until then, an unreadable origin holds readiness.
 7. Reconcile once. One cumulative terminal review. Consolidate blockers. Revise. Delta re-review.
 8. Attest readiness at exact HEAD. Terminal: landable PR, or merge only if authorized at that HEAD.
 

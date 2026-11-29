@@ -201,6 +201,26 @@ before Final Readiness just as on the ordinary terminal monitor/await path. Inva
 confidence evidence falls back to an explicit no-signal baseline review and cannot make an
 otherwise permitted reconstruction fail.
 
+Local ref movement fails the run. Origin movement does not, because anyone with push access can
+move origin and the host cannot tell who did. Two wakes hold the run at its current status
+instead. `driver_wake_remote_audit_deferred` means origin could not be read when the run
+completed. The remote ref audit stays due, and readiness waits for one successful read. While
+origin stays unreadable, `full-run-reconcile` refuses with the reason `remote_ref_audit_deferred`.
+
+`driver_wake_remote_ref_rebaseline` means origin refs other than the feature branch moved.
+Readiness, reconcile, and report reconstruction stay blocked. The monitor output holds the delta
+in `remote_ref_delta` and its digest in `remote_ref_delta_digest`. The driver inspects the delta
+and decides. If the movement is acceptable, the driver runs `full-run-monitor` (or
+`full-run-await`) with `--ack-remote-ref-delta <digest>`. That re-baselines exactly the refs in
+that delta, and the call returns when the wake clears. A healthy run then parks again with a new
+`full-run-await`. Otherwise the driver ends the run with `full-run-stop`. A digest of any other
+delta is refused with `full_run_rebaseline_ack_stale`, and the refusal hint shows the current
+delta and its digest. An acknowledgement with no pending delta, or while origin cannot be read, is
+refused with `full_run_rebaseline_ack_invalid`. There is no blanket re-baseline.
+
+A completed run freezes its remote audit after one successful origin read at the validated exit.
+After that, the monitor does not audit origin refs for that run. A resume clears the freeze.
+
 Goal-enhanced recovery uses `/goal resume`; it never resends `/goal <packet>`. Use `full-run-logs`
 only for bounded diagnosis and `full-run-stop` only for explicit cancellation or recovery of a
 live/wedged process. The host still owns cumulative review, acceptance proof, protected refs, PR
