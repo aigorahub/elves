@@ -10,29 +10,28 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 
 - **Run mode:** finite
 - **Stop policy:** Master Acceptance met, or John stops the run, or a hard blocker
-- **User intent:** plan and stage an Elves run, get feedback from all agents, revise, then manage the run; the Opus xhigh Claude agent does the work with many subagents; Codex, Neon, and Carbon review; no silly limits or neurotic code
+- **User intent:** finish the lifecycle repairs with Codex Sol as the only writer. Agy Neon and Carbon review. Use focused local checks and PR CI for the full suite.
 - **Workspace ownership:** dedicated worktree from `./scripts/preflight.sh --create-worktree feat/lifecycle-repairs-2.46.0 --base origin/main`, path `/Users/john/aigora/dev/elves-lifecycle-repairs-2-46-0`
 - **Branch tip at start (collision tripwire):** `9e9f5bb27a8032839e2592383b3586b65910a3db`
 - **Merge policy:** John merges. Never merge without his explicit approval in the current session.
 - **Final-response policy:** allowed when staged, when blocked, or when the finite run completes
 - **Coordination mode:** Cobbler-first
 - **E2E mode:** chat-to-work
-- **Work driver:** separate Claude Code session t4nf (Opus 5.5 xhigh), John's explicit route choice, with native subagents
+- **Work driver:** Codex Sol 6.2 t4nz, the only writer after checkpoint e900d3a.
 - **Implementation lane:** fast
-- **Delegation scope:** all batches
+- **Delegation scope:** read-only reviews by Neon t4p0 and Carbon t4p1.
 - **Git mode:** branch_progress (worker may commit and push this feature branch only)
 - **Worker packet:** `docs/elves/worker-packet-lifecycle-repairs-2.46.0.md` (also `worker_packet_path`)
 - **Handoff validation:** v2.8 advisory path
-- **Driver:** Opus 5.5 high t4ny, manages the run, owns run docs, PR, review routing, and verdicts
-- **Driver review policy:** each batch reviewed by two read-only reviewers who did not write it; delta review of each fix by the reviewer whose finding it answers; final cumulative review by Codex t4nz, Neon t4p0, and Carbon t4p1
-- **Reviewer quota note:** Sol (Codex) had 8% weekly left at staging; assign it B6 and the final review; use the Lantern reset helper per its rules if it stops at a limit
-- **Saved Codex usage resets:** Lantern space `sp2cd705ecfaadf1816fb86047b17c01fa`, registered lead terminal t4ny, standard team; helper `/Users/john/aigora/dev/herdr-lantern/bin/codex_resets.py`
+- **Driver:** Codex Sol t4nz, owns run docs, review routing, verdicts, and the authorized PR steps.
+- **Driver review policy:** Neon and Carbon review B8, B7, and the cumulative diff. The reviewer who found a defect reviews its fix. Sol writes and coordinates.
+- **Reviewer handoff:** use the assigned Agy terminals. Opus and Claude seats remain idle until after 4 AM US Eastern on 2026-11-29.
 - **Risk posture:** high (B6 touches protected-ref safety)
 - **Trust mode:** trusted
 - **Landing outcome:** landable_pr
 - **Driver merge authorized:** no
 - **Worker merge authority:** false
-- **Worker continuity (John, 2026-11-28):** t4nf runs end to end without pausing for reviews. The lead fixes review findings in t4nf's wake, with Claude subagents, as Review-labeled commits in files of closed batches only. The reviewer whose finding a fix answers delta-reviews it. The lead never reviews its own fix.
+- **Worker continuity:** use the existing worktree and handoff. Report completion or the exact blocker to Lantern t4pz.
 - **Re-read rule:** after every host commit and push, re-read this guide
 - **Plan path:** `docs/plans/lifecycle-repairs-2.46.0.md`
 - **Learnings path:** `docs/elves/learnings-lifecycle-repairs-2.46.0.md`
@@ -46,7 +45,7 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 
 ## Current State
 
-- Phase: executing. Driver and only writer: Codex Sol t4nz (John, overnight 2026-11-28). Read docs/elves/lead-handoff-lifecycle-repairs-2.46.0.md and .elves/runtime/handoff-t4nf/HANDOFF.md. Next: finish B8 from e900d3a.
+- Phase: executing. Codex Sol completed the B8 test and documentation slice at `83be061`. The B8 focused checks passed on that code. Next, route B8 to Neon and Carbon on the pushed Close.
 
 ## Batch Status
 
@@ -58,7 +57,7 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 | B4 | reviewed | `8051e4f` | Carbon, Neon | APPROVE, APPROVE (delta APPROVE) |
 | B5 | reviewed | `3c56fee` | Neon, Carbon | APPROVE, APPROVE |
 | B6 | reviewed | `b853f75` | Neon, Carbon | APPROVE, APPROVE (after one fix) |
-| B8 | in progress | | | |
+| B8 | awaiting review | B8 Close | Neon, Carbon | pending |
 | B7 | pending | | | |
 
 ## Deferred Hygiene

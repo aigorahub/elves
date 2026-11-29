@@ -113,3 +113,10 @@
 - Lantern: Codex t4nz has weekly quota again. Run stays paused; Sol keeps its assignment (B8 review, final review) for resume.
 - John (overnight): resume the run with Codex Sol t4nz as the only writer; stop Claude implementation and Claude worker subagents; keep Neon and Carbon reviews and exact-head checks; no new merge or deploy authority; report to Lantern t4pz. t4nf asked for one handoff: a B8 Implement slice of its current work, scratch artifacts copied to `.elves/runtime/handoff-t4nf/`, and HANDOFF.md.
 - t4nf handoff complete at `e900d3a` (B8 Implement slice; handoff files in `.elves/runtime/handoff-t4nf/`). t4nf makes no further writes. Lead and writer roles transferred to Codex Sol t4nz (John's clarification); handoff doc `docs/elves/lead-handoff-lifecycle-repairs-2.46.0.md`. Review plan: B8, B7, and final by Neon and Carbon; M-A3 now names Neon and Carbon because Sol writes. Opus lead t4ny goes idle until after 4 AM US Eastern 2026-11-29.
+- Lead handoff sent to Sol t4nz at `9dd4178`, with t4nf's line-break note for the parallelves.md:39-40 edit.
+
+## B8 implementation and checks
+
+- Sol finished the B8 documentation and CLI acknowledgement test in `83be061`. The test covers monitor, await, and monitor with `--wait`. The docs direct the driver to the JSON output and explain that ref names do not identify who made the change.
+- Checks at `83be061`, Python 3.12, one module at a time: 431 tests run, 430 passed, 1 skipped. The full-run supervisor module ran 196 tests with 1 skip. The omp adapter module passed after setting `PYTHONPATH=scripts` for its direct invocation. Repository consistency and the strict API check with the Unreleased approvals passed. No #299 process inspection failure occurred. Logs: `.elves/runtime/sol-gates/B8-*.log`.
+- B8-A4: The trusted full run does not authenticate the driver separately from the worker's OS user. The docs record this for both acknowledgement commands. The sibling-push test verifies that exit with the remote ref wake still pending does not attest completion. The access model remains an open item for John.
