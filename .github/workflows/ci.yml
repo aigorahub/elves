@@ -50,4 +50,18 @@ jobs:
           git config --global user.name "Elves CI"
           git config --global init.defaultBranch main
       - name: verify_repo --ci
-        run: python scripts/verify_repo.py --ci
+        env:
+          EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          BASE_REF="$EVENT_BASE_SHA"
+          if ! git rev-parse --verify --quiet "${BASE_REF}^{commit}"; then
+            BASE_REF="HEAD^"
+          fi
+          # Same resolution as repo-consistency.yml: a bare --ci on main diffs
+          # main against itself and reports a landed release's approvals as stale.
+          VERIFY_VERSION="Unreleased"
+          if python scripts/release_checklist.py >/dev/null 2>&1; then
+            VERIFY_VERSION="$(python -c 'from pathlib import Path; from scripts.release_checklist import read_frontmatter_version; print(read_frontmatter_version(Path("SKILL.md")))')"
+            BASE_REF="$(git describe --tags --abbrev=0 --exclude="v${VERIFY_VERSION}" HEAD^)"
+          fi
+          python scripts/verify_repo.py --ci --version "$VERIFY_VERSION" --base-ref "$BASE_REF"
