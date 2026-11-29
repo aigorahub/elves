@@ -105,6 +105,12 @@ def _owned(path: str, surfaces: list[str]) -> bool:
                path.startswith(s.casefold().rstrip("/") + "/") for s in surfaces)
 
 
+def _has_run_table(connection: sqlite3.Connection) -> bool:
+    # A refused init rolls back its CREATE TABLE and leaves an empty file. That
+    # file holds no run, so it reads as missing. Damaged bytes still raise here.
+    return connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='run'").fetchone() is not None
+
+
 class LaneStore:
     """One SQLite ledger per run, with durable integration reservations."""
 
@@ -118,9 +124,13 @@ class LaneStore:
         if session_path is None and self.path.is_file():
             # Read immutable lock-routing metadata and close this connection
             # before acquiring any lock. The write transaction rechecks it.
-            probe = sqlite3.connect(self.path.as_uri() + "?mode=ro", uri=True, timeout=10)
+            # Read-write, because a read-only connection cannot roll back the hot
+            # journal of a crashed writer. No create, so a vanished file is not
+            # replaced with an empty database.
+            probe = sqlite3.connect(self.path.as_uri() + "?mode=rw", uri=True, timeout=10)
             try:
-                row = probe.execute("SELECT payload FROM run WHERE singleton=1").fetchone()
+                row = (probe.execute("SELECT payload FROM run WHERE singleton=1").fetchone()
+                       if _has_run_table(probe) else None)
                 metadata = json.loads(row[0]) if row else None
                 if isinstance(metadata, dict) and metadata.get("session_path"):
                     _require(isinstance(metadata["session_path"], str) and
@@ -156,6 +166,8 @@ class LaneStore:
             connection.execute("BEGIN IMMEDIATE")
             if create:
                 connection.execute("CREATE TABLE IF NOT EXISTS run (singleton INTEGER PRIMARY KEY CHECK(singleton=1), payload TEXT NOT NULL)")
+            else:
+                _require(_has_run_table(connection), "state_missing", "Initialize the lane database first.")
             row = connection.execute("SELECT payload FROM run WHERE singleton=1").fetchone()
             state = json.loads(row[0]) if row else None
             _require(create or state is not None, "state_invalid", "The lane database has no run record.")
@@ -286,7 +298,7 @@ class LaneStore:
                 session["team_lanes"] = binding
                 atomic_write_json(session_path, session, repo_root=Path(checkout["worktree"]))
             self._save(db, state)
-        return self.status()
+            return self._status_payload(state)
 
     def register(self, *, actor: dict[str, str], lane_id: str, worktree: str | Path,
                  branch: str, worker: dict[str, str], owns: list[str],
@@ -311,6 +323,10 @@ class LaneStore:
             _require(len(set(depends_on)) == len(depends_on) and
                      all(dep in state["lanes"] for dep in depends_on),
                      "dependency_unknown", "Dependencies must name earlier registered lanes once each.")
+            for dep in depends_on:
+                closed = state["lanes"][dep]["status"]
+                _require(closed not in {"cancelled", "failed"}, "dependency_closed",
+                         f"Lane {dep} is {closed} and can never integrate, so a lane that depends on it can never start.")
             for surface in owns:
                 _require(bool(surface) and "\\" not in surface and not re.search(r"[\x00-\x1f*?\[\]]", surface) and
                          all(part.casefold() not in {"", ".", "..", ".git"} for part in surface.rstrip("/").split("/")),
@@ -327,12 +343,15 @@ class LaneStore:
             self._contributor(state, worker)
             state["lanes"][lane_id] = lane
             self._save(db, state)
-        return self.status()
+            return self._status_payload(state)
 
     @staticmethod
     def _dependencies(state: dict[str, Any], lane: dict[str, Any], head: str) -> None:
         for dependency in lane["depends_on"]:
             dep = state["lanes"][dependency]
+            _require(dep["status"] not in {"cancelled", "failed"}, "dependency_unmet",
+                     f"Lane {dependency} is {dep['status']} and can never integrate, so lane {lane['id']} "
+                     "can never start. Cancel this lane and register a replacement with new dependencies.")
             _require(dep["status"] == "integrated" and
                      _ancestor(lane["worktree"], dep["integration"]["merged_head"], head),
                      "dependency_unmet", f"Lane {dependency} must be integrated in the lane base first.")
@@ -360,7 +379,7 @@ class LaneStore:
             lane["base_head"] = current["head"]
             lane["status"] = "running"
             self._save(db, state)
-        return self.status()
+            return self._status_payload(state)
 
     @staticmethod
     def _result(lane: dict[str, Any], common: str) -> tuple[str, list[str]]:
@@ -393,12 +412,15 @@ class LaneStore:
             self._driver(state, actor)
             lane = self._lane(state, lane_id)
             _require(lane["identity"] == worker, "identity_mismatch", "Completion requires the exact worker identity.")
+            # A resend after a lost reply finds its own committed result.
+            if lane["status"] == "completed" and lane["result_head"] == result_head:
+                return self._status_payload(state)
             _require(lane["status"] == "running", "transition_invalid", "Only running lanes can complete.")
             head, touched = self._result(lane, state["driver"]["common"])
             _require(head == result_head, "branch_drift", "Report the exact current writer commit.")
             lane.update(status="completed", result_head=head, touched_paths=touched)
             self._save(db, state)
-        return self.status()
+            return self._status_payload(state)
 
     def stop(self, *, actor: dict[str, str], lane_id: str, reason: str,
              cancelled: bool = False) -> dict[str, Any]:
@@ -406,22 +428,28 @@ class LaneStore:
         with self._transaction() as (db, state):
             self._driver(state, actor)
             lane = self._lane(state, lane_id)
+            target = "cancelled" if cancelled else "failed"
+            # A resend keeps the first recorded reason.
+            if lane["status"] == target:
+                return self._status_payload(state)
             _require(lane["status"] in ({"pending", "running", "completed", "failed"} if cancelled else
                                         {"pending", "running", "completed"}),
                      "transition_invalid", "This lane cannot be stopped through a state update.")
-            lane.update(status="cancelled" if cancelled else "failed", reason=reason)
+            lane.update(status=target, reason=reason)
             self._save(db, state)
-        return self.status()
+            return self._status_payload(state)
 
     def abandon(self, *, actor: dict[str, str], reason: str) -> dict[str, Any]:
         _require(bool(reason.strip()), "reason_required", "Record why the empty writer plan was abandoned.")
         with self._transaction() as (db, state):
             self._driver(state, actor)
-            _require(not state["lanes"] and not state.get("disposition"), "abandon_invalid",
-                     "Only an empty, active lane ledger can be abandoned.")
+            # A resend keeps the first recorded reason.
+            if state.get("disposition"):
+                return self._status_payload(state)
+            _require(not state["lanes"], "abandon_invalid", "Only an empty, active lane ledger can be abandoned.")
             state["disposition"] = {"status": "abandoned", "reason": reason, "actor": actor}
             self._save(db, state)
-        return self.status()
+            return self._status_payload(state)
 
     def _gate(self, state: dict[str, Any], lane_id: str) -> dict[str, Any]:
         lane = self._lane(state, lane_id)
@@ -472,44 +500,65 @@ class LaneStore:
         _git(worktree, "merge", "--no-ff", "--no-edit", reservation["lane_head"])
         return self.reconcile(actor=actor, lane_id=lane_id, outcome="integrated")
 
-    def reconcile(self, *, actor: dict[str, str], lane_id: str, outcome: str) -> dict[str, Any]:
+    def reconcile(self, *, actor: dict[str, str], lane_id: str, outcome: str,
+                  merged_head: str | None = None) -> dict[str, Any]:
         _require(outcome in {"integrated", "not-applied"}, "outcome_invalid", "Choose integrated or not-applied.")
+        _require(merged_head is None or outcome == "integrated", "outcome_invalid",
+                 "A merged head applies only to the integrated outcome.")
         with self._transaction() as (db, state):
             self._driver(state, actor)
             lane = self._lane(state, lane_id)
             _require(lane["status"] == "integrating", "integration_state", "No interrupted integration exists for this lane.")
             driver, reservation = state["driver"], lane["integration"]
             current = _checkout(driver["worktree"], driver["branch"], driver["common"])
-            self._result(lane, driver["common"])
+            # Prove the result from the driver repository. After a crash the
+            # writer worktree may already be removed, dirty, or switched.
+            self._result_history(lane, driver["worktree"], lane["result_head"])
             if outcome == "not-applied":
                 _require(current["head"] == reservation["driver_head"], "reconcile_ambiguous",
                          "The driver changed. Do not retry this integration.")
                 lane.update(status="completed", integration=None)
             else:
-                parents = _git(driver["worktree"], "show", "-s", "--format=%P", current["head"]).split()
-                tree = _git(driver["worktree"], "rev-parse", f"{current['head']}^{{tree}}")
+                merge = current["head"]
+                if merged_head is not None:
+                    merge = _git(driver["worktree"], "rev-parse", "--verify", "--end-of-options",
+                                 merged_head + "^{commit}")
+                    # The reserved merge was made on the driver branch, so the
+                    # branch must pass through it. A merge that HEAD reaches only
+                    # through a second parent was made on another branch.
+                    _require(merge in _git(driver["worktree"], "rev-list", "--first-parent",
+                                           f"{reservation['driver_head']}..{current['head']}").splitlines(),
+                             "reconcile_ambiguous", "The named merge is not on the driver branch's first-parent history.")
+                parents = _git(driver["worktree"], "show", "-s", "--format=%P", merge).split()
+                tree = _git(driver["worktree"], "rev-parse", f"{merge}^{{tree}}")
                 _require(parents == [reservation["driver_head"], reservation["lane_head"]] and
                          tree == reservation["expected_tree"], "reconcile_ambiguous",
                          "The integration does not match the reserved parents and tree.")
                 lane["status"] = "integrated"
-                reservation["merged_head"] = current["head"]
+                reservation["merged_head"] = merge
             self._save(db, state)
-        return self.status()
+            return self._status_payload(state)
 
     def status(self) -> dict[str, Any]:
         with self._transaction() as (_, state):
             _require(state is not None, "state_missing", "Initialize the lane database first.")
-            lanes = state["lanes"]
-            abandoned = not lanes and state.get("disposition", {}).get("status") == "abandoned"
-            groups = {status: [lid for lid, lane in lanes.items() if lane["status"] == status]
-                      for status in ("pending", "running", "completed", "failed", "cancelled", "integrating", "integrated")}
-            return {"ok": True, "version": state["version"], "run_id": state["run_id"],
-                    "driver": state["driver"], "session_path": state.get("session_path"), "lanes": lanes, **groups,
-                    "disposition": state.get("disposition"),
-                    "all_terminal": abandoned or (bool(lanes) and all(l["status"] in TERMINAL for l in lanes.values())),
-                    "all_integrated": bool(lanes) and all(l["status"] == "integrated" for l in lanes.values()),
-                    "ready": abandoned or (bool(lanes) and all(l["status"] in {"integrated", "cancelled"} for l in lanes.values())),
-                    "launch_authorized": False, "model_calls_made": False}
+            return self._status_payload(state)
+
+    @staticmethod
+    def _status_payload(state: dict[str, Any]) -> dict[str, Any]:
+        # Mutations build this inside their own transaction. A second
+        # transaction after commit could fail and hide a committed change.
+        lanes = state["lanes"]
+        abandoned = not lanes and state.get("disposition", {}).get("status") == "abandoned"
+        groups = {status: [lid for lid, lane in lanes.items() if lane["status"] == status]
+                  for status in ("pending", "running", "completed", "failed", "cancelled", "integrating", "integrated")}
+        return {"ok": True, "version": state["version"], "run_id": state["run_id"],
+                "driver": state["driver"], "session_path": state.get("session_path"), "lanes": lanes, **groups,
+                "disposition": state.get("disposition"),
+                "all_terminal": abandoned or (bool(lanes) and all(l["status"] in TERMINAL for l in lanes.values())),
+                "all_integrated": bool(lanes) and all(l["status"] == "integrated" for l in lanes.values()),
+                "ready": abandoned or (bool(lanes) and all(l["status"] in {"integrated", "cancelled"} for l in lanes.values())),
+                "launch_authorized": False, "model_calls_made": False}
 
 
 def readiness_check(session: dict[str, Any], head: str) -> None:
@@ -520,26 +569,31 @@ def readiness_check(session: dict[str, Any], head: str) -> None:
     _require(isinstance(binding, dict) and isinstance(binding.get("state_path"), str),
              "session_mismatch", "Invalid canonical lane binding.")
     store = LaneStore(binding["state_path"])
-    with store._transaction() as (_, state):
-        canonical = store._session(state)
-        _require(canonical is not None and canonical.get("team_lanes") == binding and
-                 session.get("run_id") == state["run_id"], "session_mismatch",
-                 "The canonical session does not match the lane ledger.")
-        _check_contributors(session, state)
-        driver, lanes = state["driver"], state["lanes"]
-        current = _checkout(driver["worktree"], driver["branch"], driver["common"])
-        _require(current["head"] == head, "branch_drift", "Readiness must inspect the actual current driver commit.")
-        _require(_ancestor(driver["worktree"], driver["head"], head), "branch_drift",
-                 "The current driver commit lost its registered base.")
-        abandoned = not lanes and state.get("disposition", {}).get("status") == "abandoned"
-        _require(abandoned or (bool(lanes) and all(lane["status"] in {"integrated", "cancelled"} for lane in lanes.values())),
-                 "not_ready", "Integrate completed lanes and resolve pending, active, or failed lanes before readiness.")
-        for lane in lanes.values():
-            if lane["status"] == "integrated":
-                store._result_history(lane, driver["worktree"], lane["result_head"])
-                _require(_ancestor(driver["worktree"], lane["integration"]["merged_head"], head) and
-                         _ancestor(driver["worktree"], lane["result_head"], head),
-                         "branch_drift", "The current driver commit lost an integrated lane result.")
+    try:
+        with store._transaction() as (_, state):
+            canonical = store._session(state)
+            _require(canonical is not None and canonical.get("team_lanes") == binding and
+                     session.get("run_id") == state["run_id"], "session_mismatch",
+                     "The canonical session does not match the lane ledger.")
+            _check_contributors(session, state)
+            driver, lanes = state["driver"], state["lanes"]
+            current = _checkout(driver["worktree"], driver["branch"], driver["common"])
+            _require(current["head"] == head, "branch_drift", "Readiness must inspect the actual current driver commit.")
+            _require(_ancestor(driver["worktree"], driver["head"], head), "branch_drift",
+                     "The current driver commit lost its registered base.")
+            abandoned = not lanes and state.get("disposition", {}).get("status") == "abandoned"
+            _require(abandoned or (bool(lanes) and all(lane["status"] in {"integrated", "cancelled"} for lane in lanes.values())),
+                     "not_ready", "Integrate completed lanes and resolve pending, active, or failed lanes before readiness.")
+            for lane in lanes.values():
+                if lane["status"] == "integrated":
+                    store._result_history(lane, driver["worktree"], lane["result_head"])
+                    _require(_ancestor(driver["worktree"], lane["integration"]["merged_head"], head) and
+                             _ancestor(driver["worktree"], lane["result_head"], head),
+                             "branch_drift", "The current driver commit lost an integrated lane result.")
+    except (sqlite3.Error, OSError, ValueError) as exc:
+        # The landing check reports only ValidationIssue. Any other error
+        # would stop it with a traceback instead of a readiness finding.
+        raise ValidationIssue("team_lanes_storage_failed", f"Lane storage failed: {exc}") from exc
 
 
 def _check_contributors(session: dict[str, Any], state: dict[str, Any]) -> None:
@@ -575,7 +629,8 @@ def _command(args: argparse.Namespace) -> int:
             elif action in {"fail", "cancel"}:
                 result = store.stop(actor=actor, lane_id=args.lane, reason=args.reason, cancelled=action == "cancel")
             elif action == "reconcile":
-                result = store.reconcile(actor=actor, lane_id=args.lane, outcome=args.outcome)
+                result = store.reconcile(actor=actor, lane_id=args.lane, outcome=args.outcome,
+                                         merged_head=args.merged_head)
             elif action == "abandon":
                 result = store.abandon(actor=actor, reason=args.reason)
             else:
@@ -625,3 +680,4 @@ def add_parser(subparsers: Any) -> None:
             command.add_argument("--reason", required=True)
         elif action == "reconcile":
             command.add_argument("--outcome", required=True, choices=("integrated", "not-applied"))
+            command.add_argument("--merged-head", help="The reserved merge commit when the driver committed after it")

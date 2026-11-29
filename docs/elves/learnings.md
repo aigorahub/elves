@@ -49,7 +49,7 @@
 - [L38] [2026-08-20] When relaxing a fail-closed validator, sort each bound into identity, evidence, or
 - [L39] [2026-08-20] Check the issue comment thread before trusting the title. #247 was titled as an
 - [L40] [2026-07-17] Native-worker prewalk is a trajectory property, never a packet-format improvement.
-- … 34 more active learnings (read the sections below)
+- … 35 more active learnings (read the sections below)
 <!-- elves:learnings-digest:end -->
 
 ## Promotion Rules
@@ -321,9 +321,8 @@ separately before marking acceptance complete.
   and escape between scans. A pidfd opened only after an asyncio child is returned is not an atomic
   generation binding either. Until a boundary is acquired atomically with spawn, hard external
   council lanes fail before snapshot creation or spawn on Linux and Darwin; optional routes fall
-  back native and required routes block. Legacy bounded
-  `--exec` has no qualified boundary on either supported OS and must fail before spawn. Keep the
-  trusted same-user full-run lane separate and describe its cleanup boundary honestly.
+  back native and required routes block. Elves 2.46.0 removed the legacy bounded `--exec` flag.
+  Keep the trusted same-user full-run lane separate and describe its cleanup boundary honestly.
 - [L57] [2026-04-11] Elves is intentionally lightweight. Borrow architectural ideas from richer systems,
   but avoid pulling in hydration, skeleton generation, or opaque automation unless the repo
   genuinely needs them.
@@ -393,6 +392,7 @@ separately before marking acceptance complete.
   it as a relaunch point and keep going.
 - [L74] [2026-04-14] Clean commits, green CI, summaries, and user silence are all false stop signals.
   If work remains and the Stop Gate says `no`, the agent should update docs, push, and continue.
+- [L75] [2026-11-29] SQLite builds differ on a hot rollback journal opened through `?mode=ro`: SQLite 3.54.1 fails with `attempt to write a readonly database`, while Apple's 3.51.0 reads through it. Open the team-lane probe with `?mode=rw` (read-write, no create), and record `sqlite3.sqlite_version` with any test of that path, because it fails before the fix only on affected builds. (evidence: Lifecycle repairs run, B1 commit 89e6e6b, test_hot_rollback_journal_copy_reads_its_pre_crash_state (PR #297))
 
 ## Retired Learnings
 

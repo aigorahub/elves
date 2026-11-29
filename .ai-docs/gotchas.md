@@ -151,8 +151,8 @@
   double-forked `setsid` child can escape between scans. A pidfd opened only after asyncio returns
   the child is also too late to prove atomic generation binding. Hard external council routes
   therefore fail before snapshot creation or spawn on Linux and Darwin; optional routes fall back
-  native and required routes block. Legacy bounded `--exec` has no qualified boundary on either
-  supported OS and fails before spawn. Trusted full-run remains a separate same-user policy lane
+  native and required routes block. Elves 2.46.0 removed the legacy bounded `--exec` flag, which had
+  no qualified boundary on either supported OS. Trusted full-run remains a separate same-user policy lane
   and must not be described as malicious-worker recursive containment.
 
 

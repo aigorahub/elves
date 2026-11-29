@@ -8,6 +8,7 @@ and head/branch helpers. Everything here goes through the canonical hardened
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import subprocess
 from pathlib import Path
@@ -136,16 +137,30 @@ def _host_ephemeral_ref(ref_name: str) -> bool:
     return ref_name.startswith("refs/codex/turn-diffs/")
 
 
+def _routine_local_ref(ref_name: str) -> bool:
+    """Return local refs that routine host Git activity moves during a full run.
+
+    ``git stash`` in any linked worktree moves the shared ``refs/stash``, and any
+    fetch moves ``refs/remotes/origin/*``. Neither changes what origin holds, and
+    the full run's remote audit reads origin itself. The native worker has no
+    remote audit, so it keeps these refs in its snapshot.
+    """
+    return ref_name == "refs/stash" or ref_name.startswith("refs/remotes/origin/")
+
+
 def snapshot_protected_refs(
     repo_root: Path,
     *,
     feature_branch: str | None = None,
     include_remote: bool = True,
+    exclude_routine_local_refs: bool = False,
 ) -> dict[str, str]:
     """Snapshot every ref namespace except the exact assigned feature refs.
 
     When ``include_remote`` is False, skip the uncached remote all-ref audit
     (used by incremental healthy polls). Terminal/safety paths always pass True.
+    ``exclude_routine_local_refs`` is for full runs only (see
+    ``_routine_local_ref``).
     """
     result = run_git(
         repo_root,
@@ -174,21 +189,75 @@ def snapshot_protected_refs(
             len(parts) == 2
             and parts[0] not in excluded
             and not _host_ephemeral_ref(parts[0])
+            and not (exclude_routine_local_refs and _routine_local_ref(parts[0]))
         ):
             snaps[parts[0]] = parts[1]
     if include_remote:
-        remote = _remote_refs(repo_root)
-        origin_url = _canonical_origin_url(repo_root) if remote else ""
-        feature_remote = (
-            f"remote::origin::refs/heads/{feature_branch}" if feature_branch else None
-        )
-        for key, value in remote.items():
-            remote_ref = key.removeprefix("remote::origin::")
-            if key != feature_remote and not _github_provider_managed_ref(
-                origin_url, remote_ref
-            ):
-                snaps[key] = value
+        snaps.update(_remote_protected_refs(repo_root, feature_branch=feature_branch))
     return snaps
+
+
+def _remote_protected_refs(
+    repo_root: Path,
+    *,
+    feature_branch: str | None,
+) -> dict[str, str]:
+    remote = _remote_refs(repo_root)
+    origin_url = _canonical_origin_url(repo_root) if remote else ""
+    feature_remote = (
+        f"remote::origin::refs/heads/{feature_branch}" if feature_branch else None
+    )
+    return {
+        key: value
+        for key, value in remote.items()
+        if key != feature_remote
+        and not _github_provider_managed_ref(
+            origin_url, key.removeprefix("remote::origin::")
+        )
+    }
+
+
+def _ref_delta(
+    expected: Mapping[str, str],
+    current: Mapping[str, str],
+) -> dict[str, dict[str, str | None]]:
+    delta: dict[str, dict[str, str | None]] = {}
+    for ref in sorted(set(expected) | set(current)):
+        before, after = expected.get(ref), current.get(ref)
+        if before != after:
+            delta[ref] = {
+                "before": before,
+                "after": after,
+                "change": (
+                    "created" if before is None else "deleted" if after is None else "moved"
+                ),
+            }
+    return delta
+
+
+def remote_protected_ref_delta(
+    repo_root: Path,
+    expected: Mapping[str, str],
+    *,
+    feature_branch: str | None = None,
+) -> dict[str, dict[str, str | None]]:
+    """Read origin and return each protected remote ref that differs from ``expected``.
+
+    Keys are snapshot keys (``remote::origin::<ref>``). Each entry holds the
+    ``before`` and ``after`` tips, ``None`` where the ref is absent, and the
+    ``change`` they amount to. Raises ``full_run_remote_refs_unavailable`` when
+    origin cannot be read.
+    """
+    baseline = {ref: tip for ref, tip in expected.items() if ref.startswith("remote::")}
+    return _ref_delta(
+        baseline, _remote_protected_refs(repo_root, feature_branch=feature_branch)
+    )
+
+
+def remote_ref_delta_digest(delta: Mapping[str, Mapping[str, str | None]]) -> str:
+    """Return the digest a driver passes to acknowledge exactly this delta."""
+    canonical = json.dumps(delta, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def verify_protected_refs_unchanged(
@@ -197,25 +266,32 @@ def verify_protected_refs_unchanged(
     *,
     feature_branch: str | None = None,
     include_remote: bool = True,
+    exclude_routine_local_refs: bool = False,
 ) -> list[str]:
     """Any observed protected-ref movement blocks readiness (policy trust, not OS sandbox)."""
     errors: list[str] = []
     current = snapshot_protected_refs(
-        repo_root, feature_branch=feature_branch, include_remote=include_remote
+        repo_root,
+        feature_branch=feature_branch,
+        include_remote=include_remote,
+        exclude_routine_local_refs=exclude_routine_local_refs,
     )
+    # Compare the same projection on both sides: a snapshot staged before the
+    # exclusion still holds the routine refs, and they must not read as missing.
     expected_now = {
         ref: tip
         for ref, tip in expected.items()
-        if include_remote or not ref.startswith("remote::")
+        if (include_remote or not ref.startswith("remote::"))
+        and not (exclude_routine_local_refs and _routine_local_ref(ref))
     }
-    for ref in sorted(set(current) - set(expected_now)):
-        errors.append(f"new protected ref created: {ref}")
-    for ref, tip in expected_now.items():
-        now = current.get(ref)
-        if now is None:
+    for ref, row in _ref_delta(expected_now, current).items():
+        before, after = row["before"], row["after"]
+        if before is None:
+            errors.append(f"new protected ref created: {ref}")
+        elif after is None:
             errors.append(f"protected ref missing at finalization: {ref}")
-        elif now != tip:
-            errors.append(f"protected ref moved: {ref} was {tip[:12]} now {now[:12]}")
+        else:
+            errors.append(f"protected ref moved: {ref} was {before[:12]} now {after[:12]}")
     return errors
 
 

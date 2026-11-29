@@ -10,8 +10,6 @@ Deterministic, model-free, read-only.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
-
 import math
 import posixpath
 import re
@@ -301,8 +299,10 @@ def _surface_invalid_reason(surface: str) -> str | None:
     return None
 
 
-def validate_lane_partition(lanes: Sequence[Mapping[str, Any]]) -> list[ValidationIssue]:
-    """Validate ids, surfaces, pairwise disjointness, dependencies, and cycles."""
+def validate_lane_partition(
+    lanes: Sequence[Mapping[str, Any]], *, trunk: Sequence[str] = ()
+) -> list[ValidationIssue]:
+    """Validate ids, surfaces, batch homes, dependencies, and cycles."""
 
     issues: list[ValidationIssue] = []
     seen_ids: set[str] = set()
@@ -354,6 +354,10 @@ def validate_lane_partition(lanes: Sequence[Mapping[str, Any]]) -> list[Validati
     # case-sensitive filesystem would distinguish the two paths.
     for i, left in enumerate(lanes):
         for right in lanes[i + 1:]:
+            # A cancelled team lane can never integrate, so a replacement lane
+            # may own its surfaces. Plan lanes carry no status.
+            if "cancelled" in (left.get("status"), right.get("status")):
+                continue
             for left_surface in left.get("owned_surfaces", []):
                 left_norm = _normalized_surface(str(left_surface)).casefold()
                 for right_surface in right.get("owned_surfaces", []):
@@ -372,6 +376,35 @@ def validate_lane_partition(lanes: Sequence[Mapping[str, Any]]) -> list[Validati
                             )
                         )
 
+    # Each batch runs in one place: the trunk or a single lane.
+    trunk_batches = {str(batch) for batch in trunk}
+    batch_lanes: dict[str, list[str]] = {}
+    for lane in lanes:
+        lane_id = str(lane.get("id", ""))
+        for batch in lane.get("batches", []):
+            owners = batch_lanes.setdefault(str(batch), [])
+            if lane_id not in owners:
+                owners.append(lane_id)
+    for batch, owners in batch_lanes.items():
+        if len(owners) > 1:
+            issues.append(
+                ValidationIssue(
+                    "parallel_lanes_batch_shared",
+                    f"Batch `{batch}` is listed in more than one lane: "
+                    + ", ".join(f"`{owner}`" for owner in owners)
+                    + "; each batch belongs to one lane",
+                )
+            )
+        if batch in trunk_batches:
+            for owner in owners:
+                issues.append(
+                    ValidationIssue(
+                        "parallel_lanes_batch_in_trunk",
+                        f"Batch `{batch}` is listed in the trunk and in lane `{owner}`;"
+                        " each batch runs on the trunk or in one lane",
+                    )
+                )
+
     known = {str(lane.get("id", "")) for lane in lanes}
     edges: dict[str, list[str]] = {}
     for lane in lanes:
@@ -379,9 +412,22 @@ def validate_lane_partition(lanes: Sequence[Mapping[str, Any]]) -> list[Validati
         lane_edges: list[str] = []
         for dependency in lane.get("depends_on", []):
             dep = str(dependency)
+            others = [owner for owner in batch_lanes.get(dep, []) if owner != lane_id]
             if dep in known:
                 lane_edges.append(dep)
-            elif not re.match(r"^B[1-9][0-9]*$", dep):
+            elif others:
+                # Lane order is declared by lane id; naming a batch of a
+                # concurrent lane would hide a cross-lane edge.
+                issues.append(
+                    ValidationIssue(
+                        "parallel_lanes_dependency_cross_lane",
+                        f"Lane `{lane_id}` depends on batch `{dep}`, which lane "
+                        + ", ".join(f"`{owner}`" for owner in others)
+                        + " owns; to run after another lane, name that lane in depends_on",
+                    )
+                )
+            # B0 and B1 are equally valid plan starts (references/plan-template.md).
+            elif not re.match(r"^B(0|[1-9][0-9]*)$", dep):
                 issues.append(
                     ValidationIssue(
                         "parallel_lanes_dependency_unknown",
@@ -457,8 +503,19 @@ def width_test(
         declined.append(DECLINE_SINGLE_LANE)
     else:
         known = set(lane_ids)
+        # A dependency on a batch that another lane owns orders the lanes as
+        # surely as a dependency on that lane's id.
+        batch_owner = {
+            str(batch): str(lane.get("id", ""))
+            for lane in lanes
+            for batch in lane.get("batches", [])
+        }
         for lane in lanes:
-            if any(str(dep) in known for dep in lane.get("depends_on", [])):
+            lane_id = str(lane.get("id", ""))
+            if any(
+                str(dep) in known or batch_owner.get(str(dep), lane_id) != lane_id
+                for dep in lane.get("depends_on", [])
+            ):
                 declined.append(DECLINE_CROSS_LANE_DEPENDENCY)
                 break
 
@@ -507,183 +564,3 @@ def width_test(
         declined.append(DECLINE_HIGH_RISK)
 
     return {"parallel": not declined, "lanes": lane_ids, "declined": declined}
-
-
-def validate_lane_staging(
-    *,
-    plan_lanes: Sequence[Mapping[str, Any]],
-    session_lanes: Sequence[Mapping[str, Any]] | None,
-    worktree_paths: Mapping[str, str] | None = None,
-    branch_names: Mapping[str, str] | None = None,
-) -> list[ValidationIssue]:
-    """Phase 2: fail-closed staging validation for Parallelves lanes.
-
-    Checks that each plan lane has a session row, optional worktree path that
-    exists, and optional branch name. Model-free.
-    """
-    issues: list[ValidationIssue] = []
-    session_lanes = list(session_lanes or ())
-    by_id = {
-        str(row.get("id") or row.get("lane_id") or ""): row
-        for row in session_lanes
-        if str(row.get("id") or row.get("lane_id") or "")
-    }
-    worktree_paths = dict(worktree_paths or {})
-    branch_names = dict(branch_names or {})
-    if not plan_lanes:
-        return issues
-    for lane in plan_lanes:
-        lid = str(lane.get("id") or lane.get("lane_id") or "").strip()
-        if not lid:
-            issues.append(
-                ValidationIssue(
-                    "parallel_lanes_id_invalid",
-                    "Plan lane missing id",
-                )
-            )
-            continue
-        if lid not in by_id:
-            issues.append(
-                ValidationIssue(
-                    "parallel_lanes_session_missing",
-                    f"Session lacks lane row for plan lane {lid}",
-                    path=lid,
-                )
-            )
-            continue
-        wt = worktree_paths.get(lid) or by_id[lid].get("worktree_path")
-        if wt:
-            from pathlib import Path as _P
-
-            if not _P(str(wt)).is_dir():
-                issues.append(
-                    ValidationIssue(
-                        "parallel_lanes_worktree_missing",
-                        f"Lane {lid} worktree missing: {wt}",
-                        path=str(wt),
-                    )
-                )
-        br = branch_names.get(lid) or by_id[lid].get("branch")
-        if br is not None and not str(br).strip():
-            issues.append(
-                ValidationIssue(
-                    "parallel_lanes_branch_invalid",
-                    f"Lane {lid} has empty branch",
-                    path=lid,
-                )
-            )
-    # extra session lanes not in plan
-    plan_ids = {
-        str(l.get("id") or l.get("lane_id") or "")
-        for l in plan_lanes
-        if str(l.get("id") or l.get("lane_id") or "")
-    }
-    for lid in by_id:
-        if lid not in plan_ids:
-            issues.append(
-                ValidationIssue(
-                    "parallel_lanes_session_extra",
-                    f"Session lane {lid} not present in plan",
-                    path=lid,
-                )
-            )
-    return issues
-
-
-@dataclass
-class LaneRuntimeState:
-    """Runtime supervision snapshot for one parallel lane."""
-
-    lane_id: str
-    status: str  # pending | running | completed | failed | demoted_serial
-    worktree_path: str | None = None
-    branch: str | None = None
-    last_event: str | None = None
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-class LaneSupervisor:
-    """Minimal multi-lane runtime supervisor (Parallelves post-Phase-2).
-
-    Serial remains the default: callers must only construct this after the width
-    test recommends lanes. This supervisor records launch/monitor/reconcile
-    state; process spawning stays with the host dispatch layer.
-    """
-
-    def __init__(self) -> None:
-        self._lanes: dict[str, LaneRuntimeState] = {}
-
-    def register(self, lane_id: str, *, worktree_path: str | None = None, branch: str | None = None) -> None:
-        self._lanes[lane_id] = LaneRuntimeState(
-            lane_id=lane_id,
-            status="pending",
-            worktree_path=worktree_path,
-            branch=branch,
-        )
-
-    def mark_running(self, lane_id: str, event: str = "launched") -> None:
-        lane = self._require(lane_id)
-        self._lanes[lane_id] = LaneRuntimeState(
-            lane_id=lane.lane_id,
-            status="running",
-            worktree_path=lane.worktree_path,
-            branch=lane.branch,
-            last_event=event,
-        )
-
-    def mark_completed(self, lane_id: str, event: str = "completed") -> None:
-        lane = self._require(lane_id)
-        self._lanes[lane_id] = LaneRuntimeState(
-            lane_id=lane.lane_id,
-            status="completed",
-            worktree_path=lane.worktree_path,
-            branch=lane.branch,
-            last_event=event,
-        )
-
-    def mark_failed(self, lane_id: str, event: str) -> None:
-        lane = self._require(lane_id)
-        self._lanes[lane_id] = LaneRuntimeState(
-            lane_id=lane.lane_id,
-            status="failed",
-            worktree_path=lane.worktree_path,
-            branch=lane.branch,
-            last_event=event,
-        )
-
-    def demote_serial(self, lane_id: str, reason: str) -> None:
-        lane = self._require(lane_id)
-        self._lanes[lane_id] = LaneRuntimeState(
-            lane_id=lane.lane_id,
-            status="demoted_serial",
-            worktree_path=lane.worktree_path,
-            branch=lane.branch,
-            last_event=reason,
-        )
-
-    def reconcile(self) -> dict[str, Any]:
-        statuses = {lid: s.status for lid, s in self._lanes.items()}
-        running = [k for k, v in statuses.items() if v == "running"]
-        failed = [k for k, v in statuses.items() if v == "failed"]
-        completed = [k for k, v in statuses.items() if v == "completed"]
-        pending = [k for k, v in statuses.items() if v == "pending"]
-        return {
-            "lane_count": len(self._lanes),
-            "running": running,
-            "pending": pending,
-            "failed": failed,
-            "completed": completed,
-            "all_terminal": bool(statuses) and all(
-                status in {"completed", "failed", "demoted_serial"}
-                for status in statuses.values()
-            ),
-            "ok_to_integrate": bool(statuses) and len(completed) == len(statuses),
-            "lanes": {k: v.to_dict() for k, v in self._lanes.items()},
-        }
-
-    def _require(self, lane_id: str) -> LaneRuntimeState:
-        if lane_id not in self._lanes:
-            raise KeyError(lane_id)
-        return self._lanes[lane_id]

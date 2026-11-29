@@ -54,10 +54,8 @@ from cobbler_runtime.parallel_lanes import (  # noqa: E402
     DECLINE_PARTITION_INVALID,
     DECLINE_PREFERENCE_OFF,
     LANES_TIMINGS_MAX_BYTES,
-    LaneSupervisor,
     load_lanes_from_plan,
     validate_lane_partition,
-    validate_lane_staging,
     width_test,
 )
 from cobbler_runtime.planning_harvest import (  # noqa: E402
@@ -146,6 +144,7 @@ from cobbler_runtime.review_routes import (  # noqa: E402
 )
 from cobbler_runtime.sessions import SessionRegistry  # noqa: E402
 from cobbler_runtime.implement import (  # noqa: E402
+    GATE_TIMEOUT_SECONDS,
     launch_payload,
     prepare_implement,
     resume_batch_payload,
@@ -216,6 +215,14 @@ def _nonnegative_batch_arg(value: str) -> int:
             "batch must be B0, B1+, or an unambiguous non-negative integer"
         )
     return batch
+
+
+def _positive_seconds_arg(value: str) -> float:
+    seconds = float(value)
+    # `not seconds > 0` also refuses nan.
+    if not seconds > 0:
+        raise argparse.ArgumentTypeError("must be a positive number of seconds")
+    return seconds
 
 
 WORKER_SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024
@@ -753,7 +760,7 @@ def cmd_lanes(args: argparse.Namespace) -> int:
         return _emit_lanes_payload(args, payload, exit_code=1)
 
     lanes = declaration["lanes"]
-    issues = validate_lane_partition(lanes)
+    issues = validate_lane_partition(lanes, trunk=declaration["trunk"])
 
     if action == "validate":
         payload = {
@@ -791,27 +798,6 @@ def cmd_lanes(args: argparse.Namespace) -> int:
     if parallel_preference != "auto":
         decision["parallel"] = False
         decision["declined"].append(DECLINE_PREFERENCE_OFF)
-    # Phase 2 staging validation (session rows optional on pure plan-only plan).
-    session_lanes = [
-        {"id": lane["id"], "branch": lane.get("branch"), "worktree_path": lane.get("worktree_path")}
-        for lane in lanes
-        if isinstance(lane, dict) and lane.get("id")
-    ]
-    staging_issues = validate_lane_staging(
-        plan_lanes=lanes,
-        session_lanes=session_lanes,
-    )
-    supervisor = None
-    if decision.get("parallel") and not staging_issues:
-        supervisor = LaneSupervisor()
-        for lane in lanes:
-            lid = str(lane.get("id") or "")
-            if lid:
-                supervisor.register(
-                    lid,
-                    worktree_path=lane.get("worktree_path"),
-                    branch=lane.get("branch"),
-                )
     plan_summary = None
     consistency = None
     try:
@@ -828,10 +814,8 @@ def cmd_lanes(args: argparse.Namespace) -> int:
         plan_text = ""
     payload = {
         "ok": True,
-        "issues": [issue.to_dict() for issue in staging_issues],
+        "issues": [],
         "parallel_preference": parallel_preference,
-        "staging_ok": not staging_issues,
-        "supervisor": supervisor.reconcile() if supervisor is not None else None,
         "plan_summary": plan_summary,
         "planning_consistency": consistency,
         **decision,
@@ -2419,6 +2403,9 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 acknowledge_high_risk_checkpoint=getattr(
                     args, "ack_high_risk_checkpoint", None
                 ),
+                acknowledge_remote_ref_delta=getattr(
+                    args, "ack_remote_ref_delta", None
+                ),
                 force_full=bool(getattr(args, "full", False)),
             )
             if args.json:
@@ -2462,6 +2449,9 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 ),
                 acknowledge_high_risk_checkpoint=getattr(
                     args, "ack_high_risk_checkpoint", None
+                ),
+                acknowledge_remote_ref_delta=getattr(
+                    args, "ack_remote_ref_delta", None
                 ),
                 follow=follow,
                 quiet=bool(getattr(args, "quiet", False)),
@@ -2532,7 +2522,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 git_mode=args.git_mode,
                 permission_mode=args.permission_mode,
                 executable=args.executable,
-                adapter=getattr(args, "adapter", None) or "grok-build",
+                adapter=args.adapter,
             )
             return _emit_json(payload, exit_code=0)
 
@@ -2547,21 +2537,13 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 executable=args.executable,
                 create=bool(args.create),
                 batch=args.batch,
-                exec_process=bool(args.exec),
                 effort=getattr(args, "effort", None),
                 check=bool(getattr(args, "check", False)),
             )
             if args.json:
-                return _emit_json(
-                    payload,
-                    exit_code=0 if payload.get("ok") else int(payload.get("exit_code") or 1),
-                )
+                return _emit_json(payload, exit_code=0)
             # Default human surface: exact argv line (host/human launches).
             print(payload["argv_joined"])
-            if payload.get("error_human"):
-                print(f"error: {payload['error_human']}", file=sys.stderr)
-            if payload.get("launched"):
-                return int(payload.get("exit_code") or 0)
             return 0
 
         if action == "resume-batch":
@@ -2574,20 +2556,12 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 model=args.model,
                 permission_mode=args.permission_mode,
                 executable=args.executable,
-                exec_process=bool(args.exec),
                 effort=getattr(args, "effort", None),
                 check=bool(getattr(args, "check", False)),
             )
             if args.json:
-                return _emit_json(
-                    payload,
-                    exit_code=0 if payload.get("ok") else int(payload.get("exit_code") or 1),
-                )
+                return _emit_json(payload, exit_code=0)
             print(payload["argv_joined"])
-            if payload.get("error_human"):
-                print(f"error: {payload['error_human']}", file=sys.stderr)
-            if payload.get("launched"):
-                return int(payload.get("exit_code") or 0)
             return 0
 
         if action == "gate":
@@ -2596,6 +2570,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 batch=int(args.batch),
                 focused=bool(args.focused),
                 cwd=args.cwd,
+                timeout_seconds=args.timeout_seconds,
             )
             if args.json:
                 return _emit_json(payload, exit_code=0 if payload.get("ok") else 1)
@@ -3780,6 +3755,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Acknowledge the exact pending staged checkpoint after host review",
     )
     i_fr_monitor.add_argument(
+        "--ack-remote-ref-delta",
+        default=None,
+        metavar="DIGEST",
+        help=(
+            "Re-baseline exactly the pending origin ref delta whose "
+            "remote_ref_delta_digest the driver reviewed"
+        ),
+    )
+    i_fr_monitor.add_argument(
         "--full",
         action="store_true",
         help="Force full remote-ref audit and deep reconciliation depth",
@@ -3816,6 +3800,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--ack-high-risk-checkpoint",
         default=None,
         help="Acknowledge the exact pending staged checkpoint after host review",
+    )
+    i_fr_await.add_argument(
+        "--ack-remote-ref-delta",
+        default=None,
+        metavar="DIGEST",
+        help=(
+            "Re-baseline exactly the pending origin ref delta whose "
+            "remote_ref_delta_digest the driver reviewed"
+        ),
     )
     i_fr_await.add_argument(
         "--quiet",
@@ -3876,6 +3869,11 @@ def build_parser() -> argparse.ArgumentParser:
     i_prepare = implement_sub.add_parser(
         "prepare",
         help="Record implementer metadata under .elves/runtime/implement/ (no network)",
+        description=(
+            "Record implementer metadata under .elves/runtime/implement/ (no network). "
+            "A rerun for the recorded session keeps every recorded value it omits; "
+            "a different --session-id starts from the defaults below."
+        ),
     )
     _add_common_flags(i_prepare)
     i_prepare.add_argument(
@@ -3891,7 +3889,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     i_prepare.add_argument(
         "--adapter",
-        default="grok-build",
+        default=None,
         help="Implementer adapter: grok-build (default) or opencode-cli",
     )
     i_prepare.add_argument(
@@ -3904,18 +3902,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     i_prepare.add_argument(
         "--lane",
-        default="fast",
+        default=None,
         choices=["fast", "untrusted"],
         help="implementation_lane (default: fast)",
     )
     i_prepare.add_argument(
         "--git-mode",
-        default="branch_progress",
+        default=None,
         help="Git ownership mode (default: branch_progress)",
     )
     i_prepare.add_argument(
         "--permission-mode",
-        default="auto",
+        default=None,
         help="Grok permission mode (default: auto; never dontAsk)",
     )
     i_prepare.add_argument(
@@ -3927,7 +3925,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     i_launch = implement_sub.add_parser(
         "launch",
-        help="Emit exact implementer argv (print-only by default; --exec optional)",
+        help="Emit exact implementer argv for the host to run (print-only)",
     )
     _add_common_flags(i_launch)
     i_launch.add_argument(
@@ -3986,14 +3984,6 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Use --session-id (create) instead of --resume",
     )
-    i_launch.add_argument(
-        "--exec",
-        action="store_true",
-        help=(
-            "Request bounded spawn; fails closed unless a qualified recursive "
-            "boundary exists (default: print argv only)"
-        ),
-    )
     i_launch.set_defaults(func=cmd_implement)
 
     i_gate = implement_sub.add_parser(
@@ -4015,7 +4005,19 @@ def build_parser() -> argparse.ArgumentParser:
     i_gate.add_argument(
         "--cwd",
         default=None,
-        help="CWD for test run (default: repo root)",
+        help=(
+            "CWD for test run (default: the worktree recorded by implement "
+            "prepare, else the repo root)"
+        ),
+    )
+    i_gate.add_argument(
+        "--timeout-seconds",
+        type=_positive_seconds_arg,
+        default=GATE_TIMEOUT_SECONDS,
+        help=(
+            "Stop the test run after this many seconds and record a failed "
+            f"gate (default: {GATE_TIMEOUT_SECONDS})"
+        ),
     )
     i_gate.set_defaults(func=cmd_implement)
 
@@ -4059,14 +4061,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Permission mode (default: auto)",
     )
     i_resume.add_argument("--executable", default=None, help="CLI executable")
-    i_resume.add_argument(
-        "--exec",
-        action="store_true",
-        help=(
-            "Request bounded spawn; fails closed unless a qualified recursive "
-            "boundary exists (default: print argv only)"
-        ),
-    )
     i_resume.set_defaults(func=cmd_implement)
 
     i_status = implement_sub.add_parser(

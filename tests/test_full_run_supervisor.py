@@ -57,6 +57,10 @@ from cobbler_runtime.full_run import (  # noqa: E402
     verify_fingerprint,
     write_report,
 )
+from cobbler_runtime.git_contract import (  # noqa: E402
+    snapshot_protected_refs,
+    verify_protected_refs_unchanged,
+)
 from cobbler_runtime.schema import ValidationIssue  # noqa: E402
 from cobbler_runtime.storage import StorageError, digest_key  # noqa: E402
 from cobbler_runtime.worker_routing import (  # noqa: E402
@@ -5833,6 +5837,44 @@ class EventSalvageAndDeliveryTests(unittest.TestCase):
                     stdout.getvalue(),
                 )
 
+    def test_cli_ack_remote_ref_delta_reaches_monitor_and_await(self) -> None:
+        import cobbler_agents as cli_mod
+
+        digest = "a" * 64
+        cases = (
+            (
+                "monitor_full_run",
+                ["implement", "full-run-monitor", "--session-id", "s1"],
+            ),
+            (
+                "await_full_run",
+                ["implement", "full-run-await", "--session-id", "s1", "--quiet"],
+            ),
+            # `full-run-monitor --wait` parses with the monitor parser and
+            # dispatches to await, so the monitor flag must reach await too.
+            (
+                "await_full_run",
+                ["implement", "full-run-monitor", "--session-id", "s1", "--wait"],
+            ),
+        )
+        for target, argv in cases:
+            for ack in (digest, None):
+                with self.subTest(target=target, argv=argv, ack=ack):
+                    flag = ["--ack-remote-ref-delta", ack] if ack else []
+                    with (
+                        mock.patch.object(
+                            cli_mod, target, return_value={"state": "healthy"}
+                        ) as called,
+                        mock.patch.object(sys, "stdout", io.StringIO()),
+                        mock.patch.object(sys, "stderr", io.StringIO()),
+                    ):
+                        code = cli_mod.main([*argv, *flag, "--json"])
+                    self.assertEqual(code, 0)
+                    called.assert_called_once()
+                    self.assertEqual(
+                        called.call_args.kwargs["acknowledge_remote_ref_delta"], ack
+                    )
+
 
 class WorkerEffortAuthorityTests(unittest.TestCase):
     """B2: one normalized default authority plus persisted explicitness."""
@@ -7250,6 +7292,9 @@ class FullRunLifecycleTests(unittest.TestCase):
             self.assertIsNone(closed.pgid)
             self.assertIsNone(closed.fingerprint)
             self.assertIsNotNone(closed.interruption_evidence)
+            # A freeze from an earlier completion must not reach a new attempt.
+            closed.remote_ref_audit_frozen_at = full_run_module._utc_now()
+            full_run_module.save_state(self.repo, closed)
 
             rotated = host_auth.with_name("auth.next")
             rotated.write_text(
@@ -7280,6 +7325,7 @@ class FullRunLifecycleTests(unittest.TestCase):
             self.assertNotIn(str(host_auth), json.dumps(resumed, sort_keys=True))
         state = load_state(self.repo, self.session)
         self.assertEqual(state.attempt, 2)
+        self.assertIsNone(state.remote_ref_audit_frozen_at)
         self.assertEqual(state.start_head, self.start_head)
         self.assertEqual(state.launch_start_head, self.start_head)
         self.assertEqual(state.head, checkpoint)
@@ -7701,10 +7747,384 @@ class FullRunLifecycleTests(unittest.TestCase):
             check=True,
         )
         status = monitor_full_run(self.repo, session_id=self.session)
-        self.assertEqual(status["state"], "failed", status)
+        # Origin movement is a driver wake, not a sticky failure: anyone with push
+        # access can move origin, so the driver inspects the delta.
+        self.assertEqual(status["state"], "pending", status)
+        self.assertEqual(status["next_action"], "driver_wake_remote_ref_rebaseline", status)
+        self.assertIn(
+            "remote::origin::refs/notes/remote-sentinel", status["remote_ref_delta"]
+        )
         self.assertIn(
             "remote::origin::refs/notes/remote-sentinel", status["blocker"]
         )
+
+    def test_routine_stash_and_fetch_pass_while_a_worker_tag_still_fails_offline(self) -> None:
+        # Follow-up finding 1: a host `git stash` moves the shared refs/stash and a
+        # fetch creates refs/remotes/origin/*, while origin itself stays put. The
+        # full run read both as worker tampering and failed the run. Other local
+        # ref movement must still fail closed, even when origin cannot be read.
+        remote = Path(self.tmp.name) / "origin.git"
+        _attach_origin(self.repo, remote, self.branch)
+        # Origin holds a branch this checkout has not fetched yet.
+        subprocess.run(
+            ["git", "--git-dir", str(remote), "update-ref", "refs/heads/main", self.start_head],
+            check=True,
+        )
+        prepare_full_run(
+            self.repo,
+            session_id=self.session,
+            branch=self.branch,
+            start_head=self.start_head,
+            worktree=self.repo,
+            packet_path=self.packet,
+            adapter="fixture",
+            fixture_script=self.worker,
+        )
+        native_snapshot = snapshot_protected_refs(
+            self.repo, feature_branch=self.branch, include_remote=False
+        )
+        (self.repo / "f.txt").write_text("host scratch\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.repo), "stash", "-q"], check=True)
+        subprocess.run(["git", "-C", str(self.repo), "fetch", "-q", "origin"], check=True)
+
+        status = monitor_full_run(self.repo, session_id=self.session)
+        self.assertNotEqual(status["state"], "failed", status)
+        self.assertNotIn("protected ref", status.get("blocker") or "")
+        # The native worker has no remote audit and keeps the default snapshot.
+        native_errors = "; ".join(
+            verify_protected_refs_unchanged(
+                self.repo,
+                native_snapshot,
+                feature_branch=self.branch,
+                include_remote=False,
+            )
+        )
+        self.assertIn("refs/stash", native_errors)
+        self.assertIn("refs/remotes/origin/main", native_errors)
+
+        remote.rename(Path(self.tmp.name) / "origin-away.git")
+        subprocess.run(
+            ["git", "-C", str(self.repo), "tag", "worker-created-tag"], check=True
+        )
+        offline = monitor_full_run(self.repo, session_id=self.session, force_full=True)
+        self.assertEqual(offline["state"], "failed", offline)
+        self.assertIn("refs/tags/worker-created-tag", offline["blocker"])
+
+    def test_unreachable_origin_defers_the_ref_audit_without_attesting_an_exit(self) -> None:
+        # Follow-up finding 1: an unreadable origin was recorded as ref movement and
+        # failed the run for good. It proves nothing either way, so the audit is
+        # deferred: the status stands, the audit stays due, a clean exit cannot
+        # reach readiness, and the first successful read still judges origin.
+        remote = Path(self.tmp.name) / "origin.git"
+        away = Path(self.tmp.name) / "origin-away.git"
+        _attach_origin(self.repo, remote, self.branch)
+        prepare_full_run(
+            self.repo,
+            session_id=self.session,
+            branch=self.branch,
+            start_head=self.start_head,
+            worktree=self.repo,
+            packet_path=self.packet,
+            adapter="fixture",
+            fixture_script=self.worker,
+        )
+        baseline = monitor_full_run(self.repo, session_id=self.session, force_full=True)
+        remote.rename(away)
+        unreadable = monitor_full_run(self.repo, session_id=self.session, force_full=True)
+        self.assertEqual(
+            (unreadable["state"], unreadable["next_action"]),
+            (baseline["state"], baseline["next_action"]),
+            unreadable,
+        )
+        # The failed read did not mark the audit current, so an unforced poll
+        # inside the audit cadence still reads origin.
+        retried = monitor_full_run(self.repo, session_id=self.session)
+        self.assertTrue(retried["remote_all_ref_audit"], retried)
+        # One successful read clears the deferral, and the cadence applies again.
+        away.rename(remote)
+        monitor_full_run(self.repo, session_id=self.session)
+        settled = monitor_full_run(self.repo, session_id=self.session)
+        self.assertFalse(settled["remote_all_ref_audit"], settled)
+
+        # Origin goes away inside the cadence, with no deferral recorded, and the
+        # worker exits. The poll that validates the exit still reads origin.
+        remote.rename(away)
+        launch_full_run(self.repo, session_id=self.session)
+        deadline = time.time() + 30
+        status = monitor_full_run(self.repo, session_id=self.session, stale_after_seconds=60)
+        while status["state"] not in {"complete", "failed"} and time.time() < deadline:
+            time.sleep(0.05)
+            status = monitor_full_run(
+                self.repo, session_id=self.session, stale_after_seconds=60
+            )
+        self.assertEqual(status["state"], "complete", status)
+        self.assertEqual(status["next_action"], "driver_wake_remote_audit_deferred", status)
+        refused = reconstruct_missing_report(
+            self.repo, session_id=self.session, host_tests_pass=True
+        )
+        self.assertFalse(refused["ok"], refused)
+        self.assertIn("remote_ref_audit_deferred", refused["refused_reasons"])
+
+        # A teammate pushes while origin is unreachable from this checkout.
+        subprocess.run(
+            ["git", "--git-dir", str(away), "update-ref", "refs/heads/teammate", self.start_head],
+            check=True,
+        )
+        away.rename(remote)
+        restored = monitor_full_run(self.repo, session_id=self.session)
+        self.assertNotEqual(restored["next_action"], "final_readiness", restored)
+        self.assertIn("remote::origin::refs/heads/teammate", restored["blocker"] or "")
+
+    def test_reconstructed_completion_freezes_its_remote_audit(self) -> None:
+        # Carbon B6 review: host reconstruction marked the run complete after a
+        # clean remote audit but left any deferral in place and did not freeze
+        # the remote audit, so a later teammate push failed the run and an
+        # offline origin took readiness back.
+        script = FAKE_DEVIN.replace(
+            "os.replace(_report_tmp, report)\n", "_report_tmp.unlink()\n"
+        )
+        with mock.patch.dict(os.environ, self._devin_clean_env(), clear=True):
+            remote = self._launch_fake_devin(script)
+            away = Path(self.tmp.name) / "origin-away.git"
+            exited = self._poll_until(
+                lambda s: s["state"] in {"complete", "failed", "blocked"}
+            )
+            self.assertEqual(exited["next_action"], "driver_wake_reconcile", exited)
+            teammate_ref = "refs/heads/teammate"
+            subprocess.run(
+                ["git", "--git-dir", str(remote), "update-ref", teammate_ref, self.start_head],
+                check=True,
+            )
+            pending = monitor_full_run(self.repo, session_id=self.session)
+            self.assertIn(f"remote::origin::{teammate_ref}", pending["remote_ref_delta"])
+            remote.rename(away)
+            monitor_full_run(self.repo, session_id=self.session)
+            away.rename(remote)
+            subprocess.run(
+                ["git", "--git-dir", str(remote), "update-ref", "-d", teammate_ref],
+                check=True,
+            )
+
+            reconstructed = reconstruct_missing_report(
+                self.repo, session_id=self.session, host_tests_pass=True
+            )
+            self.assertTrue(reconstructed["ok"], reconstructed)
+            subprocess.run(
+                ["git", "--git-dir", str(remote), "update-ref", teammate_ref, self.start_head],
+                check=True,
+            )
+            later = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(
+                (later["state"], later["next_action"]),
+                ("complete", "final_readiness"),
+                later,
+            )
+            remote.rename(away)
+            offline = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(offline["state"], "complete", offline)
+            self.assertNotEqual(
+                offline["next_action"], "driver_wake_remote_audit_deferred", offline
+            )
+
+    def _launch_fake_devin(self, script: str) -> Path:
+        """Prepare and launch a production Devin run against a local bare origin.
+
+        Call inside ``mock.patch.dict(os.environ, self._devin_clean_env())``.
+        """
+        remote = Path(self.tmp.name) / "origin.git"
+        _write_production_packet(self.packet, "B1-A1")
+        devin = Path(self.tmp.name) / "fake_devin.py"
+        devin.write_text(script, encoding="utf-8")
+        devin.chmod(devin.stat().st_mode | stat.S_IXUSR)
+        _attach_origin(self.repo, remote, self.branch)
+        prepare_full_run(
+            self.repo,
+            session_id=self.session,
+            branch=self.branch,
+            start_head=self.start_head,
+            worktree=self.repo,
+            packet_path=self.packet,
+            session_path=_write_production_acceptance_contract(self.repo, self.packet),
+            adapter="devin-cli",
+            executable=str(devin),
+        )
+        launch_full_run(self.repo, session_id=self.session, grant_devin_auth=True)
+        return remote
+
+    def _poll_until(self, done: Callable[[dict], bool]) -> dict:
+        deadline = time.time() + 30
+        status = monitor_full_run(self.repo, session_id=self.session, stale_after_seconds=60)
+        while not done(status) and time.time() < deadline:
+            time.sleep(0.05)
+            status = monitor_full_run(
+                self.repo, session_id=self.session, stale_after_seconds=60
+            )
+        return status
+
+    def test_unreachable_origin_at_production_finalization_defers_readiness(self) -> None:
+        # Follow-up finding 1: an unreadable origin failed a good run at its
+        # production finalization. The run now stays complete, readiness and the
+        # finalization wait, and one successful read releases both.
+        release = Path(self.tmp.name) / "release-worker"
+        script = FAKE_DEVIN.replace(
+            'pause = os.environ.get("ELVES_FAKE_DEVIN_PAUSE")',
+            # Bounded so a failed test cannot leave the fixture waiting forever.
+            f"_release = Path({str(release)!r})\n"
+            "_until = time.time() + 30\n"
+            "while not _release.exists() and time.time() < _until:\n"
+            "    time.sleep(0.05)\n"
+            "pause = None",
+        )
+        with mock.patch.dict(os.environ, self._devin_clean_env(), clear=True):
+            remote = self._launch_fake_devin(script)
+            reported = self._poll_until(
+                lambda s: s["check_summary"]["report_status"] == "complete"
+                or s["state"] == "failed"
+            )
+            self.assertEqual(reported["state"], "healthy", reported)
+            away = Path(self.tmp.name) / "origin-away.git"
+            remote.rename(away)
+            release.write_text("go\n", encoding="utf-8")
+            deferred = self._poll_until(lambda s: s["state"] in {"complete", "failed"})
+            self.assertEqual(deferred["state"], "complete", deferred)
+            self.assertEqual(
+                deferred["next_action"], "driver_wake_remote_audit_deferred", deferred
+            )
+
+            away.rename(remote)
+            released = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(
+                (released["state"], released["next_action"]),
+                ("complete", "final_readiness"),
+                released,
+            )
+            self.assertTrue(released["check_summary"]["reconcile_ok"], released)
+
+    def test_sibling_push_wakes_for_a_rebaseline_only_its_current_digest_clears(self) -> None:
+        # Criterion P1: a sibling lane's push to the shared origin failed this run
+        # for good. It is now a driver wake that carries the readable delta and its
+        # digest. Readiness, reconcile, and reconstruction wait, a worker exit while
+        # it is pending attests nothing, and only the digest of the current delta
+        # re-baselines exactly those refs.
+        with mock.patch.dict(os.environ, self._devin_clean_env(), clear=True):
+            remote = self._launch_fake_devin(FAKE_DEVIN)
+            sibling = Path(self.tmp.name) / "sibling"
+            subprocess.run(["git", "clone", "-q", str(remote), str(sibling)], check=True)
+            subprocess.run(
+                ["git", "-C", str(sibling), "push", "-q", "origin", f"{self.start_head}:refs/heads/lane-b"],
+                check=True,
+            )
+            exited = self._poll_until(lambda s: s["state"] in {"complete", "failed"})
+            self.assertEqual(exited["state"], "complete", exited)
+            self.assertEqual(
+                exited["next_action"], "driver_wake_remote_ref_rebaseline", exited
+            )
+            self.assertEqual(
+                exited["remote_ref_delta"],
+                {
+                    "remote::origin::refs/heads/lane-b": {
+                        "before": None,
+                        "after": self.start_head,
+                        "change": "created",
+                    }
+                },
+            )
+            first_digest = exited["remote_ref_delta_digest"]
+            with self.assertRaises(ValidationIssue) as pending:
+                reconcile_full_run_with_git(self.repo, session_id=self.session)
+            self.assertEqual(pending.exception.code, "full_run_remote_ref_rebaseline_pending")
+            refused = reconstruct_missing_report(
+                self.repo, session_id=self.session, host_tests_pass=True
+            )
+            self.assertFalse(refused["ok"], refused)
+
+            # The sibling pushes again before the driver acknowledges.
+            tip = subprocess.run(
+                ["git", "-C", str(self.repo), "rev-parse", "HEAD"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout.strip()
+            subprocess.run(
+                ["git", "-C", str(sibling), "fetch", "-q", "origin"], check=True
+            )
+            subprocess.run(
+                ["git", "-C", str(sibling), "push", "-q", "-f", "origin", f"{tip}:refs/heads/lane-b"],
+                check=True,
+            )
+            with self.assertRaises(ValidationIssue) as stale:
+                monitor_full_run(
+                    self.repo,
+                    session_id=self.session,
+                    acknowledge_remote_ref_delta=first_digest,
+                )
+            self.assertEqual(stale.exception.code, "full_run_rebaseline_ack_stale")
+            current = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(
+                current["next_action"], "driver_wake_remote_ref_rebaseline", current
+            )
+            self.assertNotEqual(current["remote_ref_delta_digest"], first_digest)
+            self.assertIn(current["remote_ref_delta_digest"], stale.exception.hint)
+
+            cleared = await_full_run(
+                self.repo,
+                session_id=self.session,
+                acknowledge_remote_ref_delta=current["remote_ref_delta_digest"],
+                timeout_seconds=5.0,
+                quiet=True,
+            )
+            self.assertEqual(
+                (cleared["state"], cleared["next_action"]),
+                ("complete", "final_readiness"),
+                cleared,
+            )
+            self.assertIsNone(cleared["remote_ref_delta"], cleared)
+            self.assertTrue(cleared["check_summary"]["reconcile_ok"], cleared)
+            self.assertTrue(
+                reconcile_full_run_with_git(self.repo, session_id=self.session)["ok"]
+            )
+            with self.assertRaises(ValidationIssue) as repeated:
+                monitor_full_run(
+                    self.repo,
+                    session_id=self.session,
+                    acknowledge_remote_ref_delta=current["remote_ref_delta_digest"],
+                )
+            self.assertEqual(repeated.exception.code, "full_run_rebaseline_ack_invalid")
+
+    def test_teammate_push_after_attested_completion_keeps_the_run_complete(self) -> None:
+        # Follow-up finding 1: a teammate's push after completion demoted
+        # `complete` to `failed`. The poll that confirms readiness with a
+        # successful origin read freezes the remote audit, so later origin
+        # activity is not judged as worker movement. The push comes right after
+        # the first completed poll, as with one `full-run-await` call; that poll
+        # is usually incremental and reads origin only inside reconcile.
+        with mock.patch.dict(os.environ, self._devin_clean_env(), clear=True):
+            remote = self._launch_fake_devin(FAKE_DEVIN)
+            completed = self._poll_until(lambda s: s["state"] in {"complete", "failed"})
+            self.assertEqual(
+                (completed["state"], completed["next_action"]),
+                ("complete", "final_readiness"),
+                completed,
+            )
+            self.assertTrue(completed["check_summary"]["reconcile_ok"], completed)
+
+            subprocess.run(
+                ["git", "--git-dir", str(remote), "update-ref", "refs/heads/teammate", self.start_head],
+                check=True,
+            )
+            later = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(
+                (later["state"], later["next_action"]),
+                ("complete", "final_readiness"),
+                later,
+            )
+            self.assertTrue(later["check_summary"]["reconcile_ok"], later)
+            self.assertTrue(
+                reconcile_full_run_with_git(self.repo, session_id=self.session)["ok"]
+            )
+            remote.rename(Path(self.tmp.name) / "origin-away.git")
+            offline = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(offline["state"], "complete", offline)
 
     def test_reconcile_requires_origin_feature_tip_to_equal_local(self) -> None:
         remote = Path(self.tmp.name) / "origin.git"

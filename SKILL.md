@@ -5,7 +5,7 @@ license: MIT
 compatibility: Works with Claude Code, Codex, Grok Build, Oh My Pi (omp), Claude.ai, and any Agent Skills compatible platform. Requires git and gh CLI.
 metadata:
   author: John Ennis
-  version: "2.45.1"
+  version: "2.46.0"
   argument-hint: Path to plan file, or plan text directly.
 ---
 
@@ -92,7 +92,7 @@ handoff remains valid for huge/unstable plans.
 `references/joyful-runs-contract.md`, `landing-authority.md`, `follow-mode.md`,
 `proof-and-review.md`, `host-parity.md`, `schema-and-acceptance.md`, `prewalk.md`.
 
-**User guide (v2.45.1):** `https://aigorahub.github.io/elves/` is the short task-first path for
+**User guide (v2.46.0):** `https://aigorahub.github.io/elves/` is the short task-first path for
 installation, kickoff, worker choice, live progress, review, and landing. The references above
 remain the detailed workflow contracts.
 
@@ -708,6 +708,9 @@ A parallel native-worker lane needs its own clone with its own origin; a second 
 5. Native Grok goal mode only when capability-proven; otherwise record honest one-packet fallback.
 6. Wake on death, hangs, malformed completion, safety, blockers, material scope/assumption change,
    checkpoint, user input, or exit. Pushed progress survives recovery from the verified tip.
+   Origin ref movement outside the feature branch is a re-baseline wake, not a failure. Inspect
+   the delta in the monitor's `--json` output, then acknowledge its exact digest or stop the run. A completed run freezes its
+   remote audit after one successful origin read; until then, an unreadable origin holds readiness.
 7. Reconcile once. One cumulative terminal review. Consolidate blockers. Revise. Delta re-review.
 8. Attest readiness at exact HEAD. Terminal: landable PR, or merge only if authorized at that HEAD.
 
@@ -1007,7 +1010,7 @@ the run records. See [the run message board contract](references/message-board.m
 - **Planning harvest:** `scripts/cobbler_runtime/planning_harvest.py` (beacons, discovery, modes,
   lean summary, task sandbox, canvas, mission prep, goal assessor, review filter, merge-recovery lock).
 - **Tool output compact:** `scripts/cobbler_runtime/tool_output_compact.py`.
-- **Parallelves:** `validate_lane_staging` + `LaneSupervisor` in `parallel_lanes.py`.
+- **Parallelves:** `lanes plan` adds a lean plan summary to the width test (`references/parallelves.md`).
 - **Fugu module:** `scripts/cobbler_runtime/fugu.py` (shim `run_fugu.sh`).
 
 ## Optional surfaces (outside normal critical path)

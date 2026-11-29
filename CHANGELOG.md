@@ -4,6 +4,113 @@ All notable changes to the Elves skill are documented here.
 
 ## [Unreleased]
 
+## [2.46.0] - 2026-11-28
+
+### Added
+
+- `team-lanes reconcile --outcome integrated --merged-head <commit>` accepts
+  the reserved merge after later driver commits. The commit must have the
+  reserved parents and tree, and it must be on the first-parent history of
+  the driver branch after the reserved driver head. Later driver edits to lane
+  paths stay allowed. Without the flag, reconcile still checks HEAD, so an
+  ambiguous merge stays blocked.
+- The full-run monitor raises `driver_wake_remote_ref_rebaseline` when
+  origin refs outside the feature branch change. Its JSON output includes the
+  delta and its digest. Readiness, reconcile, and report reconstruction remain
+  blocked while the delta is pending. The driver can accept the exact current
+  delta with `--ack-remote-ref-delta <digest>` on monitor or await, or stop a
+  live run with `full-run-stop`. The acknowledgement uses the same shared OS
+  identity and policy trust as `--ack-high-risk-checkpoint`. An exit with a
+  pending delta does not attest completion. A clean reconstruction clears a
+  prior delta when origin has returned to the baseline.
+
+### Changed
+
+- `implement launch --exec` and `implement resume-batch --exec` are removed.
+  The flag could never start a worker on a supported platform, and it changed
+  `state.json` before it failed. Both commands now reject the flag with a
+  usage error and leave `state.json` unchanged. The bounded-exec runner, the
+  process-group and selector helpers, `humanize_grok_failure`, and the
+  `--exec` and `error_human` doc lines are gone. `api-break-approvals.json`
+  approves both CLI changes.
+- `LaneSupervisor`, `LaneRuntimeState`, `validate_lane_staging`, and the
+  `staging_ok` and `supervisor` keys of `lanes plan` are removed. No code read
+  them. SKILL.md and AGENTS.md no longer name them.
+- Legacy `implement prepare` and `implement launch` refuse the `omp-cli`
+  adapter with `implement_omp_use_full_run`, also for a state saved with
+  `omp-cli`. The refusal points to the omp full-run or native-worker route.
+- The legacy launch prompt shows `implement gate --cwd <worktree>` and a
+  cancel paragraph: the host stops the worker, then the operator runs the
+  gate and `resume-batch --session-id <id>`.
+- `references/parallelves.md` tells the driver to keep the writer worktree
+  unchanged until `status` shows the lane `integrated`. The driver may then
+  remove it. The reference documents the `--merged-head` route, the
+  replacement of a cancelled lane, and `--risk <highest batch risk>`. It says
+  that the driver keeps lane disposition in the lane row of the session and
+  review evidence in the execution log, that registered lanes integrate only
+  through `team-lanes integrate`, and that the team-lanes `ready` field checks
+  the ledger only.
+
+### Fixed
+
+- A team-lane ledger recovers after a crash. The ledger probe opens the file
+  read-write without create, so SQLite rolls back the hot journal of a crashed
+  writer and `status` returns the state from before the crash.
+- A refused linked `team-lanes init` no longer leaves a ledger that every
+  command fails on. `status` reports `team_lanes_state_missing`, and a later
+  `init` of the same path succeeds.
+- `team-lanes reconcile` proves the lane result from the driver repository for
+  both outcomes. A removed, dirty, or switched writer worktree no longer
+  strands an integration.
+- A repeat of `complete`, `fail`, `cancel`, or `abandon` returns the committed
+  state and changes nothing. Each mutation returns the status that it built in
+  its own transaction. `readiness_check` reports ledger storage errors as
+  `team_lanes_storage_failed`.
+- `team-lanes register` refuses a new lane that depends on a cancelled or
+  failed lane, with `team_lanes_dependency_closed`.
+- A cancelled lane no longer blocks its replacement. A new lane on a fresh
+  worktree, branch, and session can own the surfaces of the cancelled lane.
+  The worktree, branch, and session of the cancelled lane stay reserved, and
+  two active lanes still cannot overlap. `start` names a cancelled or failed
+  dependency and the way out.
+- `lanes validate` and `lanes plan` read the trunk list of the plan and give
+  each batch one home. They refuse a batch in two lanes
+  (`parallel_lanes_batch_shared`), a batch in a lane and the trunk
+  (`parallel_lanes_batch_in_trunk`), and a lane that depends on a batch that
+  another lane owns (`parallel_lanes_dependency_cross_lane`). A `B0`
+  dependency and a dependency on a batch that no lane owns stay accepted. The
+  width test declines a dependency on the batch of another lane.
+- The separate-clone lane recipe pushes the completed trunk tip to the lane
+  mirror, fetches before `switch`, and checks the lane start against that
+  commit, so a lane no longer starts from a stale trunk.
+- The legacy `implement gate` runs its test with closed stdin and a timeout.
+  The default is 3600 seconds, and `--timeout-seconds` changes it. On a
+  timeout, an error, Ctrl-C, or SIGTERM, the gate stops the whole test process
+  group and removes its temporary HOME and TMP. A SIGTERM still ends the gate
+  by SIGTERM.
+- The legacy gate record names the HEAD that the gate tested. The gate is not
+  ok when HEAD moved during the run or could not be read. Without `--cwd`, the
+  gate tests the worktree that `implement prepare` recorded.
+- A rerun of `implement prepare` for the same session keeps the recorded
+  worktree and route: adapter, model, executable, branch, lane, Git mode, and
+  permission mode. An explicit adapter change drops the old model and
+  executable. A new session id starts from the first-call defaults with its
+  own creation time, clears the last batch and packet, and is not bound to the
+  old worktree. The Fugu, omp, and `dontAsk` checks run on the merged values
+  before any write.
+- Full runs no longer fail when `refs/stash` or `refs/remotes/origin/*` moves.
+  Local tag, notes, replace, and protected-branch movement still fails the
+  run. Native-worker ref checks are unchanged.
+- An unreachable origin defers the remote ref audit and does not fail the run.
+  Readiness, reconcile, and report reconstruction stay blocked until one audit
+  succeeds. A failed read never marks the audit current.
+- A push to origin after a validated completion keeps the full run
+  `complete`. The poll that validates the exit record of the worker reads
+  origin, and that poll decides completion and freezes the remote audit. A
+  worker exit while origin is unreachable defers and does not attest
+  completion. A completion that report reconstruction rebuilds also clears the
+  deferral and freezes the remote audit.
+
 ## [2.45.1] - 2026-11-27
 
 ### Changed

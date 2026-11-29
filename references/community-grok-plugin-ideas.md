@@ -15,7 +15,6 @@ adapted.
 | --- | --- |
 | Grok model aliases `fast` / `deep` | `implement prepare/launch --model`; `resolve_implement_model` |
 | Optional Grok `--check` | `implement launch --check` / `resume-batch --check` |
-| Humanized Grok CLI failure messages | `humanize_grok_failure` on failed `--exec` |
 | Denylist vs allowlist tool gating note (0.2.93) | `references/grok-implementer-launch-prompt.md` |
 | Main driver vs Grok work driver framing | PR #66 native-first docs (pre-existing Elves design) |
 

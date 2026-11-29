@@ -33,18 +33,36 @@ per lane, per each host's documented grammar; the driver stages and reviews each
 supervised session. Host-by-host invocation parity lives in the Parallelves parity section of
 [`host-parity.md`](host-parity.md).
 
+A trusted full-run lane treats origin movement outside its own feature branch as the
+`driver_wake_remote_ref_rebaseline` wake, not as a lane failure. Full-run lanes that share one
+origin therefore wake each other, because each lane's branch push creates or moves a ref outside
+every other lane's feature branch. The driver inspects the delta in that lane's monitor
+`--json` output. If the movement is acceptable, the driver acknowledges its digest with
+`--ack-remote-ref-delta` on that lane's monitor or await call. Otherwise the driver stops that lane
+with `full-run-stop`. A lane whose origin is its own bare mirror sees only pushes to that mirror.
+The full-run wake contract is in [`grok-open-source-worker.md`](grok-open-source-worker.md).
+
 ## Operator recipe for parallel native workers
 
 1. Make a bare mirror for each lane: `git clone --bare <origin-url> <lanes>/<lane>.git`.
-2. Clone it: `git clone <lanes>/<lane>.git <lanes>/<lane>`, then create the lane branch
-   from the completed trunk-batch tip with
-   `git -C <lanes>/<lane> switch -c <lane-branch> origin/<trunk-branch>` (push the trunk branch to
-   the mirror first if it is not on origin yet).
-3. Launch the native worker with `--repo-root` and `--worktree` set to that clone.
+2. When the last trunk batch is complete, record its tip in the integration repository with
+   `git -C <integration-repo> rev-parse HEAD`. This commit is `<trunk-sha>`. Push it to each lane
+   mirror by path, so that no ref changes in the integration repository:
+   `git -C <integration-repo> push <lanes>/<lane>.git <trunk-sha>:refs/heads/<trunk-branch>`.
+   Push even when the trunk branch is on origin. A mirror cloned before this tip existed is stale.
+3. If the lane clone does not exist, clone it: `git clone <lanes>/<lane>.git <lanes>/<lane>`.
+   Then fetch in the lane clone: `git -C <lanes>/<lane> fetch origin`. A lane clone made before
+   the push in step 2 keeps a stale `origin/<trunk-branch>` until it fetches.
+4. Check the lane start before you create the lane branch:
+   `git -C <lanes>/<lane> rev-parse origin/<trunk-branch>` must print `<trunk-sha>`. If it prints
+   another commit, repeat steps 2 and 3. Then create the lane branch with
+   `git -C <lanes>/<lane> switch -c <lane-branch> origin/<trunk-branch>`, and confirm that
+   `git -C <lanes>/<lane> rev-parse HEAD` prints `<trunk-sha>` before you launch the worker.
+5. Launch the native worker with `--repo-root` and `--worktree` set to that clone.
    Its origin is the lane's bare mirror; worker progress must reach that mirror before integration.
-4. While a worker runs, no other process commits, branches, tags, fetches, or pushes in
+6. While a worker runs, no other process commits, branches, tags, fetches, or pushes in
    that repository. This includes the driver and every linked worktree.
-5. After the lane worker ends, push its branch to the bare mirror with
+7. After the lane worker ends, push its branch to the bare mirror with
    `git -C <lanes>/<lane> push origin <lane-branch>`.
    Bring the lane back between worker runs: in the integration repository, run
    `git fetch <lanes>/<lane>.git <lane-branch>`, then `git merge --no-ff FETCH_HEAD`.
@@ -93,6 +111,11 @@ conservative: a passing width test produces a recommendation for the driver, nev
 After the four gates, `lanes plan` applies this preference as a separate policy veto. `off`
 records `parallel_declined:preference:off`; it is not a fifth width-test gate.
 
+`lanes plan` does not read batch risk from the plan. Pass the plan's highest batch risk with
+`--risk <highest batch risk>` (`low`, `standard`, or `high`). Without the flag the command uses
+`standard`, and gate 4 passes. `--risk high` declines with
+`parallel_declined:risk_posture:high_risk_serial`.
+
 ## Integration review
 
 The cross-lane entropy review is mandatory before the integration PR is review-ready. Duplicated
@@ -131,6 +154,11 @@ qualification, cached-proof auto activation, explicit experimental mode, and eve
 
 Runtime lane supervision is explicitly future work and ships in no v1 batch.
 
+The driver keeps lane disposition (decline provenance, demotion, and lane status) in the
+session's `lanes[].status`, and the cross-lane review evidence in the execution log. No code
+writes these records or checks their content. The session `lanes` key is described in
+[`schema-and-acceptance.md`](schema-and-acceptance.md).
+
 ## Persistent team writer lanes (v2.37)
 
 `cobbler_agents.py team-lanes` adds persistent driver records to the existing lane
@@ -164,17 +192,27 @@ worktrees, dependencies, and a conflict free merge preview. This requires Git 2.
 `merge-tree --write-tree`; unsupported Git fails the gate. `integrate --lane L1`
 checks again and creates a regular merge commit on the recorded driver branch.
 It does not merge the integration PR onto main or grant landing authority.
+Registered lanes integrate only through `team-lanes integrate`. The ledger does not
+see a manual merge: the lane stays `completed`, a later `gate` or `integrate`
+refuses with `already_integrated`, and readiness fails.
 
 A persisted integration reservation prevents automatic repeat after interruption.
 Use `reconcile --lane L1 --outcome integrated` only when the exact merge parents
 and result tree prove completion. `--outcome not-applied` requires proof that the
 reservation made no Git change. Ambiguous results stay blocked for inspection.
 
+If the driver committed after the reserved merge, inspect the driver history.
+When the exact reserved merge is on the first-parent history of the driver branch,
+pass it with `reconcile --lane L1 --outcome integrated --merged-head SHA`. The
+store checks that this merge has the reserved driver and lane commits as parents
+and the reserved merge tree. Never rewrite the driver branch to reconcile a lane.
+
 `status` reads durable state after restart. Pending, running, completed, and
 integrating lanes are not terminal. A failed lane blocks readiness until the
 driver resolves it. `cancel --lane L1 --reason TEXT` records a disposition only.
 Stop the exact worker through its existing adapter first. Cancellation never
-removes a contributor from the review exclusion ledger.
+removes a contributor from the review exclusion ledger. A cancelled lane releases
+its owned surfaces to a replacement lane on a fresh worktree, branch, and session.
 
 A linked session records `team_lanes` with the state path and run ID. Registration
 records writer contributors before committing its lane record. Final readiness
@@ -182,9 +220,17 @@ checks the live store, exact Git head, integrated ancestry, contributor retentio
 and terminal dispositions. After integration, these checks use the recorded
 commits in the driver checkout. The writer worktree can be removed or reused.
 Before integration, its worktree must still match the registered result.
+Keep the writer worktree unchanged until `status` shows the lane `integrated`.
+The driver may then remove it.
 Without `--session`, the store remains a standalone
 instrument and does not attest canonical run readiness. Use linked mode for an
 Elves team run.
+
+The `ready` field of `team-lanes status` (`status()["ready"]`) checks the ledger
+only. It is true when every lane is `integrated` or `cancelled`, or when an empty
+ledger is abandoned. It does not check Git, the session, or contributor retention.
+Canonical run readiness is `readiness_check`, which the landing check
+(`scripts/elves_landing_check.py`) runs for a linked session.
 
 If the driver creates a linked ledger but then chooses no writer lanes, use
 `team-lanes abandon --state PATH --actor-session SESSION --actor-kind KIND

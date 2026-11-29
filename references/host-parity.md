@@ -43,6 +43,13 @@ Missing/partial signals retain full baseline review, while low confidence, reser
 reservation counts, and source conflicts require deeper attention. Neither host may use high
 confidence to reduce review or gates.
 
+The trusted full-run remote ref wakes are the same on every host. Local ref movement fails the
+run. Origin movement outside the feature branch raises `driver_wake_remote_ref_rebaseline`. The
+driver clears it with `--ack-remote-ref-delta <digest>` for the exact current delta, or stops the
+run. A completed run whose origin cannot be read raises `driver_wake_remote_audit_deferred` until
+one read succeeds. No host has a blanket re-baseline. The full contract is in
+[`grok-open-source-worker.md`](grok-open-source-worker.md).
+
 ## Exact-session prewalk parity
 
 Normal prewalk is supported only through a behaviorally qualified supervised transport. Required
@@ -102,8 +109,11 @@ deterministic and host-neutral; both hosts invoke it the same way, and the plann
 runs through the same CLI's `lanes plan` subcommand:
 
 ```bash
-python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" lanes plan --plan <path> --timings <json> --json
+python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" lanes plan --plan <path> --timings <json> --risk <highest batch risk> --json
 ```
+
+On both hosts, the driver passes the plan's highest batch risk (`low`, `standard`, or `high`)
+with `--risk`, because `lanes plan` does not read it from the plan and defaults to `standard`.
 
 Per-lane worker launches introduce no new invocation grammar: the driver composes the existing
 documented per-session full-run commands, one per lane, using each host's grammar exactly as
