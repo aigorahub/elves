@@ -66,3 +66,32 @@
 - B4 delta review of `8051e4f`: Carbon APPROVE, Neon APPROVE. B4 complete at `8051e4f`.
 - B2 review, Neon t4p0 at `09a1b7f`: APPROVE, no blocking findings and no advisories (`.elves/runtime/review-B2-neon.md`). The merged-head proofs admit at most one commit; a cancelled lane cannot reach integrate; both unsure areas acceptable.
 - B2 review, Carbon t4p1 at `09a1b7f`: APPROVE, no blocking findings (`.elves/runtime/review-B2-carbon.md`). B2 status: two approvals at `09a1b7f`; complete.
+- Out-of-scope note from t4nf: the 2 s bound on the Darwin ps scan (`scripts/provider_supervisor.py:230`) fails full runs and their tests at high host load. Filed as https://github.com/aigorahub/elves/issues/299.
+
+## 2026-11-28 pause (John, via Lantern: Mac under heavy resource pressure)
+
+- Pause sent to t4nf, t4nz, t4p0, t4p1: no new tasks, subagents, tests, or builds; reach the nearest safe checkpoint, then idle and report state.
+- Branch tip at pause: `b853f75` (B6 Review fix for Neon 1 and Carbon 1, 2, committed by t4nf as the pause arrived). Complete: B1 `3852e7a`, B2 `09a1b7f`, B3 `5bd99d5`, B4 `8051e4f`, each with two approvals.
+- Pending at pause: B6 Review fix committed at `b853f75`, delta review not started; B5 uncommitted, in progress; B8 code uncommitted, in progress; B7 not started.
+- Checks still pending: Neon and Carbon delta review of that fix; B5 review (Neon, Carbon); B8 review (Sol, Carbon); B7 release checks; final review (Sol, Neon, Carbon); landing check; PR CI.
+- Exact resume step: when John resumes the team, the lead sends `b853f75` to Neon and Carbon for B6 delta review and tells t4nf to resume B5 and B8 from its reported checkpoint.
+- Sol t4nz paused: no commits, no unsaved edits, no active commands.
+- t4nf paused at `b853f75`. Uncommitted B5 work (t4nf's): `parallel_lanes.py`, `cobbler_agents.py` (lanes), `tests/test_parallel_lanes.py`, `tests/test_team_lanes.py`, `tests/test_v2_22_backlog_features.py`, `references/parallelves.md`, `references/host-parity.md`, `SKILL.md`, `AGENTS.md`. B5 code 168 OK, consistency OK, API gate OK (2 existing breaks only); B5 tests 59 OK, 6 new subtests fail on 9e9f5bb. B5 docs subagent told to pause after its current edit; B7 survey (read-only) told to pause; B8 not started. No test process running.
+- B6 Review `b853f75` evidence so far: the 5 B6 tests pass in a scratch copy with the ps bound raised to 60 s (load 67). On the branch at load 55, 3 fail only on the #299 probe (`test_teammate_push_after_attested_completion_keeps_the_run_complete`, `test_reconstructed_completion_freezes_its_remote_audit`, `test_unreachable_origin_at_production_finalization_defers_readiness`); `test_monitor_reaps_dead_child_without_deleting_shared_oauth` fails on branch and base under load. Full B6 suites not rerun.
+- B5 open point C5c: a direct `width_test` call on the C5b input still returns parallel True, while `lanes plan` declines with `structural_width:partition_invalid`.
+- t4nf resume order: finish the B5 docs edit; run B5 focused suites, consistency, API-only gate; commit B5 Implement and Close; rerun the B6 suites (scratch with raised bound, then branch) and report B6 Review; start B8.
+- Lead resume order: send `b853f75` to Neon and Carbon for B6 delta review (after t4nf's B6 suite report, or with it pending); then tell t4nf to resume in the order above.
+- t4nf addendum: the B5 docs subagent finished before the pause (parallelves.md, host-parity.md, SKILL.md:1010, AGENTS.md:240); consistency exit 0 and `tests.test_check_repo_consistency` 90 OK; B5-A1 recipe proof done in scratch. All B5 files complete and uncommitted. All t4nf subagents idle. Team fully paused.
+- t4nf addendum 2: B7 survey subagent paused; its scratch test process is gone. Finding for B7: PR #297 CI stays red at the public-api step until the release commit exists. The version bump, the 2.46.0 CHANGELOG heading, and the approvals at release 2.46.0 must land in one commit. Run-doc cleanup must keep `docs/plans/lifecycle-repairs-2.46.0.md` (each approval cites it as `plan_path`). Survey and CHANGELOG draft are in t4nf's scratch (impl/B7). All t4nf work idle.
+- Lantern t4mw told: team paused. Lead monitors stopped.
+- John resumed the team. t4nf told to continue in its resume order; `b853f75` sent to Neon and Carbon for B6 delta review; Lantern told.
+- B6 delta review, Carbon t4p1 at `b853f75`: APPROVE, no blocking findings (`.elves/runtime/review-B6-delta-carbon.md`); suites passed on the unmodified tree. Advisory: a stale test comment at `tests/test_full_run_supervisor.py:7953-7954` (deferred hygiene).
+- B6 delta review, Neon t4p0 at `b853f75`: APPROVE, no findings (`.elves/runtime/review-B6-delta-neon.md`); no ps probe error seen. B6 status: both reviewers' findings fixed and approved at `b853f75`; B6 complete pending t4nf's own suite rerun report.
+
+## B5 closed
+
+- B5 Close `3c56fee` (Implement `846e523`), writer t4nf. Review sent to Neon t4p0 and Carbon t4p1 at `3c56fee` (diff `b853f75..3c56fee`).
+- t4nf B5 report: 258 OK; consistency OK; API-only gate OK (2 existing approvals; removed payload keys are not a reported break); recipe proved against git 2.54.0 in scratch; C5c resolved in `width_test`; 7 new subtests fail on 9e9f5bb. Pins moved, not changed. Unsure: `lanes plan` defaults `--risk` to standard; the parallelves.md:143 roadmap line now reads as future work; an AGENTS.md em dash became a semicolon. Released: all B5 files except `cobbler_agents.py`, `parallelves.md`, `host-parity.md` (B8).
+- t4nf B6 Review suite rerun: `tests.test_full_run_supervisor` and `tests.test_native_worker_shared_refs` 228 OK (1 skipped) on an unmodified `b853f75` export at load about 8, and 228 OK with the ps bound raised. Branch-only #299 failures appear only at load 55. Unsure: the reconcile defer arm now runs only if origin fails between the monitor read and the reconcile read; no test reaches it. Carbon's reconstruction local-ref advisory not done (advisory).
+- B5 review, Neon t4p0 at `3c56fee`: APPROVE, no blocking findings (`.elves/runtime/review-B5-neon.md`). Advisory: a lane naming its own batch in `depends_on` is not refused (consistent with the plan; no change). Unsure areas sound. Ran its own stale-clone check.
+- B5 review, Carbon t4p1 at `3c56fee`: APPROVE, no blocking findings (`.elves/runtime/review-B5-carbon.md`). B5 status: two approvals at `3c56fee`; complete.

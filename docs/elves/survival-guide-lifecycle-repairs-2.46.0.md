@@ -46,7 +46,7 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 
 ## Current State
 
-- Phase: executing. Plan revision 2 committed after feedback from all four agents. Draft PR #297. Next: t4nf implements; the lead routes batch reviews per the plan's review table.
+- Phase: executing (resumed by John after the pause). t4nf on B5 gates and commit, then B6 suite rerun, B8, B7. B6 Review `b853f75` in delta review with Neon and Carbon.
 
 ## Batch Status
 
@@ -56,12 +56,14 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 | B2 | reviewed | `09a1b7f` | Carbon, Neon | APPROVE, APPROVE |
 | B3 | reviewed | `5bd99d5` | Neon, Carbon | APPROVE, APPROVE |
 | B4 | reviewed | `8051e4f` | Carbon, Neon | APPROVE, APPROVE (delta APPROVE) |
-| B5 | in progress | | | |
-| B6 | revising | `07a9164` | Neon, Carbon | CHANGES REQUIRED, CHANGES REQUIRED |
+| B5 | reviewed | `3c56fee` | Neon, Carbon | APPROVE, APPROVE |
+| B6 | reviewed | `b853f75` | Neon, Carbon | APPROVE, APPROVE (after one fix) |
 | B8 | in progress | | | |
 | B7 | pending | | | |
 
 ## Deferred Hygiene
+
+- B6: stale comment at `tests/test_full_run_supervisor.py:7953-7954` (Carbon advisory).
 
 - B3: use `.expanduser().resolve()` on the recorded worktree in `run_gate` (Neon advisory).
 

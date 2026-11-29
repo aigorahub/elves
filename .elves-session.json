@@ -161,55 +161,55 @@
    "acceptance": [
     {
      "criterion": "The separate-clone recipe pushes the completed trunk-batch tip to the mirror, fetches in the lane clone before `switch`, and says to check the lane start against that commit; a local mirror check starting from a stale lane clone proves the lane starts at the completed trunk commit (item 6).",
-     "evidence": "",
+     "evidence": "references/parallelves.md:38-55 recipe; proved in t4nf scratch (old recipe stale c010da7, new a34f2f6) and by Neon's own stale-clone check; Neon and Carbon APPROVE at 3c56fee.",
      "id": "B5-A1",
-     "met": false
+     "met": true
     },
     {
      "criterion": "Through `lanes validate` and `lanes plan` on a real plan: a `B0` trunk dependency is accepted, a batch id in two lanes or in a lane and the trunk is refused, and a lane depending on a batch another lane owns is refused, including with a declared empty trunk (item 10, criteria C4, C5a, C5b).",
-     "evidence": "",
+     "evidence": "LanesCliTests.test_shared_or_sibling_lane_batch_is_refused, test_b0_and_unowned_batch_dependencies_are_accepted, WidthTestTests.test_cross_lane_dependency_declines_structural_width at 3c56fee (7 subtests fail on 9e9f5bb); Neon and Carbon APPROVE.",
      "id": "B5-A2",
-     "met": false
+     "met": true
     },
     {
      "criterion": "`LaneSupervisor`, `LaneRuntimeState`, `validate_lane_staging`, and the `supervisor` and `staging_ok` keys are gone, with their SKILL.md, AGENTS.md, and export mentions; the strict public-API gate passes, with approvals for any break it reports (item 11).",
-     "evidence": "",
+     "evidence": "Helpers, keys, tests, SKILL.md and AGENTS.md mentions removed at 846e523; git grep clean; API-only gate OK at Unreleased with the 2 B4 approvals only; Neon and Carbon APPROVE.",
      "id": "B5-A3",
-     "met": false
+     "met": true
     },
     {
      "criterion": "The docs say the driver keeps lane disposition in the session's lane row and review evidence in the execution log, document `--risk <highest batch risk>`, state that registered lanes integrate only through `team-lanes integrate`, and say `status()[\"ready\"]` checks the ledger only (items 11 and 12).",
-     "evidence": "",
+     "evidence": "references/parallelves.md 105-108, 148-151, 186-188, 220-224 and references/host-parity.md 105-109 at 3c56fee; consistency OK; Neon and Carbon APPROVE.",
      "id": "B5-A4",
-     "met": false
+     "met": true
     }
    ],
    "id": "B5",
-   "status": "in_progress"
+   "status": "complete"
   },
   {
    "acceptance": [
     {
      "criterion": "An unreachable origin defers the audit: the run keeps its status, readiness, reconcile, and report reconstruction stay blocked, and one successful audit clears the deferral; a failed read never marks the audit current (criterion F1 unreachable origin).",
-     "evidence": "",
+     "evidence": "test_unreachable_origin_defers_the_ref_audit_without_attesting_an_exit and test_unreachable_origin_at_production_finalization_defers_readiness at 07a9164, fixed in b853f75; Neon and Carbon APPROVE (delta APPROVE).",
      "id": "B6-A2",
-     "met": false
+     "met": true
     },
     {
      "criterion": "After a validated completion with a successful terminal audit, a push to origin keeps the run `complete` through later monitor and reconcile calls; an exit while the audit is deferred cannot attest completion.",
-     "evidence": "",
+     "evidence": "test_teammate_push_after_attested_completion_keeps_the_run_complete (push right after the first completed poll) and test_reconstructed_completion_freezes_its_remote_audit at b853f75; Neon and Carbon delta APPROVE.",
      "id": "B6-A3",
-     "met": false
+     "met": true
     },
     {
      "criterion": "In a full run, `refs/stash` and `refs/remotes/origin/*` movement no longer fails the run; local tag, notes, replace, and protected-branch creation still fails (`tests/test_full_run_supervisor.py:7587-7604` and `7631-7676` unchanged); native-worker ref checks are unchanged (criterion F1 local stash).",
-     "evidence": "",
+     "evidence": "test_routine_stash_and_fetch_pass_while_a_worker_tag_still_fails_offline at 07a9164; pinned tests unchanged; tests.test_native_worker_shared_refs 34 OK; Neon and Carbon APPROVE.",
      "id": "B6-A4",
-     "met": false
+     "met": true
     }
    ],
    "id": "B6",
-   "status": "revising"
+   "status": "complete"
   },
   {
    "acceptance": [
