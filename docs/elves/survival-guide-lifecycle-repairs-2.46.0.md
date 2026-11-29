@@ -45,7 +45,7 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 
 ## Current State
 
-- Phase: executing. Codex Sol completed the B8 test and documentation slice at `83be061`. The B8 focused checks passed on that code. Next, route B8 to Neon and Carbon on the pushed Close.
+- Phase: executing. B8 has two approvals. Neon approved the reconstruction fix at `aca4f38`. Next, finish the 2.46.0 release commit and route B7.
 
 ## Batch Status
 
@@ -57,7 +57,7 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 | B4 | reviewed | `8051e4f` | Carbon, Neon | APPROVE, APPROVE (delta APPROVE) |
 | B5 | reviewed | `3c56fee` | Neon, Carbon | APPROVE, APPROVE |
 | B6 | reviewed | `b853f75` | Neon, Carbon | APPROVE, APPROVE (after one fix) |
-| B8 | awaiting review | B8 Close | Neon, Carbon | pending |
+| B8 | reviewed | `f23cec5`, delta `aca4f38` | Neon, Carbon | APPROVE, APPROVE |
 | B7 | pending | | | |
 
 ## Deferred Hygiene
@@ -65,6 +65,8 @@ Fix the confirmed lifecycle defects from the 2026-11-28 deep dive and remove the
 - B6: stale comment at `tests/test_full_run_supervisor.py:7953-7954` (Carbon advisory).
 
 - B3: use `.expanduser().resolve()` on the recorded worktree in `run_gate` (Neon advisory).
+
+- B8 (Carbon): stop only terminates a live worker. After exit, the wake can remain pending. A remote ref restored to baseline clears a pending delta on the next successful read. No change to the existing stop or snapshot contract.
 
 ## Decisions Made
 

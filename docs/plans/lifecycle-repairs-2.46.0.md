@@ -282,10 +282,10 @@ Order: B1 then B2. B3 then B4. B5 after B2 and B4. B6 any time. B8 after B6 and 
 **Tasks:** item 14 (the re-baseline wake).
 
 **Acceptance criteria:**
-- [ ] B8-A1: Through the monitor with a local remote, a sibling push to origin produces a wake with the delta and its digest, and readiness, reconcile, and reconstruction stay blocked (criterion P1).
-- [ ] B8-A2: Passing the digest of the current delta clears the wake; a digest of a different or stale delta is refused and the wake stays.
-- [ ] B8-A4: Only the driver can clear the wake: the commit names the boundary that keeps the worker from running the acknowledgement and a test exercises it (if no such boundary exists, the worker reports that to the lead instead of adding one); a worker exit while the wake is pending does not attest completion.
-- [ ] B8-A3: `tests/test_full_run_supervisor.py:7678-7706` expects the wake instead of a sticky failure, and the docs describe the wake, the acknowledgement flag, and the `full-run-stop` alternative.
+- [x] B8-A1: Through the monitor with a local remote, a sibling push to origin produces a wake with the delta and its digest, and readiness, reconcile, and reconstruction stay blocked (criterion P1).
+- [x] B8-A2: Passing the digest of the current delta clears the wake; a digest of a different or stale delta is refused and the wake stays.
+- [x] B8-A4: Only the driver can clear the wake: the commit names the boundary that keeps the worker from running the acknowledgement and a test exercises it (if no such boundary exists, the worker reports that to the lead instead of adding one); a worker exit while the wake is pending does not attest completion.
+- [x] B8-A3: `tests/test_full_run_supervisor.py:7678-7706` expects the wake instead of a sticky failure, and the docs describe the wake, the acknowledgement flag, and the `full-run-stop` alternative.
 
 **Risk:** `high` — protected-ref safety.
 **Caution:** a worker must not be able to clear its own wake.
