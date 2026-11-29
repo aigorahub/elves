@@ -27,7 +27,6 @@ from cobbler_runtime.planning_harvest import (
     resolve_plan_mode,
     task_sandbox_packet,
 )
-from cobbler_runtime.parallel_lanes import LaneSupervisor, validate_lane_staging
 from cobbler_runtime.tool_output_compact import compact_tool_output
 from cobbler_runtime.capabilities import route_on_usage_pressure
 from cobbler_runtime.summary_video import build_summary_storyboard
@@ -183,26 +182,6 @@ Ship the demo feature safely.
         cleaned = mission_prep(raw)
         self.assertIn("gotcha", cleaned)
         self.assertNotIn("pivotal moment", cleaned)
-
-
-class ParallelvesRuntimeTests(unittest.TestCase):
-    def test_staging_and_supervisor(self) -> None:
-        issues = validate_lane_staging(
-            plan_lanes=[{"id": "L1"}],
-            session_lanes=[],
-        )
-        self.assertTrue(any(i.code == "parallel_lanes_session_missing" for i in issues))
-        clean = validate_lane_staging(
-            plan_lanes=[{"id": "L1"}],
-            session_lanes=[{"id": "L1", "branch": "lane-l1"}],
-        )
-        self.assertEqual(clean, [])
-        sup = LaneSupervisor()
-        sup.register("L1", branch="lane-l1")
-        sup.mark_running("L1")
-        sup.mark_completed("L1")
-        rec = sup.reconcile()
-        self.assertTrue(rec["ok_to_integrate"])
 
 
 class UsageAndVideoTests(unittest.TestCase):

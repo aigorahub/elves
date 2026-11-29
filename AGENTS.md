@@ -237,5 +237,5 @@ divergence, fix this file to re-point at SKILL rather than re-forking protocol t
 Treat stale user-facing docs as **PENDING-DOCS** until updated (see SKILL.md).
 
 Runtime helpers (v2.22): `planning_harvest`, `tool_output_compact`, the any-model worker pin,
-Parallelves `validate_lane_staging` / `LaneSupervisor`, and the `fugu` module — see SKILL.md
+the Parallelves `lanes plan` summary, and the `fugu` module; see SKILL.md
 `## v2.22 runtime helpers (planning harvest, compact output, lanes)`.

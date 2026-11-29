@@ -1007,7 +1007,7 @@ the run records. See [the run message board contract](references/message-board.m
 - **Planning harvest:** `scripts/cobbler_runtime/planning_harvest.py` (beacons, discovery, modes,
   lean summary, task sandbox, canvas, mission prep, goal assessor, review filter, merge-recovery lock).
 - **Tool output compact:** `scripts/cobbler_runtime/tool_output_compact.py`.
-- **Parallelves:** `validate_lane_staging` + `LaneSupervisor` in `parallel_lanes.py`.
+- **Parallelves:** `lanes plan` adds a lean plan summary to the width test (`references/parallelves.md`).
 - **Fugu module:** `scripts/cobbler_runtime/fugu.py` (shim `run_fugu.sh`).
 
 ## Optional surfaces (outside normal critical path)

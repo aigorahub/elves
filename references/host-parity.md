@@ -102,8 +102,11 @@ deterministic and host-neutral; both hosts invoke it the same way, and the plann
 runs through the same CLI's `lanes plan` subcommand:
 
 ```bash
-python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" lanes plan --plan <path> --timings <json> --json
+python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" lanes plan --plan <path> --timings <json> --risk <highest batch risk> --json
 ```
+
+On both hosts, the driver passes the plan's highest batch risk (`low`, `standard`, or `high`)
+with `--risk`, because `lanes plan` does not read it from the plan and defaults to `standard`.
 
 Per-lane worker launches introduce no new invocation grammar: the driver composes the existing
 documented per-session full-run commands, one per lane, using each host's grammar exactly as

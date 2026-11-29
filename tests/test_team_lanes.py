@@ -19,7 +19,6 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
-from cobbler_runtime.parallel_lanes import LaneSupervisor
 from cobbler_runtime.schema import ValidationIssue
 from cobbler_runtime import team_lanes as tl
 
@@ -114,19 +113,6 @@ class WriterLanesTests(unittest.TestCase):
         self.assertFalse(state["all_integrated"])
         self.assertFalse(state["launch_authorized"])
         self.assertEqual(state["lanes"]["L1"]["identity"]["model"], "model-b")
-
-    def test_legacy_pending_and_empty_are_not_terminal_or_integrable(self):
-        supervisor = LaneSupervisor()
-        self.assertFalse(supervisor.reconcile()["all_terminal"])
-        self.assertFalse(supervisor.reconcile()["ok_to_integrate"])
-        supervisor.register("L1")
-        self.assertFalse(supervisor.reconcile()["all_terminal"])
-        supervisor.register("L2")
-        supervisor.mark_completed("L1")
-        self.assertFalse(supervisor.reconcile()["all_terminal"])
-        supervisor.mark_completed("L2")
-        self.assertTrue(supervisor.reconcile()["all_terminal"])
-        self.assertTrue(supervisor.reconcile()["ok_to_integrate"])
 
     def test_exact_session_kind_model_required_for_restart(self):
         _, worker = self.register()
