@@ -7487,6 +7487,78 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertTrue(second_stop["ok"], second_stop)
         self.assertEqual(host_auth.read_bytes(), rotated_bytes)
 
+    def _lost_supervisor(self):
+        m = full_run_module
+        pid = 2147483646
+        state = m.FullRunState(
+            session_id=self.session, branch=self.branch, start_head=self.start_head,
+            worktree=str(self.repo), packet_path=str(self.packet), adapter="fixture",
+            pid=pid, pgid=pid, status="healthy", launched_at=m._utc_now(),
+            launch_start_head=self.start_head,
+            protected_refs=m.snapshot_protected_refs(self.repo, feature_branch=self.branch),
+            fingerprint=dict(pid=pid, pgid=pid, start_time="1", executable=sys.executable,
+                             session_id=self.session))
+        m.save_state(self.repo, state)
+        return state
+
+    def test_lost_supervisor_requires_absent_domain_and_preserves_failed_stop(self):
+        state = self._lost_supervisor()
+        with mock.patch.object(full_run_module, "_supervised_alive", return_value={123}):
+            with self.assertRaisesRegex(ValidationIssue, "123"):
+                stop_full_run(self.repo, session_id=self.session)
+        self.assertEqual(load_state(self.repo, self.session).pid, state.pid)
+        monitor_full_run(self.repo, session_id=self.session)
+        stop_full_run(self.repo, session_id=self.session)
+        stopped = load_state(self.repo, self.session)
+        self.assertIsNone(stopped.pid)
+        self.assertEqual(stopped.interruption_evidence["authority"], "host_stop")
+        stopped.status = "failed"
+        stopped.blocker = "tripwire"
+        stopped.interruption_evidence = None
+        full_run_module.save_state(self.repo, stopped)
+        stop_full_run(self.repo, session_id=self.session)
+        failed = load_state(self.repo, self.session)
+        self.assertEqual(failed.blocker, "tripwire")
+        self.assertIsNone(failed.interruption_evidence)
+        with self.assertRaises(ValidationIssue):
+            full_run_module._prepare_resume_attempt(self.repo, failed)
+
+    def test_resume_archive_recovers_after_move_and_keeps_checkpoint(self):
+        m = full_run_module
+        state = self._lost_supervisor()
+        root = full_run_root(self.repo, self.session)
+        event = dict(type="high_risk_checkpoint", checkpoint_id="proof", head=self.start_head,
+                     timestamp=m._utc_now(), branch=self.branch, batch=1,
+                     session_id=self.session, summary="verified schema")
+        state.planned_high_risk_checkpoints = ["proof"]
+        state.acknowledged_high_risk_checkpoints = ["proof"]
+        state.report_provenance = "worker"
+        state.status = "stopped"
+        closed = m._retire_process_identity(state, reason="host_authenticated_interruption",
+                                            evidence={"observed_descendants_absent": True})
+        m._record_interruption(state, closed_identity=closed, reason="stop")
+        m.save_state(self.repo, state)
+        (root / "events.jsonl").write_text(json.dumps(event) + "\n")
+        (root / "report.json").write_text(json.dumps(m._running_report(state, final_head=self.start_head)))
+        move = m.move_repo_regular_file
+        def crash(*args, **kwargs):
+            move(*args, **kwargs)
+            raise InterruptedError
+        with mock.patch.object(m, "move_repo_regular_file", side_effect=crash):
+            with self.assertRaises(InterruptedError):
+                m._prepare_resume_attempt(self.repo, state)
+        state = load_state(self.repo, self.session)
+        m._prepare_resume_attempt(self.repo, state)
+        self.assertEqual(state.attempt, 2)
+        self.assertEqual(state.acknowledged_high_risk_checkpoints, ["proof"])
+        self.assertIsNone(state.report_provenance)
+        retry = load_state(self.repo, self.session)
+        m._prepare_resume_attempt(self.repo, retry)
+        self.assertEqual(retry.attempt, 2)
+        self.assertEqual(retry.start_head, self.start_head)
+        self.assertEqual(json.loads((root / "attempts/attempt-0001/events.jsonl").read_text()), event)
+        self.assertFalse((root / "attempts/attempt-0002").exists())
+
     def test_attempt_archive_fails_closed_without_atomic_noreplace(self) -> None:
         prepare_full_run(
             self.repo,
