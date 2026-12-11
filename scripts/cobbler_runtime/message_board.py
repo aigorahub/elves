@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import BinaryIO, Iterator
 
 from .context import collect_secret_env_values, redact_structure, redact_text
-from .storage import atomic_write_json, digest_key, directory_lock, guard_repo_path, read_json
+from .storage import digest_key, directory_lock, guard_repo_path, read_json
 from .subprocess_output import OutputLimitExceeded, run_bounded
 
 
@@ -90,12 +90,14 @@ def _resolve_session_board(session_path: Path, session: dict) -> Path:
 
 
 def initialize(session_path: Path) -> Path:
-    session = read_json(session_path)
-    path = _resolve_session_board(session_path, session)
-    if "message_board" not in session:
-        session["message_board"] = str(path)
-        atomic_write_json(session_path, session)
-    return path
+    from .teams import session_update
+
+    with session_update(session_path) as (session, save):
+        path = _resolve_session_board(session_path, session)
+        if "message_board" not in session:
+            session["message_board"] = str(path)
+            save()
+        return path
 
 
 def session_board(session_path: Path) -> Path:

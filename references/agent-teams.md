@@ -200,6 +200,13 @@ and terminal helper states. New contributors invalidate the review. A changed
 commit or changed report fails readiness. The reviewer reads code, docs, tests,
 and the cumulative diff before discussing findings with authors.
 
+Session writers take the canonical session lock before the lane database lock.
+They read and validate the current file under that lock. They replace it atomically.
+This includes helper registration, lane changes, usage, board setup, workspace guard,
+acceptance sync and landing grants. A failed replace leaves the previous file intact.
+Use the same explicit repository root for a strict check and a grant. The grant
+checks the tracked session, worktree, branch, start commit and plan in that root.
+
 Use `team-lanes` for persistent writer records and driver owned integration. Each
 lane has a separate worktree, branch, base commit, exact session, owned paths, and
 dependencies. Registration does not launch the writer. Existing qualified worker

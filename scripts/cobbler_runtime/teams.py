@@ -15,7 +15,7 @@ import sys
 from typing import Any
 
 from .schema import ValidationIssue
-from .storage import atomic_write_json
+from .storage import StorageError, atomic_write_json, guard_repo_path
 from .team_callbacks import CallbackAdapter, CHECKPOINTS, validate_callback
 
 ROLES = ('lead', 'proposer', 'investigator', 'implementer', 'critic', 'reviewer')
@@ -28,7 +28,7 @@ _SESSION_LOCKS = threading.local()
 @contextmanager
 def session_lock(path):
     """Serialize canonical session changes across processes and nested callers."""
-    target = Path(os.path.abspath(path))
+    target = Path(path).parent.resolve(strict=True) / Path(path).name
     lock_key = str(target)
     held = getattr(_SESSION_LOCKS, 'held', None)
     if held is None:
@@ -41,7 +41,7 @@ def session_lock(path):
         finally:
             held[lock_key] -= 1
         return
-    directory = target.parent / '.elves/runtime/team-session-locks'
+    directory = guard_repo_path(target.parent, Path('.elves/runtime/team-session-locks'))
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = directory / (hashlib.sha256(lock_key.encode()).hexdigest() + '.sqlite3')
     if lock_path.is_symlink():
@@ -60,6 +60,45 @@ def session_lock(path):
     finally:
         held.pop(lock_key, None)
         connection.close()
+
+
+def save_session(path, document, *, repo_root):
+    target = guard_repo_path(repo_root, path)
+    if str(target) not in getattr(_SESSION_LOCKS, "held", {}):
+        raise StorageError("session_unlocked", "Lock the session before loading or saving it")
+    atomic_write_json(target, document, repo_root=repo_root)
+
+
+@contextmanager
+def session_update(path, *, repo_root=None, create=False):
+    """Hold the canonical lock across validation and every explicit checkpoint."""
+    path = Path(path).expanduser()
+    if repo_root is None:
+        repo_root, path = path.parent, Path(path.name)
+    target = guard_repo_path(repo_root, path)
+    try:
+        with session_lock(target):
+            def unique(pairs):
+                value = dict(pairs)
+                if len(value) != len(pairs):
+                    raise ValueError("duplicate JSON object key in session")
+                return value
+
+            if create and not target.exists():
+                session = {}
+            else:
+                if not target.is_file() or target.is_symlink():
+                    raise ValueError("Session must be a regular file")
+                session = json.loads(target.read_text(encoding="utf-8"), object_pairs_hook=unique)
+                if not isinstance(session, dict):
+                    raise ValueError("Session must contain a JSON object")
+
+            def save(updated=session):
+                save_session(target, updated, repo_root=repo_root)
+
+            yield session, save
+    except sqlite3.Error as exc:
+        raise StorageError("session_lock_failed", str(exc)) from exc
 
 
 def canonical_root(session, supplied=None):
@@ -356,13 +395,9 @@ def helper_packet(session, task_id, root):
     return '\n'.join(lines) + '\n'
 
 
-def _run(args):
+def _run(args, session, save_session_state):
     try:
         root = Path(args.repo_root).resolve()
-        session_path = Path(args.session)
-        if not session_path.is_absolute():
-            session_path = root / session_path
-        session = read_json(session_path)
         action = args.team_action
         data = read_json(args.input) if args.input else None
         save = False
@@ -494,7 +529,7 @@ def _run(args):
             if discussion_id in runs:
                 issue('team_discussion_exists', 'Discussion already exists; inspect stored phase evidence and resume exact adapter sessions before starting another round')
             runs[discussion_id] = {'state': 'running', 'task': args.task, 'routes': selections, 'phases': {}}
-            atomic_write_json(session_path, session, repo_root=root)
+            save_session_state()
             def save_phase(phase, evidence):
                 artifact = root / '.elves/runtime/team-discussions' / hashlib.sha256(discussion_id.encode()).hexdigest() / (phase + '.json')
                 atomic_write_json(artifact, evidence, repo_root=root)
@@ -508,7 +543,7 @@ def _run(args):
                             team.setdefault('unqualified_contributor_sessions', []).append(lane['native_session_id'])
                     if lane.get('process_launched') and lane.get('execution_id'):
                         team.setdefault('contributor_executions', []).append({'execution_id':lane['execution_id'], 'adapter':lane['adapter'], 'model':lane.get('actual_model'), 'artifact_dir':lane.get('artifact_dir')})
-                atomic_write_json(session_path, session, repo_root=root)
+                save_session_state()
             payload = brainstorm(lanes, repo_root=root, task=args.task, progress=save_phase)
             runs[discussion_id]['state'] = 'complete' if payload['ok'] else 'needs-reconciliation'
             save = True
@@ -523,7 +558,7 @@ def _run(args):
             elif action == 'reconcile': payload = adapter.call('reconcile', '--actor', adapter.config['actor_credential'], '--message-id', args.message_id, '--outcome', args.outcome)
             else: issue('team_action', 'Unknown team action')
         if save:
-            atomic_write_json(session_path, session, repo_root=root)
+            save_session_state()
         return payload, (0 if payload.get('ok', True) else 1)
     except (ValidationIssue, OSError, ValueError, TypeError) as exc:
         return {'error': getattr(exc, 'code', 'team_failed'), 'message': str(exc)}, 1
@@ -537,11 +572,11 @@ def run(args):
         from .storage import guard_repo_path
         target = guard_repo_path(Path(args.repo_root), target)
         args.session = str(target)
-        with session_lock(target):
-            payload, code = _run(args)
+        with session_update(target, repo_root=root) as transaction:
+            payload, code = _run(args, *transaction)
         print(json.dumps({'ok':code == 0,'result':payload},sort_keys=True))
         return code
-    except (ValidationIssue, OSError, sqlite3.Error, ValueError) as exc:
+    except (StorageError, ValidationIssue, OSError, sqlite3.Error, ValueError) as exc:
         print(json.dumps({'ok':False,'error':getattr(exc,'code','team_session_failed'),'message':str(exc)}))
         return 1
 

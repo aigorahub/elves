@@ -59,6 +59,8 @@ from cobbler_runtime.landing_authority import (
 from cobbler_runtime.landing_profile import evaluate_landing_profile
 from cobbler_runtime.merge_evidence import compute_merge_evidence
 from cobbler_runtime.schema import ValidationIssue
+from cobbler_runtime.storage import StorageError
+from cobbler_runtime.teams import session_update
 
 
 DEFAULT_SESSION = ".elves-session.json"
@@ -1171,6 +1173,11 @@ def _strict_repo_file(
 def _check_session_git_identity(
     session: dict[str, Any], repo_root: Path, report: Report
 ) -> None:
+    if "worktree_path" in session:
+        recorded = session["worktree_path"]
+        if (not isinstance(recorded, str) or not Path(recorded).is_absolute()
+                or Path(recorded).resolve() != repo_root):
+            report.error("session_worktree_mismatch", "Session worktree does not match --repo-root.")
     run_id = session.get("run_id")
     if not isinstance(run_id, str) or not run_id.strip():
         report.error(
@@ -1458,10 +1465,27 @@ def _check_host_landing_control(
     report.landing = terminal_action(updated, current_head=current_head)
 
 
-def _grant_session_driver_authorization(session_path: Path, source: str) -> dict[str, Any]:
-    """Persist a host grant without changing or discarding readiness evidence."""
+def _grant_session_driver_authorization(session_path: Path, source: str, *, repo_root=None) -> dict[str, Any]:
+    """Validate the selected session while holding the same lock as helper registration."""
+    with session_update(session_path, repo_root=repo_root) as (session, save):
+        report = Report()
+        if repo_root is not None:
+            _strict_repo_file(session_path, base=repo_root, repo_root=repo_root, label="session", report=report)
+            _check_session_git_identity(session, repo_root, report)
+            if not isinstance(session.get("plan_path"), str) or not session["plan_path"].strip():
+                report.error("session_plan_path_missing", "Missing authoritative plan path.")
+            else:
+                _strict_repo_file(session["plan_path"], base=repo_root, repo_root=repo_root,
+                                  label="plan", report=report)
+        _landing_control_from_session(session, report)
+        if report.errors:
+            raise ValueError(", ".join(item.code for item in report.errors))
+        landing = _apply_grant(session, source)
+        save()
+        return landing
 
-    session = load_json(session_path)
+
+def _apply_grant(session, source):
     landing = session.get("landing")
     if landing is None:
         landing = {}
@@ -1479,16 +1503,12 @@ def _grant_session_driver_authorization(session_path: Path, source: str) -> dict
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
-    # Deliberately mutate only host authority. In particular, preserve the
-    # readiness object byte-for-byte at the data-model level.
+    # A grant changes authority only. The host checks freshness separately.
     landing["outcome"] = granted.landing_outcome
     landing["driver_authorized"] = granted.driver_authorized
     landing["authorized_by"] = source
     landing["worker_merge_authority"] = False
     session["landing"] = landing
-    replacement = session_path.with_name(f".{session_path.name}.tmp-{os.getpid()}")
-    replacement.write_text(json.dumps(session, indent=2) + "\n", encoding="utf-8")
-    os.replace(replacement, session_path)
     return landing
 
 
@@ -1514,7 +1534,7 @@ def run_checks(args: argparse.Namespace) -> Report:
     else:
         session_path = Path(args.session).expanduser().resolve()
     session = load_json(session_path)
-    base = session_path.parent
+    base = repo_root or session_path.parent
 
     if repo_root is not None:
         _check_session_git_identity(session, repo_root, report)
@@ -1653,11 +1673,14 @@ def print_json(report: Report, session_path: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    session_path = Path(args.session).expanduser().resolve()
+    root = Path(args.repo_root).expanduser().resolve() if args.repo_root else None
+    session_path = Path(args.session).expanduser()
+    if not session_path.is_absolute():
+        session_path = (root or Path.cwd()) / session_path
     try:
         if args.grant_driver_authorization is not None:
             landing = _grant_session_driver_authorization(
-                session_path, args.grant_driver_authorization
+                session_path, args.grant_driver_authorization, repo_root=root
             )
             if args.json:
                 print(
@@ -1680,6 +1703,9 @@ def main(argv: list[str] | None = None) -> int:
                 print("- Existing readiness preserved: yes")
             return 0
         report = run_checks(args)
+    except (StorageError, ValidationIssue, OSError, ValueError) as exc:
+        print(f"Elves landing check ERROR: {exc}", file=sys.stderr)
+        return 2
     except SystemExit as exc:
         # load_json / validation usage exits
         message = str(exc) if exc.args else "usage error"

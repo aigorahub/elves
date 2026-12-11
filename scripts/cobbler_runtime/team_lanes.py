@@ -249,7 +249,7 @@ class LaneStore:
         if session is None:
             return
         from .teams import contributor, identity as team_identity
-        from .storage import atomic_write_json
+        from .teams import save_session
         agent = {"session_id": worker["session"], "kind": worker["kind"], "model": worker["model"]}
         for existing in session["team"]["contributors"]:
             if existing.get("session_id") == agent["session_id"]:
@@ -260,7 +260,7 @@ class LaneStore:
         contributor(session, agent, "implementer")
         # Persist before the lane enters the ledger. A crash can leave an extra
         # excluded reviewer, but cannot omit the identity of a registered writer.
-        atomic_write_json(Path(state["session_path"]), session, repo_root=Path(state["driver"]["worktree"]))
+        save_session(Path(state["session_path"]), session, repo_root=Path(state["driver"]["worktree"]))
 
     @staticmethod
     def _lane(state: dict[str, Any], lane_id: str) -> dict[str, Any]:
@@ -282,7 +282,7 @@ class LaneStore:
                      "driver": {**checkout, "identity": driver}, "lanes": {}}
             if session_path is not None:
                 from .teams import read_json, team_block
-                from .storage import atomic_write_json
+                from .teams import save_session
                 session = read_json(session_path)
                 team = team_block(session)
                 binding = {"state_path": str(self.path), "run_id": run_id}
@@ -296,7 +296,7 @@ class LaneStore:
                          "worktree_invalid", "The canonical session worktree differs from the driver worktree.")
                 state["session_path"] = str(session_path)
                 session["team_lanes"] = binding
-                atomic_write_json(session_path, session, repo_root=Path(checkout["worktree"]))
+                save_session(session_path, session, repo_root=Path(checkout["worktree"]))
             self._save(db, state)
             return self._status_payload(state)
 

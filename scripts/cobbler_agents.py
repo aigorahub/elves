@@ -540,7 +540,7 @@ def cmd_usage(args: argparse.Namespace) -> int:
                 "usage_observed": block,
                 "ceiling": usage_ceiling_check(block, args.ceiling),
             }
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, StorageError, ValidationIssue) as exc:
         print(json.dumps({"ok": False, "code": "usage_input_invalid", "error": str(exc)}))
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True))
