@@ -98,6 +98,8 @@ def write_confidence_sidecar(
         "schema": "elves-confidence-sidecar-v1",
         "written_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         "key": safe_key,
+        "session_id": payload.get("session_id"),
+        "head": payload.get("head"),
         "confidence": payload.get("confidence")
         if payload.get("confidence") in CONFIDENCE_LEVELS
         else None,
@@ -107,11 +109,8 @@ def write_confidence_sidecar(
         "source": str(payload.get("source") or "unknown")[:64],
         "authority": "triage_only",
     }
-    raw = json.dumps(body, indent=2, sort_keys=True) + "\n"
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(raw, encoding="utf-8")
-    os.chmod(tmp, 0o600)
-    tmp.replace(path)
+    from .storage import atomic_write_json
+    atomic_write_json(path, body, repo_root=repo_root)
     return path
 
 
@@ -358,7 +357,7 @@ def write_sidecars_from_report(
             "unsure_about": list(unsure)[:12] if isinstance(unsure, list) else [],
             "has_confidence": confidence in CONFIDENCE_LEVELS,
             "has_unsure_answer": isinstance(unsure, list) or "unsure_about" in item,
-            "source": "report",
+            "source": "report", "session_id": report.get("session_id"), "head": report.get("final_head"),
         }
         written.append(
             write_confidence_sidecar(repo_root, key=key, payload=payload)
@@ -369,6 +368,7 @@ def write_sidecars_from_report(
 def write_sidecars_from_commit_messages(
     repo_root: Path,
     commits: Sequence[Mapping[str, Any]] | Sequence[str],
+    *, session_id: str | None = None,
 ) -> list[Path]:
     """Parse Confidence trailers from commit subjects/bodies and write sidecars."""
     written: list[Path] = []
@@ -383,7 +383,7 @@ def write_sidecars_from_commit_messages(
         if parsed is None:
             continue
         written.append(
-            write_confidence_sidecar(repo_root, key=key, payload=parsed)
+            write_confidence_sidecar(repo_root, key=key, payload={**parsed, "session_id": session_id, "head": key})
         )
     return written
 

@@ -2409,7 +2409,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 force_full=bool(getattr(args, "full", False)),
             )
             if args.json:
-                return _emit_json(payload, exit_code=0)
+                return _emit_json(payload, exit_code=0 if payload.get("ok") else 1)
             print(
                 f"full-run monitor: state={payload.get('state')} "
                 f"batch={payload.get('batch')} head={payload.get('head')} "
@@ -2420,7 +2420,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 review_context.get("review_prompt_block"), str
             ):
                 print(review_context["review_prompt_block"])
-            return 0
+            return 0 if payload.get("ok") else 1
 
         if action == "full-run-await":
             follow = True
@@ -2458,7 +2458,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 stream_writer=stream_writer,
             )
             if args.json:
-                return _emit_json(payload, exit_code=0)
+                return _emit_json(payload, exit_code=0 if payload.get("ok") else 1)
             print(
                 f"full-run await: state={payload.get('state')} "
                 f"next={payload.get('next_action')} "
@@ -2470,7 +2470,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 review_context.get("review_prompt_block"), str
             ):
                 print(review_context["review_prompt_block"])
-            return 0
+            return 0 if payload.get("ok") else 1
 
         if action == "full-run-reconcile":
             payload = reconstruct_missing_report(

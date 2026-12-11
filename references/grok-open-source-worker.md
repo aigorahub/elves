@@ -229,3 +229,15 @@ Goal-enhanced recovery uses `/goal resume`; it never resends `/goal <packet>`. U
 only for bounded diagnosis and `full-run-stop` only for explicit cancellation or recovery of a
 live/wedged process. The host still owns cumulative review, acceptance proof, protected refs, PR
 actions, and any user-authorized merge.
+
+## The worker reports progress during long calls.
+
+Emit a heartbeat in events.jsonl before the stale window expires when a tool or
+provider call is still making progress. Use the configured --stale-after value.
+The default is 300 seconds. Report observable progress in the summary. Host
+discovery and repeated polls do not refresh liveness. A stale run retains its
+pending checkpoint. Await parks again until the next material change or timeout.
+Monitor and await return a nonzero exit for a driver wake. Inspect next_action.
+Healthy progress and final_readiness have different meanings. A follow safety
+failure persists across restart. Review uses only confidence records for this
+session and its proved commits. Missing confidence stays unknown.

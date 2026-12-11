@@ -54,7 +54,10 @@ def _refresh_helpers() -> None:
 _refresh_helpers()
 
 
-@_locked_full_run
+class _PollChanged(Exception):
+    """An overlapping observer committed a newer state."""
+
+
 def monitor_full_run(
     repo_root: Path,
     *,
@@ -73,6 +76,35 @@ def monitor_full_run(
     ``acknowledge_remote_ref_delta`` is the digest of the pending origin delta;
     it re-baselines exactly the refs in that delta.
     """
+    from contextlib import ExitStack
+    while True:
+        with ExitStack() as locks:
+            locks.enter_context(_full_run_lock(repo_root, session_id))
+
+            def observe(call, *args, **kwargs):
+                # Network reads can outlast the writer lock budget. Compare the exact
+                # durable state, including attempt and acknowledgements, on return.
+                before = load_state(repo_root, session_id).to_dict()
+                locks.close()
+                try:
+                    return call(*args, **kwargs)
+                finally:
+                    locks.enter_context(_full_run_lock(repo_root, session_id))
+                    if before != load_state(repo_root, session_id).to_dict():
+                        raise _PollChanged
+
+            try:
+                return _monitor_once(repo_root, session_id, stale_after_seconds,
+                                     acknowledge_high_risk_checkpoint, acknowledge_remote_ref_delta,
+                                     depth, force_full, observe)
+            except _PollChanged:
+                if acknowledge_high_risk_checkpoint or acknowledge_remote_ref_delta:
+                    raise ValidationIssue("full_run_ack_changed", "Recheck the current pending fact")
+                continue
+
+
+def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_risk_checkpoint,
+                  acknowledge_remote_ref_delta, depth, force_full, observe):
     _refresh_helpers()
     state = load_state(repo_root, session_id)
     initial_status = state.status
@@ -116,6 +148,9 @@ def monitor_full_run(
         or (state.next_action or "").startswith("driver_wake_")
     ):
         resolved_depth = "full"
+    if (state.status == "stale" and not remote_audit_due and not force_full and depth is None
+            and not acknowledge_high_risk_checkpoint and not acknowledge_remote_ref_delta):
+        resolved_depth = "incremental"
     include_remote_audit = resolved_depth == "full"
     identity_retired = bool(
         state.closed_process_identity
@@ -434,9 +469,8 @@ def monitor_full_run(
                 state.batch = int(ev.get("batch") or state.batch or 0)
             except (TypeError, ValueError):
                 pass
-        state.heartbeat_at = _latest_utc_iso8601(
-            state.heartbeat_at, ev.get("timestamp")
-        )
+        if ev.get("type") not in DEVIN_HOST_EVENT_TYPES:
+            state.heartbeat_at = _latest_utc_iso8601(state.heartbeat_at, ev.get("timestamp"))
         if ev.get("type") == "blocked":
             state.status = "blocked"
             state.blocker = (
@@ -497,7 +531,7 @@ def monitor_full_run(
                                 event_signal["unsure_about"] is not None
                                 or event_signal["unsure_about_count"] is not None
                             ),
-                            "source": "event",
+                            "source": "event", "session_id": session_id, "head": ev.get("head"),
                         },
                     )
                 except Exception:
@@ -628,7 +662,7 @@ def monitor_full_run(
     remote_unavailable: str | None = None
     if audit_remote:
         try:
-            remote_delta = remote_protected_ref_delta(
+            remote_delta = observe(remote_protected_ref_delta,
                 Path(repo_root),
                 state.protected_refs or {},
                 feature_branch=state.branch,
@@ -829,14 +863,15 @@ def monitor_full_run(
     # complete report before the driver's next poll. Error, blocker, stale, and
     # safety outcomes still outrank the checkpoint wake path.
     if (
-        state.status in {"healthy", "complete"}
+        state.status in {"healthy", "complete", "stale"}
         and unacknowledged_high_risk_checkpoints
     ):
         pending = state.pending_high_risk_checkpoint
         if pending not in unacknowledged_high_risk_checkpoints:
             pending = unacknowledged_high_risk_checkpoints[0]
         state.pending_high_risk_checkpoint = pending
-        state.next_action = "driver_wake_high_risk_checkpoint"
+        if state.status != "stale":
+            state.next_action = "driver_wake_high_risk_checkpoint"
     elif state.status == "complete":
         state.pending_high_risk_checkpoint = None
         if (
@@ -924,7 +959,7 @@ def monitor_full_run(
         and state.adapter != "fixture"
     ):
         try:
-            reconcile_payload = reconcile_full_run_with_git(
+            reconcile_payload = observe(reconcile_full_run_with_git,
                 repo_root, session_id=session_id
             )
         except ValidationIssue as issue:
@@ -1039,7 +1074,7 @@ def monitor_full_run(
 
     status = {
         "ok": state.status in {"healthy", "complete", "pending"}
-        or state.next_action == "driver_wake_reconcile",
+        and not (state.next_action or "").startswith("driver_wake_"),
         "session_id": session_id,
         "state": state.status,
         "batch": state.batch,
@@ -1057,9 +1092,8 @@ def monitor_full_run(
         "chat_update_policy": PARKED_MONITOR_UPDATE_POLICY,
         "chat_update_recommended": chat_update_recommended,
         "unchanged_healthy_poll_silent": unchanged_healthy_poll_silent,
-        "material_transition": material_state_change
-        or state.next_action != "parked_monitor"
-        or state.status != "healthy",
+        "material_transition": material_state_change or state.status not in {"healthy", "stale"}
+        or (state.status == "healthy" and state.next_action != "parked_monitor"),
         "monitor_depth": resolved_depth,
         "remote_all_ref_audit": audit_remote,
         "remote_ref_delta": state.pending_remote_ref_delta,
@@ -1176,6 +1210,7 @@ def await_full_run(
             acknowledge_high_risk_checkpoint=acknowledge_high_risk_checkpoint,
             acknowledge_remote_ref_delta=acknowledge_remote_ref_delta,
         )
+        acknowledge_high_risk_checkpoint = acknowledge_remote_ref_delta = None
         if follow_enabled:
             try:
                 state = load_state(repo_root, session_id)
@@ -1252,12 +1287,20 @@ def await_full_run(
                             "merge_authority": False,
                         }
                     )
+                    with _full_run_lock(repo_root, session_id):
+                        current = load_state(repo_root, session_id)
+                        if current.attempt != state.attempt:
+                            continue
+                        current.status = "failed"
+                        current.next_action = result["next_action"]
+                        current.blocker = result["blocker"]
+                        save_state(repo_root, current)
                     return result
             except Exception:  # noqa: BLE001 — non-security display remains best-effort
                 pass
         material = bool(
             observed.get("material_transition")
-            or not observed.get("unchanged_healthy_poll_silent")
+            or (observed.get("state") != "stale" and not observed.get("unchanged_healthy_poll_silent"))
         )
         if material:
             result = dict(observed)

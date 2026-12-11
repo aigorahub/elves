@@ -1100,7 +1100,12 @@ def build_worker_confidence_review_context(
                     data = read_confidence_sidecar(Path(repo_root), path.stem)
                     if not isinstance(data, Mapping):
                         continue
+                    if (data.get("session_id") != session_id
+                            or data.get("head") not in {final_head, *_report_commit_shas(report)}):
+                        continue
                     label = str(data.get("key") or path.stem)
+                    if not data.get("has_unsure_answer"):
+                        data = {k: v for k, v in data.items() if k != "unsure_about"}
                     candidate = _confidence_candidate(
                         data,
                         source="sidecar",
@@ -6587,22 +6592,6 @@ def stop_full_run(
             state, closed_identity=closed, reason="host stop observed full domain exit"
         )
     save_state(repo_root, state)
-    _append_event(
-        root / "events.jsonl",
-        {
-            "timestamp": state.completed_at,
-            "session_id": session_id,
-            "branch": state.branch,
-            "head": state.head or state.start_head,
-            "batch": state.batch or 0,
-            "type": "heartbeat",
-            "summary": "Capability-authenticated supervisor stop requested through private runtime channel",
-        },
-        expected_session_id=session_id,
-        expected_branch=state.branch,
-        expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
-        repo_root=Path(repo_root),
-    )
     return {
         "ok": not still_alive,
         "action": "full_run_stop",
@@ -6740,7 +6729,7 @@ def write_report(repo_root: Path, session_id: str, report: Mapping[str, Any]) ->
         write_sidecars_from_report(Path(repo_root), payload)
         commits = payload.get("commits")
         if isinstance(commits, list):
-            write_sidecars_from_commit_messages(Path(repo_root), commits)
+            write_sidecars_from_commit_messages(Path(repo_root), commits, session_id=session_id)
     except Exception:
         pass
     return path
@@ -6970,7 +6959,7 @@ def reconstruct_missing_report(
     else:
         review_events_partial = False
     review_context = build_worker_confidence_review_context(
-        session_id=session_id,
+        repo_root=Path(repo_root), session_id=session_id,
         branch=state.branch,
         final_head=tip,
         report=report,
@@ -7006,7 +6995,7 @@ def reconstruct_missing_report(
             write_sidecars_from_commit_messages,
         )
 
-        write_sidecars_from_commit_messages(Path(repo_root), commit_rows)
+        write_sidecars_from_commit_messages(Path(repo_root), commit_rows, session_id=session_id)
         record_terminal_calibration(
             Path(repo_root),
             run_id=_expected_run_id(session_id),
@@ -7166,7 +7155,7 @@ def reconcile_full_run_with_git(
             "full_run_git_evidence_mismatch", "; ".join(evidence_errors[:6])
         )
     review_context = build_worker_confidence_review_context(
-        session_id=session_id,
+        repo_root=Path(repo_root), session_id=session_id,
         branch=state.branch,
         final_head=tip,
         report=report,

@@ -5902,7 +5902,7 @@ class EventSalvageAndDeliveryTests(unittest.TestCase):
                     flag = ["--ack-remote-ref-delta", ack] if ack else []
                     with (
                         mock.patch.object(
-                            cli_mod, target, return_value={"state": "healthy"}
+                            cli_mod, target, return_value={"ok": True, "state": "healthy"}
                         ) as called,
                         mock.patch.object(sys, "stdout", io.StringIO()),
                         mock.patch.object(sys, "stderr", io.StringIO()),
@@ -6232,6 +6232,7 @@ class FullRunLifecycleTests(unittest.TestCase):
         state = full_run_module.FullRunState(
             session_id=self.session, branch=self.branch, worktree=str(self.repo), start_head=self.start_head,
             adapter="fixture", packet_path=str(self.packet), pid=2147483646, status="healthy",
+            protected_refs=full_run_module.snapshot_protected_refs(self.repo, feature_branch=self.branch),
             planned_high_risk_checkpoints=["review"], pending_high_risk_checkpoint="review")
         root = full_run_root(self.repo, self.session)
         full_run_module.save_state(self.repo, state)
