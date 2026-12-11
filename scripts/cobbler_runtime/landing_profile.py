@@ -932,6 +932,14 @@ def evaluate_landing_profile(
     root = Path(repo_root).resolve()
     loaded = load_landing_profile(root)
     if loaded.status == "missing":
+        if (root / ".git").exists():
+            listing = _run_git(root, "ls-tree", "-z", "HEAD", "--", PROFILE_RELATIVE_PATH.as_posix())
+            if listing.returncode or listing.output_truncated or listing.output:
+                return ProjectLandingResult(
+                    "invalid", False, True, diagnostics=_schema_diagnostic(
+                        "profile_missing_locally", "Cannot verify absence of the tracked profile at HEAD.",
+                    ),
+                )
         return ProjectLandingResult("missing", True, False)
     if loaded.status == "invalid":
         return ProjectLandingResult(

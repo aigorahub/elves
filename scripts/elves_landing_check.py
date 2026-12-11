@@ -1337,8 +1337,44 @@ def _cleanup_verified(root, head, parent, session, path, report):
         report.error("readiness_head_changed", "Cleanup must delete only the recorded files from the proven parent.")
 
 
-def _merge_proof(root, head, report, pr):
-    evidence = compute_merge_evidence(root, local_head=head, pr=pr)
+def _worker_exit(root, session):
+    """An empty timestamp means that delegation is known but exit is unproved."""
+    from cobbler_runtime import full_run
+    from cobbler_runtime.native_worker import native_worker_paths
+    from cobbler_runtime.storage import read_json
+
+    route = (session.get("model_routes") or {}).get("implementation") or {}
+    worker = session.get("worker_report") or {}
+    sid = route.get("session_id") or worker.get("session_id") or session.get("worker_session_id")
+    if not session.get("run_id"):
+        return "" if sid or route or worker else None
+    try:
+        native, _ = native_worker_paths(root, str(session["run_id"]))
+        if native.exists():
+            data = read_json(native, repo_root=root)
+            if (data.get("session_id") == sid and sid and data.get("run_id") == session["run_id"]
+                    and data.get("status") == "complete" and data.get("exit_code") == 0
+                    and data.get("assigned_branch") == session["branch"]
+                    and data.get("authority_verified") is True):
+                return data.get("completed_at") or ""
+            return ""
+        if sid:
+            state = full_run.load_state(root, sid)
+            record = full_run.read_exit_record(full_run.full_run_root(root, sid), repo_root=root)
+            if (record and state.branch == session["branch"] and state.status == "complete"
+                    and state.pid and record.get("exit_code") == 0
+                    and not full_run._validate_exit_record(record, state)):
+                return record.get("completed_at") or ""
+            return ""
+    except (ValidationIssue, StorageError, KeyError, ValueError, OSError):
+        return ""
+    return "" if route or worker else None
+
+
+def _merge_proof(root, head, report, pr, session=None):
+    exit_time = _worker_exit(root, session) if session else None
+    extra = {"worker_exit": exit_time} if exit_time is not None else {}
+    evidence = compute_merge_evidence(root, local_head=head, pr=pr, **extra)
     report.merge_evidence = evidence.to_dict()
     if evidence.failed_checks:
         report.warn("failed_checks_to_triage", ", ".join(evidence.failed_checks))
@@ -1352,7 +1388,7 @@ def _merge_proof(root, head, report, pr):
 def _check_host_landing_control(session, repo_root, report, *, args, path, current_head):
     from cobbler_runtime.teams import readiness_check as team_readiness_check
     control, typed = _landing_control_from_session(session, report)
-    evidence = _merge_proof(repo_root, current_head, report, args.pr)
+    evidence = _merge_proof(repo_root, current_head, report, args.pr, session)
     if typed and "required_checks_green" in typed and (typed["required_checks_green"] is True) != evidence.green:
         report.warn("typed_required_checks_green_ignored", "GitHub evidence supersedes the typed check result.")
     receipts = Receipts(repo_root, session, path)
@@ -1379,7 +1415,7 @@ def _check_host_landing_control(session, repo_root, report, *, args, path, curre
         report.error("worktree_dirty", "Commit or remove local changes before recording readiness.")
     project = report.project_landing or {}
     profile = project.get("digest") if project.get("profile_present") else None
-    if not record and profile and not saved.get("project_landing_checks_digest"):
+    if not record and project.get("profile_present") and not saved.get("project_landing_checks_digest"):
         report.error("project_landing_attestation_missing", "The profile needs a host receipt.")
     elif not record and not parent and saved.get("project_landing_checks_digest") != profile:
         report.error("project_landing_digest_mismatch", "The live profile differs from the host receipt.")

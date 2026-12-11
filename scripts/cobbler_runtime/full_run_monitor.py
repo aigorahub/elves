@@ -533,6 +533,7 @@ def monitor_full_run(
                 "full_run_checkpoint_ack_invalid",
                 "Checkpoint acknowledgement must match the exact pending validated event",
             )
+        authorize_ack(state, "checkpoint", checkpoint_id)
         state.acknowledged_high_risk_checkpoints = sorted(
             {*state.acknowledged_high_risk_checkpoints, checkpoint_id}
         )
@@ -662,6 +663,9 @@ def monitor_full_run(
                     sort_keys=True,
                 ),
             )
+        if remote_ref_delta_digest(state.pending_remote_ref_delta) != current_digest:
+            raise ValidationIssue("full_run_rebaseline_ack_stale", "Observe this changed delta before accepting it")
+        authorize_ack(state, "remote", current_digest)
         rebaselined = dict(state.protected_refs or {})
         for ref, row in remote_delta.items():
             if row["after"] is None:
@@ -673,6 +677,7 @@ def monitor_full_run(
         # baseline is written now, apart from this poll's other changes.
         persisted = load_state(repo_root, session_id)
         persisted.protected_refs = rebaselined
+        persisted.accepted_facts = list(state.accepted_facts)
         save_state(repo_root, persisted)
         remote_delta = {}
     remote_read_ok = remote_delta is not None

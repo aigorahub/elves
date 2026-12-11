@@ -1999,6 +1999,7 @@ def _native_worker_child_env(
 ) -> dict[str, str]:
     """Project provider auth while removing ambient Git/network credentials."""
     parent = dict(os.environ)
+    parent.pop("ELVES_DRIVER_ACK_KEY", None)
     reject_fugu_implementation_route(
         host,
         None,
@@ -2466,6 +2467,7 @@ def _terminalize_native_worker(
         authority_timed_out = True
         errors = ["git authority verification timed out"]
     state["exit_code"] = exit_code
+    state["completed_at"] = datetime_now()
     state["authority_verified"] = not errors
     state["authority_errors"] = errors
     detail = _authority_failure_detail(worktree, state, errors)

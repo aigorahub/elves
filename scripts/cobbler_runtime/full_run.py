@@ -385,6 +385,8 @@ def _normalize_credential_grant_names(
             )
         normalized.add(name)
     ordered = sorted(normalized)
+    if "ELVES_DRIVER_ACK_KEY" in names:
+        raise ValidationIssue("full_run_ack_grant_invalid", "Driver authority cannot be a worker credential")
     validate_credential_grant_names(
         ordered,
         code="full_run_isolation_control_grant_forbidden",
@@ -1761,6 +1763,8 @@ class FullRunState:
     # acknowledgements are host-owned and one-shot within an attempt.
     planned_high_risk_checkpoints: list[str] = field(default_factory=list)
     acknowledged_high_risk_checkpoints: list[str] = field(default_factory=list)
+    driver_ack_verifier: str | None = None
+    accepted_facts: list[str] = field(default_factory=list)
     pending_high_risk_checkpoint: str | None = None
     adapter: str = "grok-build"
     model: str = "auto"
@@ -1904,6 +1908,7 @@ class FullRunState:
             "initial_remote_feature_tip",
             "supervision_token",
             "supervisor_executable",
+            "driver_ack_verifier",
             "pending_high_risk_checkpoint",
             "goal_launch_mode",
             "report_provenance",
@@ -4158,6 +4163,8 @@ def prepare_full_run(
             "Trusted Lane A is policy trust, not an OS Git sandbox; protected-ref movement blocks readiness",
         ],
     )
+    state.driver_ack_verifier = (prior_state_data.get("driver_ack_verifier") if prior_state_data
+                                 else driver_ack_verifier(state))
     atomic_write_json(state_path, state.to_dict(), repo_root=Path(repo_root))
     for name in ("events.jsonl", "transcript.log"):
         path = root / name
@@ -4195,6 +4202,7 @@ def prepare_full_run(
     # This is the host-only stop capability used to derive the public descendant
     # marker. It is not operator telemetry; retain it only in private state.
     public_state.pop("supervision_token", None)
+    public_state.pop("driver_ack_verifier", None)
     public_state.pop("goal_behavioral_artifact_path", None)
     return {
         "ok": True,
@@ -4285,6 +4293,27 @@ def load_state(repo_root: Path, session_id: str) -> FullRunState:
             f"Full-run state schema is malformed ({type(exc).__name__})",
             path=str(root),
         ) from exc
+
+
+def driver_ack_verifier(state: FullRunState, *, fact=None):
+    # The host supplies this capability separately from every provider or push grant.
+    key = os.environ.get("ELVES_DRIVER_ACK_KEY")
+    if not key:
+        return None
+    binding = [state.worktree, state.session_id, state.attempt, state.branch,
+               state.start_head, state.packet_sha256, fact]
+    return hmac.new(key.encode(), json.dumps(binding).encode(), "sha256").hexdigest()
+
+
+def authorize_ack(state: FullRunState, kind: str, pending: str) -> None:
+    verifier = driver_ack_verifier(state)
+    if not verifier or not hmac.compare_digest(verifier, state.driver_ack_verifier or ""):
+        raise ValidationIssue("full_run_ack_authority_required",
+                              "The driver must present the key bound at prepare for this attempt")
+    proof = driver_ack_verifier(state, fact=[kind, pending])
+    if proof in state.accepted_facts:
+        raise ValidationIssue("full_run_ack_replay", "This acknowledgement was already accepted")
+    state.accepted_facts.append(proof)
 
 
 def save_state(repo_root: Path, state: FullRunState) -> Path:
@@ -4812,6 +4841,7 @@ def launch_full_run(
     )
     state.credential_grant_names = effective_grant_names
     parent_env = dict(os.environ)
+    parent_env.pop("ELVES_DRIVER_ACK_KEY", None)
     launch_env = build_full_run_env(
         state=state,
         root=root,

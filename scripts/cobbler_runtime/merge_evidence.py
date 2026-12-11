@@ -43,6 +43,7 @@ import json
 import re
 import subprocess
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -157,6 +158,18 @@ def local_test_record_head(body: Any) -> str | None:
 
     parsed = _parse_record(body)
     return parsed[0] if parsed else None
+
+
+def _driver_record(comment, login, exit_time):
+    if (not isinstance(login, str) or not login or not isinstance(comment, Mapping)
+            or str(comment.get("login") or "").casefold() != login.casefold()):
+        return False
+    try:
+        created, exited = [datetime.fromisoformat(value.replace("Z", "+00:00"))
+                           for value in (comment.get("created_at"), exit_time)]
+        return bool(created.tzinfo and exited.tzinfo and created > exited)
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def _trusted_records(comments: Sequence[Any]) -> list[tuple[str, frozenset[str]]]:
@@ -286,6 +299,9 @@ def evaluate_merge_evidence(
                     tested.append(f"test_job_not_passed:{name}")
     elif path == "ordinary":
         comments = snapshot.get("comments")
+        if isinstance(comments, list) and ("worker_exit" in snapshot or "driver_login" in snapshot):
+            comments = [row for row in comments if _driver_record(
+                row, snapshot.get("driver_login"), snapshot.get("worker_exit"))]
         if not isinstance(comments, list):
             tested.append("local_test_record_unavailable")
         elif local not in local_test_record_heads(comments):
@@ -444,6 +460,18 @@ def fetch_pr_snapshot(
     if local_repo.lower() != repo.lower():
         return None, "pull_request_repository_mismatch"
     head = str(view.get("headRefOid") or "")
+    if not EXACT_COMMIT_RE.fullmatch(head) or str(view.get("number")) != number:
+        return None, "pull_request_identity_invalid"
+    if pr and (pr.isdigit() and pr != number or "://" in pr and pr.casefold() != view["url"].casefold()):
+        return None, "pull_request_identity_mismatch"
+
+    def same_pull_request():
+        code, out, _ = run(["pr", "view", number, "--repo", repo, "--json",
+                            "number,url,baseRefName,headRefOid"], repo_root)
+        latest = _json(out) if code == 0 else None
+        return isinstance(latest, dict) and all(latest.get(field) == view.get(field)
+            for field in ("number", "url", "baseRefName", "headRefOid"))
+
 
     code, out, _ = run(["repo", "view", repo, "--json", "defaultBranchRef"], repo_root)
     repo_view = _json(out) if code == 0 else None
@@ -461,7 +489,11 @@ def fetch_pr_snapshot(
         run, ["--required"], number, repo, repo_root,
         (NO_REQUIRED_CHECKS_MESSAGE, NO_CHECKS_MESSAGE),
     )
+    if not same_pull_request():
+        return None, "pull_request_changed"
     checks = _checks(run, [], number, repo, repo_root, (NO_CHECKS_MESSAGE,))
+    if not same_pull_request():
+        return None, "pull_request_changed"
 
     code, out, _ = run(
         [
@@ -476,6 +508,8 @@ def fetch_pr_snapshot(
             {
                 "body": item.get("body") or "",
                 "author_association": item.get("author_association"),
+                "login": item["user"].get("login") if isinstance(item.get("user"), dict) else None,
+                "created_at": item.get("created_at"),
             }
             for page in _pages(_json(out))
             if isinstance(page, list)
@@ -494,6 +528,8 @@ def fetch_pr_snapshot(
         if code == 0 and out.strip().isdigit():
             behind_by = int(out.strip())
 
+    if not same_pull_request():
+        return None, "pull_request_changed"
     labels = [
         item.get("name")
         for item in view.get("labels") or ()
@@ -529,9 +565,15 @@ def compute_merge_evidence(
     *,
     local_head: str,
     pr: str | None = None,
+    worker_exit: str | None = None,
     run: GhRunner = run_gh,
 ) -> MergeEvidence:
     snapshot, error = fetch_pr_snapshot(repo_root, pr=pr, run=run)
     if snapshot is None:
         return unavailable(local_head.lower(), error or "pull_request_unavailable")
+    if worker_exit is not None and snapshot.get("author") not in DEPENDABOT_LOGINS and landing_path(
+        snapshot["base"], snapshot["default_branch"]
+    ) == "ordinary":
+        code, login, _ = run(["api", "user", "--jq", ".login"], repo_root)
+        snapshot.update(driver_login=login.strip() if code == 0 else None, worker_exit=worker_exit)
     return evaluate_merge_evidence(snapshot, local_head=local_head)

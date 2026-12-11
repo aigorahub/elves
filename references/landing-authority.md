@@ -122,3 +122,24 @@ before launch and `healthy` during work. The driver parks on `parked_monitor`.
 grants permission. Inspect `report_provenance` for `host_reconstructed`.
 Missing provenance is unknown. Scope invalidation describes which proof to renew.
 The strict check recomputes the complete result on each invocation.
+
+## The host verifies delegated evidence.
+
+Each explicit acceptance section contributes rows. Removing the local profile cannot
+disable a profile in the commit. The GitHub reader checks the repository, number,
+base and commit around the check reads and again after collecting the other facts.
+It discards evidence when the pull request moves. For a delegated ordinary run, the
+driver posts the test record after the verified supervisor exit. The authenticated
+driver login and the GitHub creation time must match this order. Missing exit proof
+blocks the record. A run without a worker retains the association check. Release
+and Dependabot checks retain their separate rules.
+
+For a supervised run set ELVES_DRIVER_ACK_KEY to a private random driver secret
+before prepare. Preserve that key outside the worktree for monitor and await.
+The host binds its verifier to the checkout, session, attempt, branch, original
+commit and packet. Each checkpoint or remote delta requires that key and the
+current pending fact. Replays fail. A run prepared without a verifier cannot
+accept an acknowledgement. Never put the key in a packet or push grant.
+Use separate contents only credentials for worker pushes. A process with access
+to the same account and host secrets or write access to the trusted state can
+impersonate the driver. These records do not isolate OS users.
