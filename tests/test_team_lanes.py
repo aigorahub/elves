@@ -658,6 +658,7 @@ class WriterLanesTests(unittest.TestCase):
         import elves_landing_check as landing
 
         session = self.link_session()
+        self.store.abandon(actor=self.actor, reason="Only a helper contributes")
         session["team"]["review"] = {"clean": True}
         self.session_path.write_text(json.dumps(session))
         task = self.root / "helper.json"

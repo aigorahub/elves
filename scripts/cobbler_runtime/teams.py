@@ -25,6 +25,22 @@ CONTRIBUTORS = frozenset(ROLES) - {'reviewer'}
 _SESSION_LOCKS = threading.local()
 
 
+def _session_locks(target):
+    # Reuse any existing lock directory so an upgrade cannot split active writers.
+    old = guard_repo_path(target.parent, Path(".elves/runtime/team-session-locks"))
+    if old.exists():
+        return old
+    for parent in target.parents:
+        if (parent / ".git").exists():
+            # Git metadata stays outside the clean checkout, including linked worktrees.
+            directory = subprocess.check_output(
+                ["git", "rev-parse", "--absolute-git-dir"], cwd=parent,
+                stdin=subprocess.DEVNULL, text=True, timeout=10,
+            ).rstrip("\n")
+            return guard_repo_path(Path(directory), Path("elves/runtime/team-session-locks"))
+    return old
+
+
 @contextmanager
 def session_lock(path):
     """Serialize canonical session changes across processes and nested callers."""
@@ -41,7 +57,7 @@ def session_lock(path):
         finally:
             held[lock_key] -= 1
         return
-    directory = guard_repo_path(target.parent, Path('.elves/runtime/team-session-locks'))
+    directory = _session_locks(target)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = directory / (hashlib.sha256(lock_key.encode()).hexdigest() + '.sqlite3')
     if lock_path.is_symlink():
@@ -79,9 +95,11 @@ def session_update(path, *, repo_root=None, create=False):
     try:
         with session_lock(target):
             def unique(pairs):
-                value = dict(pairs)
-                if len(value) != len(pairs):
-                    raise ValueError("duplicate JSON object key in session")
+                value = {}
+                for key, child in pairs:
+                    if key in value:
+                        raise ValueError(f"duplicate JSON object key: {key}")
+                    value[key] = child
                 return value
 
             if create and not target.exists():
@@ -97,7 +115,7 @@ def session_update(path, *, repo_root=None, create=False):
                 save_session(target, updated, repo_root=repo_root)
 
             yield session, save
-    except sqlite3.Error as exc:
+    except (sqlite3.Error, subprocess.SubprocessError) as exc:
         raise StorageError("session_lock_failed", str(exc)) from exc
 
 
