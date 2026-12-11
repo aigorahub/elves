@@ -437,6 +437,26 @@ def view(base="main", labels=()):
 
 
 class FetchTests(unittest.TestCase):
+    def test_pull_request_head_moves_during_checks(self):
+        gh = FakeGh({"pr view": (0, view(), ""),
+                     "repo view acme/app": (0, json.dumps({"defaultBranchRef": {"name": "main"}}), ""),
+                     "pr checks": (0, "[]", "")})
+        def move(args, cwd):
+            if args[:2] == ["pr", "checks"]:
+                gh.responses["pr view"] = (0, view().replace(HEAD, OTHER), "")
+            return gh(args, cwd)
+        snapshot, error = fetch_pr_snapshot(Path("."), run=move)
+        self.assertIsNone(snapshot)
+        self.assertIn("changed", error)
+
+    def test_delegated_comment_must_follow_verified_exit_and_match_driver(self):
+        for user, created, passed in (("other", "2026-02-02T00:01:00Z", False),
+                                      ("driver", "2026-02-02T00:00:00Z", False),
+                                      ("driver", "2026-02-02T00:01:00Z", True)):
+            snap = ordinary(comments=[{**record(), "login": user, "created_at": created}],
+                            driver_login="driver", worker_exit="2026-02-02T00:00:00Z")
+            self.assertEqual(evaluate_merge_evidence(snap, local_head=HEAD).tested, passed)
+
     def test_ordinary_snapshot_with_no_required_checks(self) -> None:
         gh = FakeGh(
             {

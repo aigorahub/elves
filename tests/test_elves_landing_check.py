@@ -515,6 +515,25 @@ class ElvesLandingCheckTests(unittest.TestCase):
                 any(f.code == "acceptance_evidence_unrelated" for f in report.errors)
             )
 
+    def test_second_acceptance_section_blocks_until_proved(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            plan = root / "plan.md"
+            text = ("### Batch 1: Work\n**Acceptance criteria:**\n- [x] B1-A1: First\n"
+                    "**Notes:**\n- [ ] unrelated\n**Acceptance criteria:**\n- [ ] B1-A2: Second\n"
+                    "## Master Acceptance\n- [x] M-A1: Ready\n")
+            plan.write_text(text)
+            first = {"id": "B1-A1", "criterion": "First", "met": True, "evidence": "proof"}
+            session = {"plan_path": "plan.md", "batches": [{"id": "B1", "status": "complete", "acceptance": [first]}],
+                       "master_acceptance": [{**first, "id": "M-A1", "criterion": "Ready"}]}
+            args = self.mod.parse_args(["--session", str(self._write_session(root, session))])
+            self.assertTrue(self.mod.run_checks(args).errors)
+            session["batches"][0]["acceptance"].append({**first, "id": "B1-A2", "criterion": "Second"})
+            self._write_session(root, session)
+            self.assertTrue(self.mod.run_checks(args).errors)
+            plan.write_text(text.replace("[ ] B1-A2", "[x] B1-A2"))
+            self.assertEqual(self.mod.run_checks(args).errors, [])
+
     def test_legacy_normalized_mapping_includes_master_acceptance(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)

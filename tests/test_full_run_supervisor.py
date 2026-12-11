@@ -6582,6 +6582,7 @@ class FullRunLifecycleTests(unittest.TestCase):
         )
         self.assertTrue(status["material_transition"])
 
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
     def test_planned_high_risk_checkpoint_wakes_once_then_explicit_ack_reparks(self) -> None:
         self.packet.write_text(
             "# packet\n\n- High-risk checkpoint: security-boundary\n",
@@ -6644,6 +6645,13 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertFalse(repeated["chat_update_recommended"])
         self.assertFalse(repeated["unchanged_healthy_poll_silent"])
 
+        for key in ("", "wrong-principal"):
+            with mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": key}):
+                with self.assertRaises(ValidationIssue) as denied:
+                    monitor_full_run(self.repo, session_id=self.session,
+                                     acknowledge_high_risk_checkpoint="security-boundary")
+                self.assertEqual(denied.exception.code, "full_run_ack_authority_required")
+
         acknowledged = monitor_full_run(
             self.repo,
             session_id=self.session,
@@ -6663,6 +6671,7 @@ class FullRunLifecycleTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "full_run_checkpoint_ack_invalid")
 
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
     def test_checkpoint_emitted_before_clean_exit_still_gates_final_readiness(self) -> None:
         self.packet.write_text(
             "# packet\n\n- High-risk checkpoint: security-boundary\n",
@@ -8000,6 +8009,7 @@ class FullRunLifecycleTests(unittest.TestCase):
             )
             self.assertTrue(released["check_summary"]["reconcile_ok"], released)
 
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
     def test_sibling_push_wakes_for_a_rebaseline_only_its_current_digest_clears(self) -> None:
         # Criterion P1: a sibling lane's push to the shared origin failed this run
         # for good. It is now a driver wake that carries the readable delta and its
@@ -8066,6 +8076,11 @@ class FullRunLifecycleTests(unittest.TestCase):
             self.assertNotEqual(current["remote_ref_delta_digest"], first_digest)
             self.assertIn(current["remote_ref_delta_digest"], stale.exception.hint)
 
+            with mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "wrong-principal"}):
+                with self.assertRaises(ValidationIssue) as denied:
+                    monitor_full_run(self.repo, session_id=self.session,
+                                     acknowledge_remote_ref_delta=current["remote_ref_delta_digest"])
+                self.assertEqual(denied.exception.code, "full_run_ack_authority_required")
             cleared = await_full_run(
                 self.repo,
                 session_id=self.session,

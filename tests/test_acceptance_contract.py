@@ -558,6 +558,22 @@ class AcceptanceContractCliTests(unittest.TestCase):
             {issue["code"] for issue in payload["issues"]},
         )
 
+    def test_sync_repeated_sections_preserves_both_rows_and_rejects_duplicate(self):
+        plan = VALID_PLAN.replace("## Master Acceptance",
+            "**Build on:**\nDetails\n\n### Acceptance criteria\n- [ ] B0-A3: Third.\n\n## Master Acceptance")
+        self.write_plan(plan)
+        self.write_session(session_for_plan())
+        args = ["--session", "session.json", "--write", "--json"]
+        result = self.run_cli("sync-session", *args)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        saved = self.session_path.read_bytes()
+        self.assertEqual([r["id"] for r in json.loads(saved)["batches"][0]["acceptance"]],
+                         ["B0-A1", "B0-A2", "B0-A3"])
+        self.assertEqual(self.run_cli("validate", "--session", "session.json").returncode, 0)
+        self.write_plan(plan.replace("B0-A3", "B0-A1"))
+        self.assertNotEqual(self.run_cli("sync-session", *args).returncode, 0)
+        self.assertEqual(self.session_path.read_bytes(), saved)
+
     def test_sync_session_generates_idempotently_and_preserves_evidence(self) -> None:
         self.write_plan()
         self.write_session(
