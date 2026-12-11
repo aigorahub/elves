@@ -157,6 +157,8 @@ See `references/landing-authority.md`.
 staging -> executing -> reconciling -> reviewing <-> revising -> ready -> terminal
 ```
 
+These are host phases. The command handlers enforce permissions.
+See [host receipts and worker states](references/landing-authority.md).
 Worker state, readiness evidence, and landing authority are **independent**:
 
 - `ready=true` never grants merge permission

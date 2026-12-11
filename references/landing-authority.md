@@ -83,3 +83,42 @@ python3 "$ELVES_SKILL_ROOT/scripts/elves_landing_check.py" \
 
 `plan_path` in the session is authoritative; an explicit `--plan` is only an equality assertion.
 Landable means plan Acceptance with proof — not green CI alone.
+
+## The host records proof outside the checkout.
+
+Commit the plan and session first. Keep the independent report outside the worktree.
+Its first line must be `PASS @ <40-character HEAD>`. Supply an absolute path in a
+JSON file with `identity` (kind, model, session_id), `artifact`, `head`, `clean`
+and `blockers_resolved`. The last two values must be true. The driver confirms
+the reviewer identity and resolution of findings. A solo run uses the same file.
+
+```bash
+python3 "$ELVES_SKILL_ROOT/scripts/elves_landing_check.py" --repo-root . --record-readiness /path/to/review.json
+python3 "$ELVES_SKILL_ROOT/scripts/elves_landing_check.py" --repo-root .
+```
+
+The driver can use `team record-review` first and pass `--record-readiness`
+without a file to confirm resolution and use the stored review. Git metadata under
+`elves/landing/` holds separate run and checkout bound grants, reviews and receipts.
+An explicit `--repo-root` makes a grant use that store. The legacy session writer
+without a root remains available for staging. A grant cannot create proof.
+An old inline readiness object cannot replace the receipt. Reissue the receipt
+from the original independent report. The reader verifies the committed bytes,
+review digest, contributors, profile, actual cleanliness and current GitHub evidence.
+After a change, restore the affected evidence and issue a new receipt.
+`--merge-evidence-only --repo-root . --pr NUMBER` reports both answers without a
+session. It never authorizes landing.
+
+## Host phases describe decisions.
+
+The transition and authority tables in `canonical_contract.py` describe the host
+workflow. The command handlers enforce permissions. A full run stores `pending`
+before launch and `healthy` during work. The driver parks on `parked_monitor`.
+`stale` requires a liveness check. `blocked` and `failed` require investigation.
+`complete` requests `final_readiness`. The monitor uses `driver_wake_` with
+`blocker`, `error`, `high_risk_checkpoint`, `material_scope_or_assumption_change`,
+`provider_cancelled`, `provider_limit`, `reconcile`, `remote_audit_deferred`,
+`remote_ref_rebaseline`, `safety_tripwire` or `stale_heartbeat`. A wake never
+grants permission. Inspect `report_provenance` for `host_reconstructed`.
+Missing provenance is unknown. Scope invalidation describes which proof to renew.
+The strict check recomputes the complete result on each invocation.

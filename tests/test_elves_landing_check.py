@@ -1160,6 +1160,10 @@ class ElvesLandingCheckTests(unittest.TestCase):
             subprocess.run(["git", "commit", "-qm", "session"], cwd=root, check=True)
 
             strict = ["--repo-root", str(root), "--session", str(session_path)]
+            self._use_pr_snapshot()
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            review = self._review(root, head)
+            self.assertEqual(self.mod.main([*strict, "--record-readiness", str(review)]), 0)
             self.assertEqual(self.mod.main(strict), 0)
             root_link = root.parent / "repo-link"
             root_link.symlink_to(root, target_is_directory=True)
@@ -1358,6 +1362,55 @@ class ElvesLandingCheckTests(unittest.TestCase):
                                     "clean": True, "artifact": str(artifact), "head": head,
                                     "blockers_resolved": True}))
         return data
+
+    def test_linked_review_does_not_dirty_the_checkout_or_survive_a_new_commit(self):
+        from cobbler_runtime.team_lanes import LaneStore, identity
+        from cobbler_runtime import teams
+        from argparse import Namespace
+
+        self._use_pr_snapshot()
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve() / "repo"
+            root.mkdir()
+
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=Test", "-c",
+                    "user.email=test@example.invalid", *args], cwd=root, text=True).strip()
+
+            git("init", "-q", "-b", "feature")
+            (root / "plan.md").write_text("### Batch 1: One\n\n**Acceptance criteria:**\n- [x] done\n")
+            git("add", "plan.md")
+            git("commit", "-qm", "plan")
+            start = git("rev-parse", "HEAD")
+            driver = {"kind": "codex", "model": "test", "session_id": "driver"}
+            state = {"run_id": "test", "worktree_path": str(root), "branch": "feature", "start_head": start,
+                     "team": {"version": 1, "driver": driver, "contributors": [driver], "helpers": {}},
+                     "plan_path": "plan.md", "batches": [{"id": 1, "status": "complete",
+                     "acceptance": [{"criterion": "done", "met": True, "evidence": "test"}]}]}
+            path = self._write_session(root, state)
+            git("add", path.name)
+            git("commit", "-qm", "team")
+            lanes = LaneStore(root.parent / "lanes.sqlite")
+            actor = identity("driver", "codex", "test")
+            lanes.initialize(repo=root, run_id="test", driver=actor, session_path=path)
+            lanes.abandon(actor=actor, reason="Serial execution")
+            git("commit", "-qam", "binding")
+            head = git("rev-parse", "HEAD")
+            review = self._review(root, head, "driver")
+            args = Namespace(team_action="record-review", session=str(path), repo_root=str(root), input=str(review))
+            self.assertEqual(teams.run(args), 1)
+            self._review(root, head)
+            self.assertEqual(teams.run(args), 0)
+            self.assertEqual(git("status", "--porcelain"), "")
+            cmd = ["--repo-root", str(root)]
+            approved = self.mod.run_checks(self.mod.parse_args([*cmd, "--record-readiness"]))
+            self.assertEqual(approved.errors, [])
+            self.assertTrue(self.mod.run_checks(self.mod.parse_args(cmd)).landing["ready"])
+            self.assertEqual(git("status", "--porcelain"), "")
+            git("commit", "--allow-empty", "-qm", "advance")
+            stale = self.mod.run_checks(self.mod.parse_args(cmd))
+            self.assertFalse(stale.landing["ready"])
+            self.assertIn("readiness_head_changed", {item.code for item in stale.errors})
 
     def test_strict_landing_attestation_is_bound_to_exact_current_head(self) -> None:
         self._use_pr_snapshot()

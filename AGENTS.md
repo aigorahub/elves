@@ -155,6 +155,9 @@ provider usage, but not merge, protected-ref, secret, or approval-bypass authori
 
 ## Workflow pointers (SKILL.md owns every contract)
 
+See [host receipt commands](references/landing-authority.md) for independent
+review, strict grants and the check after cleanup.
+
 - **Default path:** one kickoff; **chat-to-work** stops at a landable PR, **chat-to-land** merges
   only with explicit authorization; the default worker is a separate
   subscription-native Codex/Claude worker using SKILL.md's exact same-model/lower-effort route map

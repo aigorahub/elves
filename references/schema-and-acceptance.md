@@ -295,16 +295,14 @@ target repository is not exempt.
 2. Commit the plan, `.elves-session.json`, and current run documents together. If the repository
    ignores the session, use `git add -f .elves-session.json`. The committed evidence tip is
    intentional run history.
-3. Run `elves_landing_check.py --session .elves-session.json --repo-root .` at that committed tip,
-   followed by the one terminal readiness review and its selected proof.
-4. Only after acceptance and readiness pass, remove the operational session, survival guide, and
-   execution log from the PR in one cleanup commit. Use `git rm` to delete an ordinary tracked
-   session, or `git rm --cached .elves-session.json` when retaining an ignored local recovery copy.
-5. Run the post-cleanup tip attestation. Reuse the acceptance and product proof from the preceding
-   commit unless cleanup touched a relevant product or proof input.
-
-Do not rerun the strict landing check after its required session has been removed. The cleanup
-commit follows the proven evidence tip; it does not bypass or replace that proof.
+3. Obtain the independent review at the evidence tip. Record and verify the host
+   receipt as described in [landing authority](landing-authority.md).
+4. After readiness passes, delete only the recorded session, survival guide and
+   execution log in one direct child commit. Keep the plan.
+5. Run `elves_landing_check.py --repo-root . --cleanup-of <evidence-sha>` with the
+   same `--session` path. The host verifies the parent, deletion set and receipt.
+   It recomputes merge evidence and the project profile for the actual cleanup tip.
+   Any other change needs a new evidence commit and independent review.
 
 ## Full-run event/report v1
 

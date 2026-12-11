@@ -195,7 +195,8 @@ selection alone is not proof that a review ran.
 
 `team record-review --input review.json` records reviewer `identity`, exact `head`,
 `clean: true`, and the absolute report `artifact` path. The driver verifies the
-report first. Final readiness checks the session exclusion, commit, report digest,
+report first. This writes a review receipt in Git metadata. The driver then runs the
+[host receipt writer](landing-authority.md). Final readiness checks the session exclusion, commit, report digest,
 and terminal helper states. New contributors invalidate the review. A changed
 commit or changed report fails readiness. The reviewer reads code, docs, tests,
 and the cumulative diff before discussing findings with authors.
