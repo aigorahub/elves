@@ -1800,11 +1800,19 @@ class FullRunReportValidationTests(unittest.TestCase):
                     return_value=([confidence_event], []),
                 ),
             ):
+                unproved = reconstruct_missing_report(
+                    repo, session_id=state.session_id, host_tests_pass=True,
+                )
+                self.assertFalse(unproved["ok"])
+                self.assertFalse(unproved["acceptance"][0]["met"])
                 result = reconstruct_missing_report(
                     repo,
                     session_id=state.session_id,
                     host_tests_pass=True,
+                    available_facts={"acceptance": {"B1-A1": "host saw expected behavior at tip"}},
                 )
+                self.assertIn("host_reconstructed", result["review_context"]["review_prompt_block"])
+                self.assertIn("unknown", result["review_context"]["review_prompt_block"])
 
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["next_action"], "final_readiness")
@@ -5740,11 +5748,19 @@ class EventSalvageAndDeliveryTests(unittest.TestCase):
                     ),
                 ),
             ):
+                unproved = reconstruct_missing_report(
+                    repo, session_id=state.session_id, host_tests_pass=True,
+                )
+                self.assertFalse(unproved["ok"])
+                self.assertFalse(unproved["acceptance"][0]["met"])
                 result = reconstruct_missing_report(
                     repo,
                     session_id=state.session_id,
                     host_tests_pass=True,
+                    available_facts={"acceptance": {"B1-A1": "host saw expected behavior at tip"}},
                 )
+                self.assertIn("host_reconstructed", result["review_context"]["review_prompt_block"])
+                self.assertIn("unknown", result["review_context"]["review_prompt_block"])
 
         self.assertTrue(result["ok"], result)
         review = result["review_context"]
@@ -5820,12 +5836,12 @@ class EventSalvageAndDeliveryTests(unittest.TestCase):
             (
                 "monitor_full_run",
                 ["implement", "full-run-monitor", "--session-id", "s1"],
-                {"state": "complete", "review_context": review_context},
+                {"ok": True, "state": "complete", "review_context": review_context},
             ),
             (
                 "await_full_run",
                 ["implement", "full-run-await", "--session-id", "s1", "--quiet"],
-                {"state": "complete", "review_context": review_context},
+                {"ok": True, "state": "complete", "review_context": review_context},
             ),
             (
                 "reconstruct_missing_report",
@@ -8009,7 +8025,8 @@ class FullRunLifecycleTests(unittest.TestCase):
             )
 
             reconstructed = reconstruct_missing_report(
-                self.repo, session_id=self.session, host_tests_pass=True
+                self.repo, session_id=self.session, host_tests_pass=True,
+                available_facts={"acceptance": {"B1-A1": "host verified the fixture commit"}},
             )
             self.assertTrue(reconstructed["ok"], reconstructed)
             subprocess.run(
