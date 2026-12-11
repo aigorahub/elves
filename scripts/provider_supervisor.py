@@ -227,7 +227,11 @@ def darwin_records():
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
         )
-        stdout, stderr = probe.communicate(timeout=2.0)
+        # Bound a wedged ps without treating one slow process-table read as a failed run.
+        try:
+            stdout, stderr = probe.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            stdout, stderr = probe.communicate(timeout=30)
     except Exception as exc:
         if probe is not None:
             try:
@@ -374,6 +378,86 @@ def signal_pids(pids, signum):
             if pidfd is not None:
                 os.close(pidfd)
 
+class _DarwinBsdInfo(ctypes.Structure):
+    """Native ``proc_bsdinfo`` prefix through microsecond start identity."""
+
+    _fields_ = [
+        ("pbi_flags", ctypes.c_uint32),
+        ("pbi_status", ctypes.c_uint32),
+        ("pbi_xstatus", ctypes.c_uint32),
+        ("pbi_pid", ctypes.c_uint32),
+        ("pbi_ppid", ctypes.c_uint32),
+        ("pbi_uid", ctypes.c_uint32),
+        ("pbi_gid", ctypes.c_uint32),
+        ("pbi_ruid", ctypes.c_uint32),
+        ("pbi_rgid", ctypes.c_uint32),
+        ("pbi_svuid", ctypes.c_uint32),
+        ("pbi_svgid", ctypes.c_uint32),
+        ("rfu_1", ctypes.c_uint32),
+        ("pbi_comm", ctypes.c_char * 16),
+        ("pbi_name", ctypes.c_char * 32),
+        ("pbi_nfiles", ctypes.c_uint32),
+        ("pbi_pgid", ctypes.c_uint32),
+        ("pbi_pjobc", ctypes.c_uint32),
+        ("e_tdev", ctypes.c_uint32),
+        ("e_tpgid", ctypes.c_uint32),
+        ("pbi_nice", ctypes.c_int32),
+        ("pbi_start_tvsec", ctypes.c_uint64),
+        ("pbi_start_tvusec", ctypes.c_uint64),
+    ]
+
+
+class _DarwinUniqueIdentifierInfo(ctypes.Structure):
+    _fields_ = [
+        ("p_uuid", ctypes.c_ubyte * 16),
+        ("p_uniqueid", ctypes.c_uint64),
+        ("p_puniqueid", ctypes.c_uint64),
+        ("p_idversion", ctypes.c_int32),
+        ("p_orig_ppidversion", ctypes.c_int32),
+        ("p_reserve2", ctypes.c_uint64),
+        ("p_reserve3", ctypes.c_uint64),
+    ]
+
+
+class _DarwinBsdInfoWithUniqueId(ctypes.Structure):
+    _fields_ = [
+        ("pbsd", _DarwinBsdInfo),
+        ("p_uniqidentifier", _DarwinUniqueIdentifierInfo),
+    ]
+
+
+class _DarwinAuditToken(ctypes.Structure):
+    _fields_ = [("val", ctypes.c_uint32 * 8)]
+
+
+def kill_darwin_descendants(alive):
+    global supervision_error
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        send = libc.proc_signal_with_audittoken
+        send.argtypes = (ctypes.POINTER(_DarwinAuditToken), ctypes.c_int)
+        tokens = {}
+        for pid in alive:
+            info = _DarwinBsdInfoWithUniqueId()
+            size = libc.proc_pidinfo(pid, 18, 0, ctypes.byref(info), ctypes.sizeof(info))
+            if size != ctypes.sizeof(info) or info.pbsd.pbi_pid != pid:
+                continue
+            token = _DarwinAuditToken()
+            token.val[5] = pid
+            token.val[7] = info.p_uniqidentifier.p_idversion
+            tokens[pid] = (known_identities[pid], token)
+        # Recheck ownership after binding each kernel generation. A reused PID
+        # cannot redirect an audit-token signal between the scan and the send.
+        records, marked, _ = current_records()
+        for pid, (start, token) in tokens.items():
+            if pid not in marked or records[pid][4] != start:
+                continue
+            if send(ctypes.byref(token), signal.SIGKILL) not in (0, errno.ESRCH):
+                raise RuntimeError("generation_signal_failed")
+    except (OSError, AttributeError, RuntimeError) as exc:
+        supervision_error = "darwin_signal_failed:%s" % exc
+
+
 def terminate_descendants():
     global supervision_error
     alive = scan_alive()
@@ -392,7 +476,14 @@ def terminate_descendants():
         while alive and time.monotonic() < deadline and supervision_error is None:
             time.sleep(0.03)
             alive = scan_alive()
-        return not alive
+        if alive and supervision_error is None:
+            kill_darwin_descendants(alive)
+            # Allow the kernel to reap signaled processes before the final absence check.
+            deadline = time.monotonic() + 0.75
+            while alive and time.monotonic() < deadline and supervision_error is None:
+                time.sleep(0.03)
+                alive = scan_alive()
+        return not alive and supervision_error is None
     signal_pids(alive, signal.SIGTERM)
     deadline = time.monotonic() + 0.5
     while alive and time.monotonic() < deadline and supervision_error is None:

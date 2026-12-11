@@ -187,6 +187,15 @@ python3 scripts/cobbler_agents.py implement full-run-await --json \
   --session-id <uuid>
 ```
 
+When a supervisor disappears, use full-run-stop to record an interruption.
+The host checks the supervisor, process group and marked descendants. A live
+or uncertain domain blocks recovery. Stop preserves any terminal outcome.
+Use full-run-launch --resume with the same session and driver key. A refusal
+before provider handoff can retry the prepared successor. Interrupted archive
+moves resume only when their recorded digests match. A changed checkpoint
+or material change needs new review. An unchanged accepted checkpoint carries
+to the next attempt with its original evidence.
+
 If the process exits cleanly after committing and pushing but omits a valid final report, do not
 resume it. Run the affected host tests, then reconstruct only the independently provable report
 fields:

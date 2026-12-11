@@ -107,6 +107,9 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
                   acknowledge_remote_ref_delta, depth, force_full, observe):
     _refresh_helpers()
     state = load_state(repo_root, session_id)
+    if state.resume_archive:
+        return {"ok": False, "state": state.status, "session_id": session_id,
+                "next_action": "driver_wake_resume_archive", "attempt": state.attempt}
     initial_status = state.status
     initial_next_action = state.next_action
     initial_blocker = state.blocker
@@ -554,6 +557,20 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
             "last_batch_unsure_about_count": last_batch_unsure_about_count,
         }
 
+    if observed_material_change:
+        for key in state.carried_checkpoints:
+            if key in state.acknowledged_high_risk_checkpoints:
+                state.acknowledged_high_risk_checkpoints.remove(key)
+        state.carried_checkpoints.clear()
+    for event in events:
+        key = event.get("checkpoint_id")
+        if (event.get("type") == "high_risk_checkpoint" and key in state.carried_checkpoints
+                and state.carried_checkpoints[key] != _checkpoint_binding(state, event)):
+            state.carried_checkpoints.pop(key)
+            if key in state.acknowledged_high_risk_checkpoints:
+                state.acknowledged_high_risk_checkpoints.remove(key)
+    observed_high_risk_checkpoints = list(dict.fromkeys(
+        [*observed_high_risk_checkpoints, *state.carried_checkpoints]))
     if acknowledge_high_risk_checkpoint is not None:
         checkpoint_id = str(acknowledge_high_risk_checkpoint)
         if (
@@ -759,7 +776,15 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
 
     # A validated nonzero provider exit is authoritative even if the worker wrote
     # a superficially complete report immediately before terminating.
-    if exit_record is not None and state.exit_code != 0:
+    interrupted = bool(exit_record and exit_record.get("interrupted_signal")
+                       and state.exit_code == 128 + exit_record["interrupted_signal"])
+    if interrupted and state.status not in {"failed", "blocked", "complete"}:
+        if saw_run_complete_event or report.get("status") == "complete":
+            state.status, state.next_action = "blocked", "driver_wake_error"
+            state.blocker = "Completion conflicts with supervisor interruption"
+        else:
+            state.status, state.next_action = "stopped", "stopped"
+    elif exit_record is not None and state.exit_code != 0 and not interrupted:
         state.status = "failed"
         state.blocker = f"provider nonzero exit: {state.exit_code}"
         state.next_action = "driver_wake_error"
@@ -834,15 +859,15 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
                 except ValueError:
                     pass
         elif group_alive:
-            state.status = "failed"
+            state.status = "stale"
             state.blocker = "supervisor exited while its process group remains alive"
             state.next_action = "driver_wake_error"
         elif supervised_pids:
-            state.status = "failed"
-            state.blocker = "supervisor exited while recursively supervised descendants remain alive"
+            state.status = "stale"
+            state.blocker = f"supervisor exited with live descendants {sorted(supervised_pids)}"
             state.next_action = "driver_wake_error"
         elif state.launched_at:
-            state.status = "failed"
+            state.status = "stale"
             state.blocker = "supervisor disappeared without a validated exit record"
             state.next_action = "driver_wake_error"
         elif last_type == "blocked":
@@ -888,11 +913,13 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
         state.next_action = "driver_wake_material_scope_or_assumption_change"
 
     if exit_record is not None and state.fingerprint is not None:
-        _retire_process_identity(
+        closed = _retire_process_identity(
             state,
             reason="validated_provider_exit",
             evidence=exit_record,
         )
+        if interrupted and state.status == "stopped":
+            _record_interruption(state, closed_identity=closed, reason="supervisor confirmed interruption")
         identity_retired = True
 
     # Terminal states are monotonic across repeated monitor calls. A completed
