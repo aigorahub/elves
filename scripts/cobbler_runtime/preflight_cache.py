@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from .risk_policy import cleanup_only_reuse_allowed
+from .risk_policy import OPERATIONAL_PATH_PREFIXES, cleanup_only_reuse_allowed, is_operational_path
 from .storage import (
     StorageError,
     atomic_write_json,
@@ -314,12 +314,12 @@ def record_passing_preflight(
 # --- Gate evidence by input digest (docs-only HEAD may reuse) ---
 
 DOCS_ONLY_SUFFIXES = (".md", ".rst", ".adoc")
-RUN_METADATA_PREFIXES = (".elves/", "docs/elves/")
+RUN_METADATA_PREFIXES = OPERATIONAL_PATH_PREFIXES
 
 
 def path_is_docs_or_run_metadata(path: str) -> bool:
     rel = path.replace("\\", "/")
-    if any(rel.startswith(p) for p in RUN_METADATA_PREFIXES):
+    if is_operational_path(rel):
         return True
     lower = rel.lower()
     return lower.endswith(DOCS_ONLY_SUFFIXES) or (

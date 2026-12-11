@@ -519,11 +519,11 @@ def _run(args, session, save_session_state):
             payload = reviewer_check(session, data.get('identity'))
             if data.get('head') != head or data.get('clean') is not True:
                 issue('team_review_incomplete', 'Review must be clean at the current commit')
-            artifact = Path(data.get('artifact', '')).resolve()
-            if not artifact.is_file() or artifact.stat().st_size > 1024 * 1024:
-                issue('team_review_artifact', 'Review requires a bounded report artifact')
-            session['team']['review'] = {**data, 'artifact': str(artifact), 'sha256': hashlib.sha256(artifact.read_bytes()).hexdigest()}
-            save = True
+            from .landing_receipts import Receipts, checked_review
+            review = checked_review(session, data, head, new=True)
+            receipts = Receipts(root, session, args.session)
+            receipts.write("review", review)
+            payload["receipt"] = str(receipts.path("review"))
         elif action == 'discussion-resolve':
             team = team_block(session)
             run_state = team.get('discussion_runs', {}).get(args.discussion_id)
