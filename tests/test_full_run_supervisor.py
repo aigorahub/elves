@@ -1800,6 +1800,31 @@ class FullRunReportValidationTests(unittest.TestCase):
                     return_value=([confidence_event], []),
                 ),
             ):
+                root = full_run_root(repo, state.session_id)
+                root.mkdir(parents=True, exist_ok=True)
+                report_path = root / "report.json"
+                prior = dict(run_id=full_run_module._expected_run_id(state.session_id), attempt=1,
+                             session_id=state.session_id, branch=state.branch, start_head=start,
+                             final_head=tip, status="running", batches=[], commits=[],
+                             acceptance=[dict(id="B1-A1", criterion="verified behavior",
+                                              met=False, evidence="still open")])
+                def attempt():
+                    return reconstruct_missing_report(
+                        repo, session_id=state.session_id, host_tests_pass=True,
+                        available_facts={"acceptance": {"B1-A1": "host saw expected behavior at tip"}},
+                    )
+                report_path.write_bytes(b"{}")
+                self.assertIn("missing report field: run_id", attempt()["refused_reasons"])
+                report_path.write_text(json.dumps(prior))
+                self.assertFalse(attempt()["acceptance"][0]["met"])
+                prior["acceptance"] = []
+                original = json.dumps(prior, indent=3).encode() + b"\r\n"
+                report_path.write_bytes(original)
+                for adapter in ("omp-cli", "devin-cli"):
+                    state.adapter = adapter
+                    self.assertIn("provider_session_id_missing", attempt()["refused_reasons"])
+                    self.assertEqual(original, report_path.read_bytes())
+                state.adapter = "fixture"
                 unproved = reconstruct_missing_report(
                     repo, session_id=state.session_id, host_tests_pass=True,
                 )
@@ -1811,6 +1836,7 @@ class FullRunReportValidationTests(unittest.TestCase):
                     host_tests_pass=True,
                     available_facts={"acceptance": {"B1-A1": "host saw expected behavior at tip"}},
                 )
+                self.assertEqual([p.read_bytes() for p in root.glob("report.worker-*.json")], [original])
                 self.assertIn("host_reconstructed", result["review_context"]["review_prompt_block"])
                 self.assertIn("unknown", result["review_context"]["review_prompt_block"])
 

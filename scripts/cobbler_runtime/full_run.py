@@ -6883,7 +6883,11 @@ def reconstruct_missing_report(
             return refuse(*errors)
         if prior["status"] != "running" or prior.get("blockers") or prior.get("remaining_risks"):
             return refuse("worker_report_requires_review")
-        contested = {row["id"] for row in prior["acceptance"] if row.get("met") is False}
+        for row in prior["acceptance"]:
+            if state.acceptance_criteria.get(row["id"]) != row["criterion"]:
+                return refuse("partial_report_criterion_mismatch")
+            if not row["met"]:
+                contested.add(row["id"])
 
     proof = (available_facts or {}).get("acceptance", {})
     if not isinstance(proof, Mapping) or set(proof) - set(state.acceptance_criteria):
