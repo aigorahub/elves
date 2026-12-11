@@ -259,7 +259,7 @@ class LandingProfileEvaluationTests(unittest.TestCase):
 
     def test_removed_local_profile_cannot_hide_committed_checks(self):
         with tempfile.TemporaryDirectory() as raw:
-            root, base = self._repo(raw, profile(path_check("code", ["scripts/**"])))
+            root, base = self._repo(raw, profile(path_check()))
             (root / ".elves" / "landing-profile.json").unlink()
             result = evaluate_landing_profile(root, base_ref=base)
             self.assertTrue(result.profile_present)

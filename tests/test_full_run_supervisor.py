@@ -5837,6 +5837,27 @@ class EventSalvageAndDeliveryTests(unittest.TestCase):
                     stdout.getvalue(),
                 )
 
+    def test_driver_ack_key_binds_one_pending_fact_and_attempt(self):
+        state = full_run_module.FullRunState(session_id="s", branch="feature", worktree="/repo",
+                                             start_head="a" * 40, packet_path="packet", packet_sha256="f" * 64)
+        with mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "private-fixture-key"}):
+            state.driver_ack_verifier = full_run_module.driver_ack_verifier(state)
+            with mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "wrong"}):
+                with self.assertRaises(ValidationIssue):
+                    full_run_module.authorize_ack(state, "remote", "a")
+            full_run_module.authorize_ack(state, "remote", "a")
+            with self.assertRaises(ValidationIssue):
+                full_run_module.authorize_ack(state, "remote", "a")
+            full_run_module.authorize_ack(state, "checkpoint", "a")
+            state.session_id = "other"
+            with self.assertRaises(ValidationIssue):
+                full_run_module.authorize_ack(state, "checkpoint", "b")
+            state.session_id = "s"
+            state.attempt += 1
+            with self.assertRaises(ValidationIssue):
+                full_run_module.authorize_ack(state, "checkpoint", "a")
+        self.assertNotIn("private-fixture-key", json.dumps(state.to_dict()))
+
     def test_cli_ack_remote_ref_delta_reaches_monitor_and_await(self) -> None:
         import cobbler_agents as cli_mod
 
