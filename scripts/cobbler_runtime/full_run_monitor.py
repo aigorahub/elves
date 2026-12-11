@@ -228,7 +228,7 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
             shared_oauth_safe_projection=(
                 state.grok_auth_strategy == "oauth_shared_file"
             ),
-            allow_partial_final=not identity_retired and bool(state.pid or state.pgid),
+            allow_partial_final=state.exit_code == 0 or (not identity_retired and bool(state.pid or state.pgid)),
             repo_root=Path(repo_root),
         )
 
@@ -740,13 +740,12 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
     # Invalid worker evidence is wake-worthy. Exit-record and event corruption
     # always fail hard. Report validation failures also fail hard unless the
     # report is entirely missing after a clean exit (host reconcilable path).
-    clean_provider_exit = exit_record is not None and state.exit_code == 0
     if event_errors or exit_record_errors:
         state.status = "failed"
         evidence_errors = event_errors + exit_record_errors
         state.blocker = "; ".join(evidence_errors[:4]) or "untrusted worker evidence"
         state.next_action = "driver_wake_error"
-    elif report_errors and not (clean_provider_exit and not report):
+    elif report_errors:
         # Checkpoint/head/ancestry/security report failures remain hard failures.
         state.status = "failed"
         state.blocker = "; ".join(report_errors[:4]) or "untrusted worker evidence"
@@ -797,7 +796,7 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
                     f"{state.adapter} full-run cannot complete without a captured "
                     "provider session id"
                 )
-                state.next_action = "driver_wake_reconcile"
+                state.next_action = "driver_wake_error"
             else:
                 state.status = "complete"
                 state.completed_at = state.completed_at or _utc_now()
@@ -904,7 +903,7 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
         state.next_action = initial_next_action
         state.blocker = initial_blocker
         state.completed_at = initial_completed_at
-    elif initial_status == "complete" and state.status != "failed":
+    elif initial_status == "complete" and state.status != "failed" and not observed_material_change:
         state.status = "complete"
         if unacknowledged_high_risk_checkpoints:
             state.next_action = "driver_wake_high_risk_checkpoint"

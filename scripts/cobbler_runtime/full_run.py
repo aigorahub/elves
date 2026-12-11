@@ -31,7 +31,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
@@ -1291,6 +1291,10 @@ def build_worker_confidence_review_context(
             f"- [{str(row['attention']).upper()}] {display_label}: confidence "
             f"{confidence_text}; {reservation_text}{conflict_text}."
         )
+    if (report or {}).get("provenance") == "host_reconstructed":
+        from .risk_policy import WORKER_ONLY_CLAIM_KEYS
+        header_lines.append("host_reconstructed. Worker claims remain unknown for "
+                            + ", ".join(sorted(WORKER_ONLY_CLAIM_KEYS)) + ".")
     footer_lines = [
         "Review rules:",
         "- Perform baseline review for every batch regardless of confidence.",
@@ -1563,7 +1567,7 @@ def validate_run_report(
     if final_head_value and not _is_sha1(final_head_value):
         errors.append("final_head must be empty or an exact 40-character commit SHA")
     status = report.get("status")
-    if status not in _REPORT_STATUSES:
+    if not isinstance(status, str) or status not in _REPORT_STATUSES:
         errors.append("invalid report status")
     if expected_session_id and report.get("session_id") != expected_session_id:
         errors.append("report session_id mismatch")
@@ -5323,6 +5327,19 @@ def _identity_digest(identity: Mapping[str, Any]) -> str:
     ).hexdigest()
 
 
+def verified_closed_exit(state: FullRunState) -> dict[str, Any] | None:
+    closed = dict(state.closed_process_identity or {})
+    digest = closed.pop("identity_digest", None)
+    evidence = closed.get("evidence")
+    if (digest != _identity_digest(closed) or closed.get("attempt") != state.attempt
+            or closed.get("reason") != "validated_provider_exit" or not isinstance(evidence, dict)
+            or closed.get("exit_code") != state.exit_code or evidence.get("exit_code") != state.exit_code
+            or not closed.get("pid") or state.pid or state.pgid):
+        return None
+    active = replace(state, pid=closed["pid"], pgid=closed["pgid"], fingerprint=closed["fingerprint"])
+    return None if _validate_exit_record(evidence, active) else evidence
+
+
 def _retire_process_identity(
     state: FullRunState,
     *,
@@ -6199,7 +6216,7 @@ def _all_follow_events(repo_root: Path, state: "FullRunState") -> list[dict[str,
         exact_secret_values=exact_secret_values,
         credential_grant_state=state,
         shared_oauth_safe_projection=(state.grok_auth_strategy == "oauth_shared_file"),
-        allow_partial_final=bool(state.pid or state.pgid),
+        allow_partial_final=state.exit_code == 0 or bool(state.pid or state.pgid),
         repo_root=repo_root,
     )
     if errors:
@@ -6626,7 +6643,7 @@ def logs_full_run(
             shared_oauth_safe_projection=(
                 state.grok_auth_strategy == "oauth_shared_file"
             ),
-            allow_partial_final=bool(state.pid or state.pgid),
+            allow_partial_final=state.exit_code == 0 or bool(state.pid or state.pgid),
             repo_root=Path(repo_root),
         )
     else:
@@ -6818,15 +6835,70 @@ def reconstruct_missing_report(
         commit_rows.append(
             {"sha": sha, "subject": (subject_result.stdout or "").strip()}
         )
-    acceptance_rows = [
-        {
-            "id": aid,
-            "criterion": crit,
-            "met": True,
-            "evidence": "host verified from exact staged contract, Git progress, and tests",
-        }
-        for aid, crit in (state.acceptance_criteria or {}).items()
-    ]
+    def refuse(*reasons: str) -> dict[str, Any]:
+        return {"ok": False, "session_id": session_id, "next_action": "driver_wake_error",
+                "refused_reasons": list(reasons)}
+
+    if state.status in {"complete", "stopped", "failed"} or (
+        state.status == "blocked" and state.next_action != "driver_wake_reconcile"
+    ):
+        return refuse(state.blocker or "run_not_reconcilable")
+    if state.adapter in {"devin-cli", "omp-cli"} and not (state.provider_session_id or "").strip():
+        return refuse("provider_session_id_missing")
+    if state.adapter != "fixture":
+        if state.launch_start_head != state.start_head or not verified_closed_exit(state):
+            return refuse("unverified_worker_exit_or_start")
+        try:
+            assert_feature_branch(worktree, state.branch)
+            _assert_origin_binding(Path(repo_root), state, expected_feature_tip=tip)
+        except ValidationIssue as issue:
+            return refuse(issue.code)
+    launch_grants_verified, exact_secret_values = _launch_evidence_context(state)
+    if not launch_grants_verified:
+        return refuse("unverified_launch_credentials")
+    root = full_run_root(repo_root, session_id)
+    path = root / "report.json"
+
+    def original_bytes() -> bytes | None:
+        if not repo_regular_file_exists(Path(repo_root), path):
+            return None
+        return _read_bounded_regular_bytes(path, max_bytes=MAX_REPORT_BYTES,
+                                           label="worker report", repo_root=Path(repo_root))
+
+    original = original_bytes()
+    contested = set()
+    if original is not None:
+        try:
+            prior = _read_bounded_json_object(path, label="run report", repo_root=Path(repo_root))
+        except (StorageError, ValidationIssue) as issue:
+            return refuse(issue.message)
+        errors = validate_run_report(
+            prior, expected_session_id=session_id, expected_branch=state.branch,
+            expected_start_head=state.start_head, expected_run_id=_expected_run_id(session_id),
+            expected_attempt=state.attempt, expected_acceptance_criteria=state.acceptance_criteria,
+            require_complete_acceptance=prior.get("status") == "complete",
+            exact_secret_values=exact_secret_values, credential_grant_state=state,
+        )
+        if errors:
+            return refuse(*errors)
+        if prior["status"] != "running" or prior.get("blockers") or prior.get("remaining_risks"):
+            return refuse("worker_report_requires_review")
+        contested = {row["id"] for row in prior["acceptance"] if row.get("met") is False}
+
+    proof = (available_facts or {}).get("acceptance", {})
+    if not isinstance(proof, Mapping) or set(proof) - set(state.acceptance_criteria):
+        return refuse("invalid_acceptance_proof")
+    acceptance_rows = []
+    for aid, criterion in state.acceptance_criteria.items():
+        value = proof.get(aid)
+        met = aid not in contested and isinstance(value, str) and bool(value.strip())
+        acceptance_rows.append({"id": aid, "criterion": criterion, "met": met,
+                                "evidence": value if met else ""})
+    if any(not row["met"] for row in acceptance_rows):
+        return {**refuse("unproved_or_contested_acceptance"),
+                "acceptance": _redact_full_run_structure(
+                    _redact_persisted_credential_grants(acceptance_rows, state),
+                    exact_values=exact_secret_values)}
     batch_ids = sorted(
         {
             aid.split("-A", 1)[0]
@@ -6859,20 +6931,7 @@ def reconstruct_missing_report(
             "provenance host_reconstructed; worker-only claims unknown"
         ],
     }
-    facts = dict(default_facts)
-    facts.update(dict(available_facts or {}))
-    # Identity and Git evidence are host-derived, never caller-overridable.
-    facts.update(
-        {
-            "run_id": _expected_run_id(session_id),
-            "session_id": session_id,
-            "branch": state.branch,
-            "start_head": state.start_head,
-            "final_head": tip,
-            "status": "complete",
-            "commits": commit_rows,
-        }
-    )
+    facts = default_facts
     plan = plan_host_reconstruction(
         clean_exit=state.exit_code == 0,
         ancestry_ok=ancestry_ok,
@@ -6915,49 +6974,40 @@ def reconstruct_missing_report(
         "security_notes",
         ["provenance host_reconstructed; worker-only claims unknown"],
     )
-    if "acceptance" not in report:
-        report["acceptance"] = [
-            {
-                "id": aid,
-                "criterion": crit,
-                "met": True,
-                "evidence": "host_reconstructed_from_git_and_session",
-            }
-            for aid, crit in (state.acceptance_criteria or {}).items()
-        ]
+    report["acceptance"] = acceptance_rows
     report["provenance"] = "host_reconstructed"
     report["merge_authority"] = False
+    review_events, errors = _read_events(
+        root / "events.jsonl", expected_session_id=session_id, expected_branch=state.branch,
+        expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
+        exact_secret_values=exact_secret_values, credential_grant_state=state,
+        shared_oauth_safe_projection=state.grok_auth_strategy == "oauth_shared_file",
+        allow_partial_final=False, repo_root=Path(repo_root),
+    )
+    review_events_partial = bool(errors)
+    if errors and errors != ["final event record is incomplete"]:
+        return refuse(*errors)
+    if any(e["type"] in {"material_scope_or_assumption_change", "blocked", "failed"}
+           for e in review_events):
+        return refuse("worker_handoff_requires_review")
+    emitted = {e.get("checkpoint_id") for e in review_events if e["type"] == "high_risk_checkpoint"}
+    if state.pending_high_risk_checkpoint or set(state.planned_high_risk_checkpoints) - emitted:
+        return refuse("checkpoints_not_satisfied")
+    if original_bytes() != original or _git_head(worktree) != tip:
+        return refuse("worker_evidence_changed")
+    if original is not None:
+        archive = root / f"report.worker-{state.attempt}-{hashlib.sha256(original).hexdigest()}.json"
+        if not repo_regular_file_exists(Path(repo_root), archive):
+            temp = root / f".original-{secrets.token_hex(12)}"
+            with open_repo_text(Path(repo_root), temp, mode="w") as stream:
+                stream.buffer.write(original)
+                stream.flush()
+                os.fsync(stream.fileno())
+            move_repo_regular_file(Path(repo_root), temp, archive, replace=False)
+        if _read_bounded_regular_bytes(archive, max_bytes=MAX_REPORT_BYTES, label="original",
+                                       repo_root=Path(repo_root)) != original:
+            return refuse("worker_archive_conflict")
     write_report(repo_root, session_id, report)
-    launch_grants_verified, exact_secret_values = _launch_evidence_context(state)
-    review_events: list[dict[str, Any]] = []
-    if launch_grants_verified:
-        candidate_events, confidence_event_errors = _read_events(
-            full_run_root(repo_root, session_id) / "events.jsonl",
-            expected_session_id=session_id,
-            expected_branch=state.branch,
-            expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
-            exact_secret_values=exact_secret_values,
-            credential_grant_state=state,
-            shared_oauth_safe_projection=(
-                state.grok_auth_strategy == "oauth_shared_file"
-            ),
-            # Strict per-line validation still runs (allow_partial_final=False
-            # records the torn-final-line error), but reconstruction runs after
-            # a crash where a torn final line is the expected state: the valid
-            # earlier events are salvaged below instead of being discarded
-            # wholesale, and the recorded errors mark the evidence as partial.
-            # The live monitor and reconcile paths keep their strict handling.
-            allow_partial_final=False,
-            repo_root=Path(repo_root),
-        )
-        # Optional triage metadata cannot turn an otherwise permitted host
-        # reconstruction into a completion failure. Per-line salvage keeps the
-        # valid events; any invalid lines are reported honestly as partial
-        # evidence instead of claiming no signal was reported.
-        review_events = candidate_events
-        review_events_partial = bool(confidence_event_errors)
-    else:
-        review_events_partial = False
     review_context = build_worker_confidence_review_context(
         repo_root=Path(repo_root), session_id=session_id,
         branch=state.branch,
@@ -6971,6 +7021,7 @@ def reconstruct_missing_report(
         _redact_full_run_mapping_in_place(
             review_context, exact_values=exact_secret_values
         )
+    state.interruption_evidence = None
     state.report_provenance = "host_reconstructed"
     state.status = "complete"
     state.next_action = "final_readiness"
@@ -7123,7 +7174,7 @@ def reconcile_full_run_with_git(
         shared_oauth_safe_projection=(
             state.grok_auth_strategy == "oauth_shared_file"
         ),
-        allow_partial_final=False,
+        allow_partial_final=state.exit_code == 0,
         repo_root=Path(repo_root),
     )
     observed_high_risk_checkpoints = {

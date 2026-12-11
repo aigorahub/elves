@@ -1362,8 +1362,8 @@ def _worker_exit(root, session):
             state = full_run.load_state(root, sid)
             record = full_run.read_exit_record(full_run.full_run_root(root, sid), repo_root=root)
             if (record and state.branch == session["branch"] and state.status == "complete"
-                    and state.pid and record.get("exit_code") == 0
-                    and not full_run._validate_exit_record(record, state)):
+                    and record.get("exit_code") == 0
+                    and full_run.verified_closed_exit(state) == record):
                 return record.get("completed_at") or ""
             return ""
     except (ValidationIssue, StorageError, KeyError, ValueError, OSError):

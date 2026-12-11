@@ -2473,9 +2473,14 @@ def cmd_implement(args: argparse.Namespace) -> int:
             return 0 if payload.get("ok") else 1
 
         if action == "full-run-reconcile":
+            try:
+                proof = json.loads(Path(args.acceptance_proof).read_text(encoding="utf-8")) if args.acceptance_proof else {}
+            except (OSError, ValueError) as exc:
+                raise ValidationIssue("acceptance_proof_invalid", "Cannot read acceptance proof JSON") from exc
             payload = reconstruct_missing_report(
                 repo_root,
                 session_id=args.session_id,
+                available_facts={"acceptance": proof},
                 host_tests_pass=bool(getattr(args, "host_tests_pass", False)),
             )
             if args.json:
@@ -3828,6 +3833,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_flags(i_fr_reconcile)
     i_fr_reconcile.add_argument("--session-id", required=True)
+    i_fr_reconcile.add_argument("--acceptance-proof", help="JSON map from each criterion ID to host evidence")
     i_fr_reconcile.add_argument(
         "--host-tests-pass",
         action="store_true",

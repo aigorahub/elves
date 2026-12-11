@@ -193,8 +193,15 @@ fields:
 
 ```bash
 python3 scripts/cobbler_agents.py implement full-run-reconcile --json \
-  --session-id <uuid> --host-tests-pass
+  --session-id <uuid> --host-tests-pass --acceptance-proof <proof.json>
 ```
+
+Supply a JSON object that maps each staged criterion ID to independent host evidence.
+A test result alone cannot prove the rows. Resolve contested rows or missing provider
+identity first. The host preserves a valid running report in a private file named
+report.worker-ATTEMPT-DIGEST.json before replacement. Invalid and terminal reports
+require driver review. After clean exit each reader ignores an incomplete final event
+line and uses the complete records. Reconstruction marks this evidence partial.
 
 A successful host reconstruction also returns the same `review_context`; attach its prompt block
 before Final Readiness just as on the ordinary terminal monitor/await path. Invalid optional
