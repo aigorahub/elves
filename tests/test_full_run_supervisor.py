@@ -1179,6 +1179,9 @@ class FullRunReportValidationTests(unittest.TestCase):
                 )
             self.assertEqual(result["next_action"], "driver_wake_safety_tripwire")
             self.assertIn("grok_stream_session_identity_mismatch", result["blocker"])
+            saved = load_state(repo, expected)
+            self.assertEqual((saved.status, saved.next_action, saved.blocker),
+                             ("failed", "driver_wake_safety_tripwire", result["blocker"]))
 
     def _complete(self) -> dict:
         return {
@@ -1400,6 +1403,21 @@ class FullRunReportValidationTests(unittest.TestCase):
                     expected_run_id="run-1",
                 )
                 self.assertIn(expected, errors)
+
+    def test_review_ignores_confidence_from_another_run_or_commit(self):
+        from cobbler_runtime.confidence_sidecar import write_confidence_sidecar
+        with tempfile.TemporaryDirectory() as tmp:
+            for key, sid, head in (("mine", "session-1", "b"), ("alien", "other", "b"),
+                                   ("stale", "session-1", "c")):
+                write_confidence_sidecar(Path(tmp), key=key, payload={
+                    "session_id": sid, "head": head * 40, "confidence": "low",
+                    "unsure_about": [key], "has_unsure_answer": True, "source": "event"})
+            ctx = build_worker_confidence_review_context(
+                session_id="session-1", branch="feat/x", final_head="b" * 40, report=self._complete(),
+                events=[], repo_root=Path(tmp))
+            self.assertIn("mine", ctx["review_prompt_block"])
+            self.assertNotIn("alien", ctx["review_prompt_block"])
+            self.assertNotIn("stale", ctx["review_prompt_block"])
 
     def test_review_context_turns_confidence_into_required_attention(self) -> None:
         report = self._complete()
@@ -6209,6 +6227,60 @@ class FullRunLifecycleTests(unittest.TestCase):
         except Exception:
             pass
         self.tmp.cleanup()
+
+    def test_host_discovery_cannot_refresh_a_stale_checkpoint_or_busy_loop_await(self):
+        state = full_run_module.FullRunState(
+            session_id=self.session, branch=self.branch, worktree=str(self.repo), start_head=self.start_head,
+            adapter="fixture", packet_path=str(self.packet), pid=2147483646, status="healthy",
+            planned_high_risk_checkpoints=["review"], pending_high_risk_checkpoint="review")
+        root = full_run_root(self.repo, self.session)
+        full_run_module.save_state(self.repo, state)
+        event = {"type": "high_risk_checkpoint", "checkpoint_id": "review", "session_id": self.session,
+                 "timestamp": "2020-01-01T00:00:00Z", "head": self.start_head, "branch": self.branch,
+                 "batch": 1, "summary": "check"}
+        capture = {**event, "type": "devin_capture_failed", "timestamp": full_run_module._utc_now()}
+        del capture["checkpoint_id"]
+        (root / "events.jsonl").write_text(json.dumps(event) + "\n" + json.dumps(capture) + "\n")
+        with mock.patch.object(full_run_module, "_pid_alive", return_value=True):
+            stale = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(stale["state"], "stale", stale)
+            self.assertFalse(stale["ok"])
+            self.assertEqual(stale["pending_high_risk_checkpoint"], "review")
+            parked = await_full_run(self.repo, session_id=self.session, timeout_seconds=0, quiet=True)
+            self.assertTrue(parked["await_timed_out"])
+            self.assertFalse(parked["material_transition"])
+
+    def test_obsolete_remote_delta_does_not_overwrite_a_successor(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        state = full_run_module.FullRunState(
+            session_id=self.session, branch=self.branch, worktree=str(self.repo), start_head=self.start_head,
+            adapter="fixture", packet_path=str(self.packet))
+        full_run_module.save_state(self.repo, state)
+        root = full_run_root(self.repo, self.session)
+        (root / "events.jsonl").touch()
+        entered, release = Event(), Event()
+        def slow(*args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("Session lock blocked the other observer")
+                return {"ref": {"before": None, "after": "a" * 40}}
+            return {}
+        with mock.patch.object(full_run_module, "remote_protected_ref_delta", side_effect=slow):
+            with ThreadPoolExecutor(1) as pool:
+                pending = pool.submit(monitor_full_run, self.repo, session_id=self.session, force_full=True)
+                self.assertTrue(entered.wait(5))
+                try:
+                    with full_run_module._full_run_lock(self.repo, self.session):
+                        state.attempt = 2
+                        full_run_module.save_state(self.repo, state)
+                    await_full_run(self.repo, session_id=self.session, quiet=True, timeout_seconds=0)
+                finally:
+                    release.set()
+                self.assertIsNone(pending.result(timeout=5)["remote_ref_delta"])
+        self.assertEqual(load_state(self.repo, self.session).attempt, 2)
 
     def test_fixture_multi_batch_and_bounded_status(self) -> None:
         prepare_full_run(
