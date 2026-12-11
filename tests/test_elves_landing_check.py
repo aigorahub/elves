@@ -1259,6 +1259,45 @@ class ElvesLandingCheckTests(unittest.TestCase):
 
             self.assertEqual(report.errors, [])
 
+    def test_grant_and_output_use_explicit_root_and_reject_identity_drift(self):
+        with tempfile.TemporaryDirectory() as raw:
+            a, b = (Path(raw).resolve() / name for name in ("a", "b"))
+            for root in (a, b):
+                root.mkdir()
+                subprocess.run(["git", "init", "-q", "-b", "feature"], cwd=root, check=True)
+            def commit():
+                subprocess.run(["git", "add", "."], cwd=b, check=True)
+                subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                                "commit", "-qm", "fixture"], cwd=b, check=True)
+            (b / "plan.md").write_text("plan")
+            commit()
+            start = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=b, text=True).strip()
+            local = self._write_session(a, {"run_id": "unrelated"})
+            saved = local.read_bytes()
+            target = self._write_session(b, {"run_id": "target", "branch": "feature", "start_head": start,
+                                             "worktree_path": str(b), "plan_path": "plan.md"})
+            command = [sys.executable, str(SCRIPT_PATH), "--repo-root", str(b), "--json"]
+            grant = [*command, "--grant-driver-authorization", "land-pr"]
+            def invoke(args):
+                return subprocess.run(args, cwd=a, capture_output=True, text=True, timeout=15)
+            before = target.read_bytes()
+            self.assertNotEqual(invoke(grant).returncode, 0)
+            self.assertEqual(target.read_bytes(), before)
+            self.assertEqual(local.read_bytes(), saved)
+            commit()
+            self.assertEqual(json.loads(invoke(command).stdout)["session"], str(target))
+            result = invoke(grant)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(result.stdout)["session"], str(target))
+            self.assertTrue(json.loads(result.stdout)["landing"]["driver_authorized"])
+            self.assertEqual(local.read_bytes(), saved)
+            for mismatch in ({"branch": "other"}, {"worktree_path": str(a)}, {"run_id": ""}):
+                target.write_text(json.dumps({**json.loads(before), **mismatch}))
+                commit()
+                bad = target.read_bytes()
+                self.assertNotEqual(invoke(grant).returncode, 0)
+                self.assertEqual(target.read_bytes(), bad)
+
     def test_land_pr_grant_preserves_active_run_readiness(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)

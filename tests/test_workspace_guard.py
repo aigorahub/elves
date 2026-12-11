@@ -228,6 +228,17 @@ class WorkspaceGuardTests(unittest.TestCase):
         self.assertTrue(decision.allowed)
         self.assertIn("first push", "\n".join(decision.messages))
 
+    def test_interrupted_guard_replace_leaves_previous_session_readable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / ".elves-session.json"
+            path.write_bytes(b'{"run_id":"old"}')
+            with mock.patch("os.replace", side_effect=OSError("interrupted")):
+                with self.assertRaises(OSError):
+                    self.guard.update_workspace_guard(path, {"allowed_head_tip": "new"})
+            self.assertEqual(path.read_bytes(), b'{"run_id":"old"}')
+            self.guard.update_workspace_guard(path, {"allowed_head_tip": "retry"})
+            self.assertEqual(json.loads(path.read_bytes())["workspace_guard"]["allowed_head_tip"], "retry")
+
     def test_record_local_head_updates_owned_tip_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             session_path = Path(tmpdir) / ".elves-session.json"

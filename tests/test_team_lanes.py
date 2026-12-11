@@ -651,6 +651,44 @@ class WriterLanesTests(unittest.TestCase):
                                  repo=self.repo, run_id="run-one", driver=self.actor, session_path=candidate)
         self.assertEqual(outside.read_text(), original)
 
+    def test_usage_waits_for_helper_and_grant_and_cannot_restore_review(self):
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError
+        from threading import Event
+        from cobbler_runtime import teams, usage_ledger
+        import elves_landing_check as landing
+
+        session = self.link_session()
+        session["team"]["review"] = {"clean": True}
+        self.session_path.write_text(json.dumps(session))
+        task = self.root / "helper.json"
+        task.write_text(json.dumps({"task_id": "inspect", "task": "Check input", "role": "critic",
+                                    "identity": {"session_id": "other", "kind": "codex", "model": "m"}}))
+        started = Event()
+
+        def observe():
+            started.set()
+            usage_ledger.write_session_block(self.session_path, {"n": 1})
+
+        with ThreadPoolExecutor(1) as pool:
+            with teams.session_lock(self.session_path):
+                pending = pool.submit(observe)
+                self.assertTrue(started.wait(5))
+                with self.assertRaises(TimeoutError):
+                    pending.result(timeout=0.2)
+                args = argparse.Namespace(team_action="add-helper", session=str(self.session_path),
+                                          input=str(task), max_helpers=2, repo_root=str(self.repo))
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(teams.run(args), 0)
+                landing._grant_session_driver_authorization(self.session_path, "land-pr")
+            pending.result(timeout=5)
+        saved = json.loads(self.session_path.read_text())
+        self.assertEqual(saved["usage_observed"], {"n": 1})
+        self.assertTrue(saved["landing"]["driver_authorized"])
+        self.assertNotIn("review", saved["team"])
+        with self.assertRaises(ValidationIssue) as error:
+            teams.readiness_check(saved, self.git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual(error.exception.code, "team_helpers_pending")
+
     def test_linked_transactions_share_reentrant_canonical_session_lock(self):
         from cobbler_runtime.teams import session_lock
         self.link_session()
