@@ -1185,6 +1185,7 @@ class ElvesLandingCheckTests(unittest.TestCase):
             self.assertEqual(self.mod.main(strict), 1)
 
     def test_strict_nested_session_resolves_plan_from_repo_root(self) -> None:
+        self._use_pr_snapshot()
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw) / "repo"
             root.mkdir()
@@ -1257,7 +1258,16 @@ class ElvesLandingCheckTests(unittest.TestCase):
                 )
             )
 
-            self.assertEqual(report.errors, [])
+            self.assertEqual([error.code for error in report.errors], ["readiness_missing"])
+            self.assertFalse(report.landing["ready"])
+            self.assertTrue(report.merge_evidence["tested"])
+            head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
+            record = self._review(root, head)
+            args = self.mod.parse_args(["--repo-root", str(root), "--session", str(session_path),
+                                        "--record-readiness", str(record)])
+            result = self.mod.run_checks(args)
+            self.assertEqual(result.errors, [])
+            self.assertTrue(result.landing["ready"])
 
     def test_grant_and_output_use_explicit_root_and_reject_identity_drift(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -1340,6 +1350,15 @@ class ElvesLandingCheckTests(unittest.TestCase):
             self.assertTrue(updated["landing"]["driver_authorized"])
             self.assertFalse(updated["landing"]["worker_merge_authority"])
 
+    def _review(self, root, head, reviewer="fresh"):
+        artifact = root.parent / "report.md"
+        artifact.write_text(f"PASS @ {head}\nChecked the acceptance rows.\n")
+        data = root.parent / "review.json"
+        data.write_text(json.dumps({"identity": {"session_id": reviewer, "kind": "codex", "model": "test"},
+                                    "clean": True, "artifact": str(artifact), "head": head,
+                                    "blockers_resolved": True}))
+        return data
+
     def test_strict_landing_attestation_is_bound_to_exact_current_head(self) -> None:
         self._use_pr_snapshot()
         with tempfile.TemporaryDirectory() as raw:
@@ -1398,54 +1417,57 @@ class ElvesLandingCheckTests(unittest.TestCase):
             self.assertFalse(missing_landable.landing["ready"])
             self.assertEqual(missing_landable.landing["action"], "landable_pr")
 
-            session["landing"]["outcome"] = "complete_and_merge"
-            session["landing"]["driver_authorized"] = True
-            session_path.write_text(json.dumps(session), encoding="utf-8")
+            command = ["--repo-root", str(root), "--session", str(session_path)]
+            original = session_path.read_bytes()
+            self.assertEqual(self.mod.main([*command, "--grant-driver-authorization", "land-pr"]), 0)
+            self.assertEqual(session_path.read_bytes(), original)
             missing_merge = self.mod.run_checks(args)
-            self.assertIn(
-                "readiness_missing", {item.code for item in missing_merge.errors}
-            )
+            self.assertIn("readiness_missing", {item.code for item in missing_merge.errors})
             self.assertFalse(missing_merge.landing["ready"])
             self.assertEqual(missing_merge.landing["action"], "hold")
             self.assertFalse(missing_merge.landing["merge"])
 
-            session["landing"]["outcome"] = "landable_pr"
-            session["landing"]["driver_authorized"] = False
             session["landing"]["readiness"] = {
-                "head": head,
-                "inputs_digest": "d" * 64,
-                "acceptance_complete": True,
-                "blockers_resolved": True,
-                "exact_tip_review_clean": True,
-                "required_checks_green": True,
-                "worktree_clean": True,
+                "head": head, "inputs_digest": "d" * 64, "acceptance_complete": True,
+                "exact_tip_review_clean": True, "blockers_resolved": True, "worktree_clean": True,
             }
-            session_path.write_text(json.dumps(session), encoding="utf-8")
-
-            report = self.mod.run_checks(args)
+            session_path.write_text(json.dumps(session))
+            self.assertFalse(self.mod.run_checks(args).landing["ready"])
+            session_path.write_bytes(original)
+            review = self._review(root, head)
+            recording = self.mod.parse_args([*command, "--record-readiness", str(review)])
+            report = self.mod.run_checks(recording)
             self.assertEqual(report.errors, [])
-            self.assertIsNotNone(report.landing)
             self.assertTrue(report.landing["ready"])
-            self.assertEqual(report.landing["action"], "landable_pr")
-
-            self.assertEqual(
-                self.mod.main(
-                    [
-                        "--session",
-                        str(session_path),
-                        "--grant-driver-authorization",
-                        "land-pr",
-                    ]
-                ),
-                0,
-            )
+            self.assertEqual(report.landing["action"], "complete_and_merge")
+            self.assertEqual(subprocess.check_output(["git", "status", "--porcelain"], cwd=root), b"")
             merge_ready = self.mod.run_checks(args)
             self.assertEqual(merge_ready.errors, [])
-            self.assertEqual(merge_ready.landing["action"], "complete_and_merge")
             self.assertTrue(merge_ready.landing["merge"])
-
+            dirty = root / "untracked"
+            dirty.write_text("new")
+            self.assertFalse(self.mod.run_checks(args).landing["ready"])
+            dirty.unlink()
+            artifact = root.parent / "report.md"
+            artifact.write_text(f"FAIL @ {head}")
+            self.assertFalse(self.mod.run_checks(args).landing["ready"])
+            self._review(root, head)
+            receipt = Path(report.landing["receipt"])
+            good = receipt.read_bytes()
+            receipt.write_text(json.dumps({**json.loads(good), "inputs_digest": "d" * 64}))
+            self.assertFalse(self.mod.run_checks(args).landing["ready"])
+            receipt.write_bytes(good)
+            subprocess.run(["git", "rm", "-q", ".elves-session.json"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "cleanup"], cwd=root, check=True)
+            cleanup = self.mod.parse_args([*command, "--cleanup-of", head])
+            cleaned = self.mod.run_checks(cleanup)
+            self.assertEqual(cleaned.errors, [])
+            self.assertTrue(cleaned.landing["merge"])
+            self.assertNotEqual(cleaned.merge_evidence["head"], head)
+            self._use_pr_snapshot(record=False)
+            self.assertFalse(self.mod.run_checks(cleanup).landing["merge"])
             subprocess.run(["git", "commit", "--allow-empty", "-qm", "move head"], cwd=root, check=True)
-            stale = self.mod.run_checks(args)
+            stale = self.mod.run_checks(cleanup)
             self.assertIn("readiness_head_changed", {item.code for item in stale.errors})
 
     def test_typed_green_never_replaces_computed_merge_evidence(self) -> None:
@@ -1629,34 +1651,20 @@ class ElvesLandingCheckTests(unittest.TestCase):
             ).stdout.strip()
             live = self.mod.evaluate_landing_profile(root, base_ref=base)
             self.assertTrue(live.green)
-            session["landing"] = {
-                "outcome": "landable_pr",
-                "driver_authorized": False,
-                "worker_merge_authority": False,
-                "readiness": {
-                    "head": head,
-                    "inputs_digest": "d" * 64,
-                    "acceptance_complete": True,
-                    "blockers_resolved": True,
-                    "exact_tip_review_clean": True,
-                    "required_checks_green": True,
-                    "project_landing_checks_green": True,
-                    "project_landing_checks_digest": live.digest,
-                    "worktree_clean": True,
-                },
-            }
-            session_path.write_text(json.dumps(session), encoding="utf-8")
-            args = self.mod.parse_args(
-                ["--repo-root", str(root), "--session", str(session_path)]
-            )
-
-            green = self.mod.run_checks(args)
+            review = self._review(root, head)
+            command = ["--repo-root", str(root), "--session", str(session_path)]
+            args = self.mod.parse_args(command)
+            missing = self.mod.run_checks(args)
+            self.assertIn("project_landing_attestation_missing", {e.code for e in missing.errors})
+            green = self.mod.run_checks(self.mod.parse_args([*command, "--record-readiness", str(review)]))
             self.assertEqual(green.errors, [])
             self.assertTrue(green.project_landing["green"])
             self.assertTrue(green.landing["ready"])
-
-            session["landing"]["readiness"]["project_landing_checks_digest"] = "0" * 64
-            session_path.write_text(json.dumps(session), encoding="utf-8")
+            receipt = Path(green.landing["receipt"])
+            saved = json.loads(receipt.read_bytes())
+            self.assertEqual(saved["project_landing_checks_digest"], live.digest)
+            saved["project_landing_checks_digest"] = "0" * 64
+            receipt.write_text(json.dumps(saved))
             stale = self.mod.run_checks(args)
             self.assertIn(
                 "project_landing_digest_mismatch",
