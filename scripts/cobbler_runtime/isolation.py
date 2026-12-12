@@ -11,6 +11,7 @@ skipped and required routes block.
 
 from __future__ import annotations
 
+import ctypes
 import errno
 import fnmatch
 import hashlib
@@ -19,10 +20,12 @@ import os
 import secrets
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -2764,13 +2767,102 @@ def _map_path(value: str, original_repo: Path, snapshot: Path) -> str:
         return value
 
 
+class ShortcutChildren:
+    """Track descendants of one command in a dedicated, single-command runner."""
+
+    def __init__(self):
+        self.known = {}
+        if sys.platform == "darwin":
+            from .dispatch_external import _darwin_process_record, _darwin_signal_audit_token
+
+            self.record = _darwin_process_record
+            self.send = _darwin_signal_audit_token
+            self.children = ctypes.CDLL(None, use_errno=True).proc_listchildpids
+        elif sys.platform == "linux":
+            # PR_SET_CHILD_SUBREAPER keeps detached grandchildren waitable even
+            # for probes outside the lane's PID namespace. Only the CLI owns it.
+            if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
+                raise ValidationIssue("shortcut_supervision", "Cannot adopt shortcut descendants")
+
+    def observe(self, leader: int) -> None:
+        if sys.platform != "darwin":
+            return
+        # Follow parentage across setsid and exec. An unreaped leader pins its
+        # PID. For every other parent recheck its lifetime after enumeration.
+        todo = [leader, *self.known]
+        while todo:
+            pid = todo.pop()
+            parent = self.record(pid)
+            if not parent or parent.zombie or (pid != leader and parent.start_identity != self.known[pid]):
+                self.known.pop(pid, None)
+                continue
+            size = self.children(pid, None, 0)
+            ids = (ctypes.c_int * (size + 1))()
+            count = self.children(pid, ids, ctypes.sizeof(ids))
+            if count < 0 or size < 0:
+                raise OSError("cannot enumerate shortcut children")
+            for child in ids[:count]:
+                if child in self.known:
+                    continue
+                info = self.record(child)
+                if not info or info.zombie or info.ppid != pid:
+                    continue
+                current = self.record(pid)
+                if current and current.start_identity == parent.start_identity:
+                    self.known[child] = info.start_identity
+                    todo.append(child)
+
+    def settle(self, proc: subprocess.Popen) -> None:
+        # Signal the group while its leader still pins the group number. A
+        # caller cancellation can coincide with a successful leader exit.
+        try:
+            try:
+                self.observe(proc.pid)
+            finally:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                proc.wait(timeout=5)
+            # Bound cleanup if the kernel cannot finish a signalled process.
+            deadline = time.monotonic() + 5
+            while self.known or sys.platform == "linux":
+                if sys.platform == "linux":
+                    children = Path(f"/proc/self/task/{os.getpid()}/children").read_text().split()
+                    if not children:
+                        return
+                    for pid in map(int, children):
+                        # Only a waitable child stays pinned until we reap it.
+                        if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                            os.kill(pid, signal.SIGKILL)
+                else:
+                    for pid, lifetime in list(self.known.items()):
+                        current = self.record(pid)
+                        if not current or current.zombie or current.start_identity != lifetime:
+                            del self.known[pid]
+                        else:
+                            self.send(current.darwin_audit_token, signal.SIGKILL)
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("shortcut descendants still active")
+                time.sleep(0.01)
+        except (OSError, ValidationIssue, subprocess.TimeoutExpired) as exc:
+            raise ValidationIssue("shortcut_cleanup_unverified", f"Child cleanup unverified: {exc}") from exc
+
+
 @contextmanager
 def isolated_lane(spec: IsolationSpec) -> Iterator[IsolatedLane]:
     lane = create_tracked_snapshot(spec)
+    retain = False
     try:
         yield lane
+    except ValidationIssue as exc:
+        if exc.code == "shortcut_cleanup_unverified":
+            retain = True
+            raise ValidationIssue(exc.code, f"{exc}. Snapshot retained at {lane.root}") from exc
+        raise
     finally:
-        lane.cleanup()
+        if not retain:
+            lane.cleanup()
 
 
 def implement_min_env(

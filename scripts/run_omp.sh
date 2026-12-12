@@ -52,6 +52,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 prompt, repo_root_s, write_mode, model, profile, max_wait_s, script_dir = sys.argv[1:8]
@@ -81,9 +82,13 @@ from cobbler_runtime.review_routes import (
     route_unavailable_directive,
 )
 from cobbler_runtime.subprocess_output import (
-    DIAGNOSTIC_TAIL_BYTES, OutputLimitExceeded, ShortcutCancelled, run_bounded, shortcut_signals,
+    DIAGNOSTIC_TAIL_BYTES, OutputLimitExceeded, ShortcutCancelled, run_bounded, shortcut_signals, shortcut_write,
 )
 from cobbler_runtime.schema import ValidationIssue
+
+
+def diagnostic(message):
+    shortcut_write("stderr", (message + "\n").encode("utf-8", "replace"))
 
 
 def _route_unavailable(status: int, text: str = "") -> None:
@@ -91,7 +96,7 @@ def _route_unavailable(status: int, text: str = "") -> None:
     if status == 0:
         return
     reason = classify_review_route_failure(exit_code=status, text=text) or "provider"
-    print(route_unavailable_directive("omp", reason), file=sys.stderr)
+    diagnostic(route_unavailable_directive("omp", reason))
 
 
 def _route_exit(message: str, reason: str, status: int = 2) -> None:
@@ -179,7 +184,7 @@ try:
         )
     ) as lane:
         for line in context_bundle_report(lane, label="omp"):
-            print(line, file=sys.stderr)
+            diagnostic(line)
         home = lane.home
         # Empty tools dir so omp does not scan host Claude binary trees.
         claude_tools = home / ".claude" / "tools"
@@ -213,6 +218,11 @@ try:
         )
         command = wrap_argv_with_sandbox(argv, lane, mount_proc=False)
 
+        deadline = time.monotonic() + max_wait
+
+        def forward(name, text):
+            shortcut_write(name, text.encode("utf-8"), deadline=deadline, check_cancel=check_cancel)
+
         proc = run_bounded(
             command, cwd=str(lane.snapshot), env=lane.env, text=True,
             timeout=max_wait, check_cancel=check_cancel,
@@ -226,15 +236,15 @@ try:
 
                 decode_omp_jsonl(stdout)
             except Exception as exc:  # noqa: BLE001 — surface decoder as nonzero exit
-                sys.stderr.write(f"omp shortcut transport invalid: {exc}\n")
+                diagnostic(f"omp shortcut transport invalid: {exc}")
                 if stdout:
-                    sys.stdout.write(stdout)
+                    forward("stdout", stdout)
                 _route_unavailable(2, f"transport invalid: {exc}")
                 raise SystemExit(2) from exc
         if stdout:
-            sys.stdout.write(stdout)
+            forward("stdout", stdout)
         if proc.stderr:
-            sys.stderr.write(proc.stderr)
+            forward("stderr", proc.stderr)
         _route_unavailable(proc.returncode, proc.stderr or "")
         raise SystemExit(proc.returncode)
 except ValidationIssue as exc:
@@ -247,12 +257,12 @@ except (ShortcutCancelled, subprocess.TimeoutExpired, OutputLimitExceeded) as ex
         code, reason = 124, f"omp shortcut timed out after {max_wait}s"
     else:
         code, reason = getattr(exc, "code", 125), str(exc)
-    print(reason, file=sys.stderr)
+    diagnostic(reason)
     # Partial JSONL must never reach stdout as an accepted result.
     for data in (exc.output, exc.stderr):
         if data:
-            diagnostic = redact_text(data.decode("utf-8", "replace"), exact_values={credential_value})
-            print(diagnostic.text[-DIAGNOSTIC_TAIL_BYTES:], file=sys.stderr)
+            tail = redact_text(data.decode("utf-8", "replace"), exact_values={credential_value})
+            diagnostic(tail.text[-DIAGNOSTIC_TAIL_BYTES:])
     _route_unavailable(code, reason)
     raise SystemExit(code)
 PY

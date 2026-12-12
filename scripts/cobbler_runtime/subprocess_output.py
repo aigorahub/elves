@@ -13,6 +13,7 @@ import os
 import selectors
 import signal
 import subprocess
+import sys
 import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
@@ -160,10 +161,43 @@ def shortcut_signals() -> Iterator[Callable[[], None]]:
 
     previous = {sig: signal.signal(sig, remember) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
-        yield check
+        try:
+            yield check
+        except SystemExit as exc:
+            if not exc.code:
+                check()
+            raise
+        check()
     finally:
         for sig, handler in previous.items():
             signal.signal(sig, handler)
+
+
+def shortcut_write(name: str, data: bytes, *, check_cancel: Callable[[], None] | None = None,
+                   deadline: float | None = None) -> None:
+    """Keep provider forwarding interruptible. Abort diagnostics are best effort."""
+    fd = getattr(sys, name).fileno()
+    blocking = os.get_blocking(fd)
+    os.set_blocking(fd, False)
+    try:
+        pending = memoryview(data)
+        while pending:
+            if check_cancel:
+                check_cancel()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise subprocess.TimeoutExpired("shortcut output", 0, output=b"", stderr=b"")
+            try:
+                pending = pending[os.write(fd, pending[:CHUNK_BYTES]):]
+            except BlockingIOError:
+                if deadline is None:
+                    break
+                time.sleep(0.01)
+            except BrokenPipeError:
+                if deadline is not None:
+                    raise
+                break
+    finally:
+        os.set_blocking(fd, blocking)
 
 
 def _pipe_chunks(proc: Any, *, deadline: float | None = None,
@@ -182,7 +216,8 @@ def _pipe_chunks(proc: Any, *, deadline: float | None = None,
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 raise subprocess.TimeoutExpired(proc.args, timeout)
-            for key, _ in selector.select(0.2 if remaining is None else min(0.2, remaining)):
+            interval = 0.02 if check_cancel else 0.2
+            for key, _ in selector.select(interval if remaining is None else min(interval, remaining)):
                 try:
                     chunk = os.read(key.fd, CHUNK_BYTES)
                 except BlockingIOError:
@@ -232,46 +267,57 @@ def run_bounded(argv: Sequence[str], *, timeout: float, cwd: str | None = None,
         raise ValueError("timeout must be finite and positive")
     captures = {"stdout": ByteCapture(max_stdout), "stderr": ByteCapture(max_stderr)}
     deadline = time.monotonic() + timeout
+    children = None
     if check_cancel:
+        from .isolation import ShortcutChildren
+
+        children = ShortcutChildren()
         check_cancel()
     proc = subprocess.Popen(list(argv), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             start_new_session=True, bufsize=0)
+    def monitor():
+        children.observe(proc.pid)
+        check_cancel()
+
     try:
-        for name, chunk in _pipe_chunks(proc, deadline=deadline, timeout=timeout,
-                                        check_cancel=check_cancel):
-            captures[name].feed(chunk)
-            if stream:
-                stream(name, chunk)
-            elif captures[name].exceeded:
-                raise OutputLimitExceeded(name, captures[name].limit,
-                                          stdout=captures["stdout"].value(),
-                                          stderr=captures["stderr"].value())
-        # A provider can close both pipes and keep working. Stay interruptible
-        # without reaping the group leader before the last cancellation check.
-        while True:
-            if check_cancel:
-                check_cancel()
-            remaining = max(0.001, deadline - time.monotonic())
-            try:
-                proc.wait(timeout=min(remaining, 0.2) if check_cancel else remaining)
-                break
-            except subprocess.TimeoutExpired:
-                if not check_cancel or time.monotonic() >= deadline:
-                    raise
+        try:
+            for name, chunk in _pipe_chunks(proc, deadline=deadline, timeout=timeout,
+                                            check_cancel=monitor if children else None):
+                captures[name].feed(chunk)
+                if stream:
+                    stream(name, chunk)
+                elif captures[name].exceeded:
+                    raise OutputLimitExceeded(name, captures[name].limit,
+                                              stdout=captures["stdout"].value(),
+                                              stderr=captures["stderr"].value())
+            if children:
+                # A leader may close both pipes, signal the runner, then exit
+                # successfully. Keep its PID pinned through group settlement.
+                while not os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                    monitor()
+                    if time.monotonic() >= deadline:
+                        raise subprocess.TimeoutExpired(proc.args, timeout)
+                    time.sleep(0.01)
+            else:
+                proc.wait(timeout=max(0.001, deadline - time.monotonic()))
+        finally:
+            if children:
+                children.settle(proc)
+        if check_cancel:
+            check_cancel()
         out, err = captures["stdout"].value(), captures["stderr"].value()
         if text:
             out, err = out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
         return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
     except BaseException as exc:
-        # This helper created the process group. Do not signal a caller's group.
-        try:
-            if proc.returncode is None:
+        if not children and proc.returncode is None:
+            try:
                 os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        finally:
-            proc.wait(timeout=5)
+            except ProcessLookupError:
+                pass
+            finally:
+                proc.wait(timeout=5)
         if isinstance(exc, (subprocess.TimeoutExpired, ShortcutCancelled)):
             exc.output = captures["stdout"].value()
             exc.stderr = captures["stderr"].value()
