@@ -145,10 +145,10 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B6-A1] Monitor, stop and launch agree on final report, exit and event precedence. Repeated stop never reopens complete, failed or blocked work or clears an earlier failure. A reconstructed completion drops interruption authority. A new attempt starts with its own provenance.
-- [ ] [B6-A2] After a missing exit record, verified absence of the whole supervised domain permits recorded interruption recovery. A live or unverifiable descendant stays visible and blocks relaunch. Handle slow Mac scans in both callers and retain identity checks and bounded escalation on both platforms.
-- [ ] [B6-A3] A refusal before launch and an interruption after any archive move preserve a retry path. At most one successor launches. A matching archive resumes safely. A conflicting archive stays untouched. Preserve the original start, exact provider session and pushed checkpoint.
-- [ ] [B6-A4] Carry accepted checkpoint evidence only for the same immutable work and checkpoint. Require new proof after a material change. The next clean completion accepts a prior valid acknowledgement without repeating the action.
+- [x] [B6-A1] Monitor, stop and launch agree on final report, exit and event precedence. Repeated stop never reopens complete, failed or blocked work or clears an earlier failure. A reconstructed completion drops interruption authority. A new attempt starts with its own provenance.
+- [x] [B6-A2] After a missing exit record, verified absence of the whole supervised domain permits recorded interruption recovery. A live or unverifiable descendant stays visible and blocks relaunch. Handle slow Mac scans in both callers and retain identity checks and bounded escalation on both platforms.
+- [x] [B6-A3] A refusal before launch and an interruption after any archive move preserve a retry path. At most one successor launches. A matching archive resumes safely. A conflicting archive stays untouched. Preserve the original start, exact provider session and pushed checkpoint.
+- [x] [B6-A4] Carry accepted checkpoint evidence only for the same immutable work and checkpoint. Require new proof after a material change. The next clean completion accepts a prior valid acknowledgement without repeating the action.
 
 ### Batch 7 [B7]: The watchdog can inspect recovery without changing the run.
 
