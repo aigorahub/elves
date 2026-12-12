@@ -3571,7 +3571,7 @@ class RemoteApiRunnerTests(unittest.TestCase):
                     "    if action == 'finished': return io.BytesIO(b'{\"status\":\"finished\"}')\n"
                     "    if req.method == 'GET': os.kill(os.getpid(), signal.SIGTERM)\n"
                     "    if action == 'lost_cancel': raise TimeoutError()\n"
-                    "    return io.BytesIO(b'{}')\n"
+                    "    return io.BytesIO(b'{\"detail\":\"Session terminated successfully\"}')\n"
                     "urllib.request.urlopen = respond\n"
                 )
                 env = {"PYTHONPATH": tmp, "DEVIN_API_KEY": "fixture-key",
@@ -3597,7 +3597,7 @@ class RemoteApiRunnerTests(unittest.TestCase):
                 else:
                     self.assertEqual(saved["session_id"], "known-1")
                     self.assertEqual(calls[1:], ["GET /sessions/known-1",
-                                                "POST /sessions/known-1/terminate"])
+                                                "DELETE /sessions/known-1"])
                     self.assertEqual(saved["state"], "cancel_unknown" if action == "lost_cancel"
                                      else "cancel_requested")
 
