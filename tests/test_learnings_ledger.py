@@ -375,6 +375,16 @@ MID_SECTION = """# Project Learnings
 
 
 class LedgerEntryBoundaryTests(unittest.TestCase):
+    def test_undo_keeps_nested_fences_and_precedes_standalone_examples(self):
+        for action in ("update", "retire"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                original = "## Rules\n- [L1] first\n~~~\nexample\n~~~\n- [L2] second\n"
+                path = _write(Path(tmp), original)
+                ll.apply_edits(path, [{"action": action, "id": "L1", "reason": "r",
+                                       "text": "new\n~~~sh\necho ok\n~~~\nproof"}])
+                ll.rollback_last(path)
+                self.assertEqual(path.read_text(), original)
+
     def test_update_and_retire_move_whole_entry_and_restore_original_bytes(self) -> None:
         entry = "- [L1] first\r\n  more\n\r\n\tlast detail"
         prefix = "# Notes\r\n## Rules\r\n"
@@ -484,6 +494,21 @@ class LedgerRecoveryTests(unittest.TestCase):
             self.assertEqual(ll.history_path(path).read_bytes(), history)
             ll.rollback_last(path, run_id="B")
             self.assertEqual(path.read_text(), "## Rules\n- [L1] start\n")
+
+    def test_alternate_spelling_cannot_overwrite_an_interrupted_create(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notes.md"
+            path.write_text("## Rules\n")
+            alternate = path.with_name("Notes.md")
+            if not alternate.exists():
+                self.skipTest("Requires a case-insensitive filesystem")
+            edits = [{"action": "create", "category": "Rules", "text": "one", "evidence": "a"}]
+            self.interrupt_after_replace(path, lambda: ll.apply_edits(path, edits, run_id="A"))
+            ll.apply_edits(alternate, [dict(edits[0], text="two")], run_id="B")
+            self.assertEqual(ll.apply_edits(path, edits, run_id="A")["ids"], ["L1"])
+            self.assertEqual(ll.validate_file(path)["history_records"], 2)
+            ll.rollback_last(alternate)
+            self.assertNotIn("[L2]", path.read_text())
 
     def test_digest_cannot_consume_interrupted_create_result(self):
         with tempfile.TemporaryDirectory() as tmp:

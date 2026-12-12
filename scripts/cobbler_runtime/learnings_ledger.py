@@ -96,7 +96,22 @@ def _lock_path(path: Path) -> Path:
     return path.with_name(f".{path.stem}.md.lock")
 
 
-def _fenced_lines(lines: list[str]) -> set[int]:
+def _document_path(path: Path) -> Path:
+    # An alias on a case-insensitive volume shares the journal and lock.
+    # Use the directory entry name for both history rows and pending files.
+    if not path.is_file():
+        return path
+    names = os.listdir(path.parent)
+    if path.name in names:
+        return path
+    for name in names:
+        candidate = path.with_name(name)
+        if not candidate.is_symlink() and candidate.is_file() and candidate.samefile(path):
+            return candidate
+    raise LedgerError("learnings_unreadable", f"Cannot identify {path}")
+
+
+def _fenced_lines(lines: list[str], *, include_openers: bool = True) -> set[int]:
     """Markdown examples are opaque to every ledger scanner."""
     fenced = set()
     close = None
@@ -113,7 +128,8 @@ def _fenced_lines(lines: list[str]) -> set[int]:
             if marker[0] == "`" and "`" in info:
                 continue
             close = re.compile(r" {0,3}" + marker[0] + "{%d,}" % len(marker) + r"[ \t]*")
-            fenced.add(index)
+            if include_openers:
+                fenced.add(index)
     return fenced
 
 
@@ -162,12 +178,12 @@ def _newline(lines: list[str]) -> str:
     return next((end for line in lines if (end := _ending(line))), "\n")
 
 
-def _entry_end(lines: list[str], start: int, fenced: set[int]) -> int:
+def _entry_end(lines: list[str], start: int) -> int:
     # Blank lines belong to a bullet only between its indented paragraphs.
     end = start + 1
     for index in range(end, len(lines)):
-        if index in fenced:
-            break
+        # A fenced block indented by the writer belongs to the entry.
+        # An unindented opening fence starts independent Markdown.
         line = lines[index]
         if not line.strip():
             continue
@@ -217,7 +233,7 @@ def parse_text(text: str) -> ParsedDoc:
                     f"duplicate learning id L{entry_id} at lines "
                     f"{entries[entry_id].line_index + 1} and {index + 1}",
                 )
-            end = _entry_end(lines, index, fenced)
+            end = _entry_end(lines, index)
             entries[entry_id] = Entry(
                 entry_id=entry_id,
                 line_index=index,
@@ -439,10 +455,13 @@ def _recover(path: Path, request: str | None = None) -> dict[str, Any] | None:
     # finish the first writer's rows before it can advance the history.
     suffix = ".pending.json"
     for pending in path.parent.iterdir():
-        if pending.name.startswith("." + path.stem) and pending.name.endswith(suffix):
+        if pending.name.startswith(".") and pending.name.endswith(suffix):
             name = pending.name[1:-len(suffix)]
-            if name and Path(name).stem == path.stem:
-                _finish_pending(path.with_name(name))
+            if name and name not in (".", ".."):
+                owner = path.with_name(name)
+                lock = _lock_path(owner)
+                if lock.is_file() and lock.samefile(_lock_path(path)):
+                    _finish_pending(owner)
 
     saved = _results_path(path)
     if request is None or not saved.exists():
@@ -667,6 +686,7 @@ def apply_edits(
 
     if not edits:
         raise LedgerError("learnings_edit_invalid", "no edits supplied")
+    path = _document_path(path)
     lock = _lock_path(path)
     lock.parent.mkdir(parents=True, exist_ok=True)
     with open(lock, "a", encoding="utf-8") as lock_handle:
@@ -849,6 +869,7 @@ def _rollback_target(path: Path) -> dict[str, Any]:
 def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
     """Invert the most recent non-rollback history row, with provenance."""
 
+    path = _document_path(path)
     lock = _lock_path(path)
     with open(lock, "a", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
@@ -889,8 +910,8 @@ def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
                     if candidate is not None:
                         # A new digest can shift the coordinate into a freehand
                         # paragraph or a code example in the same section.
-                        fenced = _fenced_lines(lines)
-                        if candidate in fenced or _entry_end(lines, candidate - 1, fenced) > candidate:
+                        inside = _fenced_lines(lines, include_openers=False)
+                        if candidate in inside or _entry_end(lines, candidate - 1) > candidate:
                             candidate = None
                     insert_at = candidate
                 if insert_at is None:
@@ -931,6 +952,7 @@ def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
 
 
 def regenerate_digest_file(path: Path) -> dict[str, Any]:
+    path = _document_path(path)
     lock = _lock_path(path)
     with open(lock, "a", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
@@ -949,6 +971,7 @@ def regenerate_digest_file(path: Path) -> dict[str, Any]:
 def migrate_file(path: Path) -> dict[str, Any]:
     """Assign ids to freehand dated bullets under active category headings."""
 
+    path = _document_path(path)
     lock = _lock_path(path)
     with open(lock, "a", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
