@@ -178,8 +178,8 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B8-A1] Serialize parent and supervisor writes. Missing Git identity, spawn refusal, cancellation, identity timeout and a crash before child publication lead to a recoverable state. After a proved pre-spawn failure a corrected new run proceeds.
-- [ ] [B8-A2] Persist observed terminal failure. Provide bounded follow, operator stop and a documented liveness policy. An orphan or uncertain identity blocks another writer until reconciled. A live child cannot disappear from status when the supervisor exits.
+- [x] [B8-A1] Serialize parent and supervisor writes. Missing Git identity, spawn refusal, cancellation, identity timeout and a crash before child publication lead to a recoverable state. After a proved pre-spawn failure a corrected new run proceeds.
+- [x] [B8-A2] Persist observed terminal failure. Provide bounded follow, operator stop and a documented liveness policy. An orphan or uncertain identity blocks another writer until reconciled. A live child cannot disappear from status when the supervisor exits.
 
 ### Batch 9 [B9]: Routing distinguishes recovery, confidence and failure.
 
