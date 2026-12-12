@@ -75,12 +75,12 @@ class TeamTests(unittest.TestCase):
                 "native_session_id": "proposer", "execution_id": "first"}]}))
             result, code = team_command(root, state, "discussion-resolve", "--discussion-id", "d",
                                         data={"outcome": "cancelled", "evidence": "checked stopped sessions",
-                                              "contributors": [dict(HELPER, session_id="critic")]})
+                                              "contributors": [dict(HELPER, session_id="critic", execution_id="second")]})
             self.assertEqual(code, 0, result)
             self.assertEqual(runs["d"]["state"], "cancelled")
             saved = json.loads((root / "session.json").read_text())
             for candidate in (dict(DRIVER, session_id="proposer"), dict(HELPER, session_id="critic"),
-                              dict(REVIEWER, execution_id="first")):
+                              dict(REVIEWER, execution_id="first"), dict(REVIEWER, execution_id="second")):
                 with self.subTest(candidate=candidate), self.assertRaises(ValidationIssue):
                     reviewer_check(saved, candidate)
             self.assertTrue(reviewer_check(saved, REVIEWER)["independent"])
@@ -297,6 +297,114 @@ class CallbackTests(unittest.TestCase):
         self.msg = {'message_id':'m1', 'run_id':'r1', 'task_id':'t1', 'recipient':'driver', 'kind':'progress', 'body':{'text':'ready'}}
 
     def tearDown(self): self.tmp.cleanup()
+
+    def local_mailbox(self):
+        root = self.root.resolve()
+        state = dict(session(), worktree_path=str(root), run_id="r1")
+        self.config["timeout_seconds"] = 10
+        mailbox = Path(self.config["state_dir"])
+        mailbox.mkdir()
+        Path(self.config["actor_credential"]).write_text(json.dumps({"actor": dict(DRIVER, role="driver")}))
+        Path(self.config["executable"]).write_text("""import json, sys
+from pathlib import Path
+args = sys.argv
+root = Path(args[2])
+action = args[3]
+with (root / "calls").open("a") as log:
+    print(action, file=log)
+def arg(name):
+    return args[args.index("--" + name) + 1]
+if action == "capabilities":
+    reply = {"protocol": 1, "delivery": "checkpoint", "automatic_wake": False}
+elif action == "receive":
+    messages = []
+    for path in root.glob("*.queued"):
+        messages.append(dict(json.loads(path.read_bytes()), receipt="claim", status="claimed"))
+        path.rename(path.with_suffix(".claimed"))
+    reply = {"messages": messages, "unresolved": []}
+elif action == "post":
+    raw = Path(arg("input")).read_bytes()
+    mid = json.loads(raw)["message_id"]
+    old = next(root.glob(mid + ".*"), None)
+    if old:
+        assert old.read_bytes() == raw
+    else:
+        (root / (mid + ".queued")).write_bytes(raw)
+    reply = {"message_id": mid, "status": old.suffix[1:] if old else "queued"}
+elif action in ("ack", "reconcile"):
+    mid = arg("message-id")
+    if action == "ack" and mid == "expired-ack":
+        print(json.dumps({"error": "expired"}))
+        sys.exit(1)
+    if action == "reconcile":
+        assert arg("outcome") == "consumed"
+    (root / (mid + ".claimed")).rename(root / (mid + ".consumed"))
+    reply = {"message_id": mid, "status": "consumed"}
+else:
+    raise AssertionError(action)
+print(json.dumps(reply))
+""")
+        env = patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.assertEqual(team_command(root, state, "configure-callback", data=self.config)[1], 0)
+        helper = root / "helper.json"
+        helper.write_text(json.dumps({"actor": dict(HELPER, role="helper")}))
+        sender = CallbackAdapter(dict(self.config, actor_credential=str(helper)), root / "sender")
+        return root, state, sender, callback_for(state, root), mailbox
+
+    def test_explicit_retry_observes_consumption_and_later_expiry(self):
+        _, _, sender, driver, mailbox = self.local_mailbox()
+        self.assertEqual(sender.post(self.msg)["status"], "queued")
+        driver.checkpoint("before-review")
+        driver.consume("m1", {"recorded": True})
+        with self.subTest(result="consumed"):
+            self.assertEqual(sender.retry("m1")["status"], "consumed")
+        sender.post(dict(self.msg, message_id="m2"))
+        (mailbox / "m2.queued").rename(mailbox / "m2.expired")
+        with self.assertRaises(ValidationIssue):
+            sender.retry("m2")
+        self.assertEqual(sender.status()["outbox"][-1]["status"], "expired")
+
+    def test_driver_credential_cannot_acknowledge_through_team_report(self):
+        root, state, sender, driver, mailbox = self.local_mailbox()
+        sender.post(self.msg)
+        driver.checkpoint("before-review")
+        state["team_parked"] = True
+        config, decision = root / "config.json", root / "decision.json"
+        config.write_text(json.dumps(self.config))
+        decision.write_text('{"decision": "done"}')
+        calls = (mailbox / "calls").read_bytes()
+        script = Path(__file__).resolve().parents[1] / "scripts/cobbler_agents.py"
+        for action in (["checkpoint", "--checkpoint", "before-review"],
+                       ["reconcile", "--message-id", "m1", "--outcome", "consumed"],
+                       ["consume", "--message-id", "m1", "--input", str(decision)]):
+            with self.subTest(action=action[0]):
+                result = subprocess.run([sys.executable, str(script), "team-report", *action,
+                                         "--config", str(config), "--runtime", str(driver.path.parent)],
+                                        cwd=root, capture_output=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"team_helper_credential", result.stdout)
+        self.assertEqual((mailbox / "calls").read_bytes(), calls)
+        self.assertEqual(driver.status()["inbox"][0]["status"], "received")
+
+    def test_reconcile_consumed_settles_received_and_decided_inbox(self):
+        root, state, sender, driver, mailbox = self.local_mailbox()
+        for mid in ("m1", "expired-ack"):
+            sender.post(dict(self.msg, message_id=mid))
+        driver.checkpoint("before-review")
+        with self.assertRaises(ValidationIssue):
+            driver.consume("expired-ack", {"decision": "done"})
+        for mid in ("m1", "expired-ack"):
+            result, code = team_command(root, state, "reconcile", "--message-id", mid,
+                                        "--outcome", "consumed")
+            self.assertEqual(code, 0, result)
+        recovered = callback_for(state, root)
+        with self.subTest(state="received"):
+            self.assertEqual(recovered.checkpoint("before-readiness")["messages"], [])
+        with self.subTest(state="decided"):
+            self.assertEqual({r["status"] for r in recovered.status()["inbox"]}, {"consumed"})
+        self.assertEqual((mailbox / "calls").read_text().splitlines().count("ack"), 1)
 
     def test_ambiguous_send_persists_id_and_retry_uses_same_content(self):
         sent = []
