@@ -34,7 +34,7 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, sys.argv[2])
-from cobbler_runtime.storage import atomic_write_json, directory_lock, read_json, repo_regular_file_exists
+from cobbler_runtime.storage import StorageError, atomic_write_json, directory_lock, read_json, repo_regular_file_exists
 
 task = sys.argv[1]
 base = os.environ.get("DEVIN_API_BASE", "https://api.devin.ai/v1").rstrip("/")
@@ -51,9 +51,10 @@ if max_wait < 0 or not math.isfinite(interval) or interval < 0.1:
 
 def git_value(*args):
     result = subprocess.run(
-        ["git", *args], text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False
+        ["git", *args], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False
     )
-    return result.stdout.strip() if result.returncode == 0 else ""
+    # The final LF is Git's delimiter. Spaces and preceding newlines belong to the path.
+    return os.fsdecode(result.stdout.removesuffix(b"\n")) if result.returncode == 0 else ""
 
 
 def provider_safe_remote(value):
@@ -152,8 +153,6 @@ def request(method, path, payload=None, *, timeout=60.0):
                     raise SystemExit(
                         f"Devin API response exceeds {MAX_RESPONSE_BYTES} bytes."
                     )
-                if not body_bytes and path.endswith("/terminate"):
-                    return {}
                 return json.loads(body_bytes.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         remaining = call_deadline - time.monotonic()
@@ -196,9 +195,10 @@ def interrupt(signum, _frame):
 def cancel_known():
     record("cancel_pending")
     try:
-        # The stop is a separate bounded operation. Never substitute deletion.
-        reply = request("POST", session_path() + "/terminate", timeout=10)
-        if (not isinstance(reply, dict) or reply.get("error") or reply.get("success") is False
+        # Devin v1 uses DELETE on the exact session to request termination.
+        reply = request("DELETE", session_path(), timeout=10)
+        if (not isinstance(reply, dict) or not isinstance(reply.get("detail"), str)
+                or reply.get("error") or reply.get("success") is False
                 or reply.get("session_id", session_id) != session_id):
             raise ValueError("unconfirmed termination")
     except (Exception, SystemExit):
@@ -214,22 +214,34 @@ def session_path():
 
 
 deadline = None if max_wait == 0 else time.monotonic() + max_wait
-with directory_lock(receipt.parent, name=digest + ".lock", repo_root=root):
-    if repo_regular_file_exists(root, receipt):
-        saved = read_json(receipt, repo_root=root)
-        raise SystemExit(f"Devin request already recorded ({saved.get('state')}). Reconcile {receipt} before retry.")
-    record("creating")
+try:
+    with directory_lock(receipt.parent, name=digest + ".lock", repo_root=root,
+                        timeout=60.0 if deadline is None else deadline - time.monotonic()):
+        if repo_regular_file_exists(root, receipt):
+            saved = read_json(receipt, repo_root=root)
+            if saved.get("state") != "not_submitted":
+                raise SystemExit(f"Devin request already recorded ({saved.get('state')}). Reconcile {receipt} before retry.")
+        if deadline is not None and time.monotonic() >= deadline:
+            raise SystemExit(124)
+        record("creating")
+except StorageError as exc:
+    if exc.code != "lock_timeout":
+        raise
+    print("Timed out before submitting the Devin request.", file=sys.stderr)
+    raise SystemExit(124)
+submitted = False
 print(f"Devin reconciliation record: {receipt}", file=sys.stderr, flush=True)
 for sig in (signal.SIGINT, signal.SIGTERM):
     signal.signal(sig, interrupt)
 
 
 def run():
-    global session_id, terminal
+    global session_id, terminal, submitted
     # Storage contention must also consume the request budget.
     create_timeout = 60.0 if deadline is None else min(60.0, deadline - time.monotonic())
     if create_timeout <= 0:
         raise TimeoutError
+    submitted = True
     created = request(
         "POST",
         "/sessions",
@@ -273,7 +285,7 @@ def run():
             raise SystemExit("Devin session ID mismatch. Reconcile the recorded ID.")
         status = str(detail.get("status_enum") or detail.get("status") or "unknown").lower()
         if status in {"finished", "blocked", "expired", "error", "failed"}:
-            terminal = True
+            terminal = status
             record(status)
             output = detail.get("structured_output")
             if output is not None:
@@ -299,14 +311,19 @@ def run():
 try:
     run()
 except Cancelled as exc:
-    if session_id and not terminal:
+    if terminal:
+        # A signal may have interrupted the atomic replacement of a known result.
+        record(terminal)
+    elif session_id:
         cancel_known()
     raise SystemExit(128 + exc.args[0])
 except TimeoutError:
     print(f"Devin session creation timed out after {max_wait}s.", file=sys.stderr)
     raise SystemExit(124)
 finally:
-    if session_id is None:
+    if not submitted:
+        record("not_submitted")
+    elif session_id is None:
         record("create_unknown")
         print(f"Devin creation unconfirmed. Reconcile {receipt} before retry.", file=sys.stderr)
 PY

@@ -43,7 +43,8 @@ keep the task ID and resume the same roster manifest after interruption.
 
 The Devin runner reserves `.elves/runtime/devin/<request digest>.json` before
 creation. Keep this receipt. SIGINT or SIGTERM with a known, active ID sends
-one bounded `POST /sessions/{id}/terminate` request. `cancel_requested` records
+one bounded [Devin v1 termination request](https://docs.devin.ai/api-reference/v1/sessions/terminate-a-session)
+with `DELETE /sessions/{id}`. `cancel_requested` records
 the request only. A lost reply leaves `cancel_pending` or `cancel_unknown`.
 A poll timeout retains the ID for follow-up. `creating` or `create_unknown`
 can mean the provider received the request without returning an ID. In each
