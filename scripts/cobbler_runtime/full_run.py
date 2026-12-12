@@ -3899,13 +3899,20 @@ def _check_checkpoint_capacity(checkpoints, adapter: str, session_id: str, branc
         )
     # Every checkpoint repeats the exact branch and session. Count their
     # JSON bytes, including escapes and the newline, before publishing state.
-    envelope = {"timestamp": _utc_now(), "session_id": session_id, "branch": branch,
-                "head": "0" * 40, "batch": 1, "type": "high_risk_checkpoint",
-                "summary": "", "checkpoint_id": ""}
-    row = len(json.dumps(envelope, separators=(",", ":"))) + 1
+    def row_bytes(kind, summary, **fields):
+        event = {"timestamp": _utc_now(), "session_id": session_id, "branch": branch,
+                 "head": "0" * 40, "batch": 0, "type": kind, "summary": summary, **fields}
+        return len(json.dumps(event, separators=(",", ":"))) + 1
+
+    row = row_bytes("high_risk_checkpoint", "", checkpoint_id="")
     sizes = [row + len(json.dumps(key)) - 2 for key in checkpoints]
-    if (max(sizes, default=0) > MAX_EVENT_LINE_BYTES
-            or sum(sizes) + (2 + discovery) * MAX_EVENT_LINE_BYTES > MAX_EVENT_FILE_BYTES):
+    sizes.append(row_bytes("run_started", "Full-run supervisor prepared"))
+    sizes.append(row_bytes("heartbeat", "Worker launch staged in background supervisor"))
+    if discovery:
+        sizes.append(row_bytes("devin_capture_failed", ""))
+        sizes.append(row_bytes("devin_session_captured", "Devin session captured via ATIF cross-check",
+                               provider_session_id="", candidate_count=1))
+    if max(sizes) > MAX_EVENT_LINE_BYTES or sum(sizes) > MAX_EVENT_FILE_BYTES:
         raise ValidationIssue("full_run_high_risk_checkpoints_invalid",
                               "Required checkpoint records exceed the event byte budget")
 
@@ -4317,14 +4324,19 @@ def _append_event(
     )
     if errors:
         raise ValidationIssue("full_run_event_invalid", "; ".join(errors))
-    # Only one preparation and the first discovery failure
-    # belong to this attempt. A restart without launch keeps the same log.
-    if event["type"] in {"run_started", "devin_capture_failed"}:
+    # The event can survive a crash before the matching state update.
+    # Repeated observation must not consume another checkpoint slot.
+    if event["type"] in {"run_started", "devin_capture_failed", "devin_session_captured"}:
         prior, _ = _read_events(
             events_path, expected_session_id=event["session_id"], expected_branch=event["branch"],
             repo_root=repo_root, allow_partial_final=True,
         )
-        if any(item.get("type") == event["type"] for item in prior):
+        for item in prior:
+            if item.get("type") != event["type"]:
+                continue
+            if (event["type"] == "devin_session_captured"
+                    and item.get("provider_session_id") != event.get("provider_session_id")):
+                raise ValidationIssue("full_run_event_invalid", "Conflicting Devin session receipt")
             return
     payload = json.dumps(dict(event), separators=(",", ":")) + "\n"
     with open_repo_text(repo_root, events_path, mode="a") as handle:

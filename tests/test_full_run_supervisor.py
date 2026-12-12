@@ -6799,6 +6799,17 @@ class FullRunLifecycleTests(unittest.TestCase):
                 state = load_state(self.repo, session)
                 self.assertEqual(len(state.planned_high_risk_checkpoints), count)
 
+    def test_compact_startup_records_allow_a_full_checkpoint_plan(self):
+        branch = "/".join(["a" * 135] * 2)
+        subprocess.run(["git", "branch", "-m", branch], cwd=self.repo, check=True)
+        self.packet.write_text("# packet\n\n" + "".join(
+            f"- High-risk checkpoint: c{n}\n" for n in range(1998)))
+        prepared = prepare_full_run(
+            self.repo, session_id="session1", branch=branch, start_head=self.start_head,
+            worktree=self.repo, packet_path=self.packet, adapter="fixture", fixture_script=self.worker,
+        )
+        self.assertEqual(len(prepared["state"]["planned_high_risk_checkpoints"]), 1998)
+
     def test_long_branch_cannot_fit_all_checkpoint_rows(self):
         branch = "/".join(["a" * 180] * 3)
         subprocess.run(["git", "branch", "-m", branch], cwd=self.repo, check=True)
@@ -9879,9 +9890,11 @@ class FullRunLifecycleTests(unittest.TestCase):
                      type="devin_capture_failed", summary="No listing")
         for _ in range(3):
             full_run_module._append_event(log, event, repo_root=self.repo)
-        full_run_module._append_event(
-            log, dict(event, type="devin_session_captured", summary="Found session",
-                      provider_session_id="devin-sess-123", candidate_count=1), repo_root=self.repo)
+        # A restart can rediscover the session after append but before save.
+        for _ in range(2):
+            full_run_module._append_event(
+                log, dict(event, type="devin_session_captured", summary="Found session",
+                          provider_session_id="devin-sess-123", candidate_count=1), repo_root=self.repo)
         self.assertEqual([json.loads(line)["type"] for line in log.read_bytes().splitlines()],
                          ["devin_capture_failed", "devin_session_captured"])
 
