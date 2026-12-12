@@ -162,9 +162,9 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B7-A1] Inspection leaves all worker files unchanged. Report a resumable run only with valid interruption evidence. Explicit automatic resume uses the stored route, identity, packet and current descendant tip. Live, terminal and ambiguous runs cannot relaunch.
-- [ ] [B7-A2] Installed bundles include every timer target. Two sessions have independent configuration, claims, logs and removal. Preserve existing unambiguous configs. Handle spaces and reserved characters in arguments and paths. Status diagnoses moved tools and reports the latest fire after log rotation.
-- [ ] [B7-A3] Document the tested recovery path. Report meaningful outcomes through the configured notification route once. Overlapping timer fires produce at most one launch. No helper activates an OS timer.
+- [x] [B7-A1] Inspection leaves all worker files unchanged. Report a resumable run only with valid interruption evidence. Explicit automatic resume uses the stored route, identity, packet and current descendant tip. Live, terminal and ambiguous runs cannot relaunch.
+- [x] [B7-A2] Installed bundles include every timer target. Two sessions have independent configuration, claims, logs and removal. Preserve existing unambiguous configs. Handle spaces and reserved characters in arguments and paths. Status diagnoses moved tools and reports the latest fire after log rotation.
+- [x] [B7-A3] Document the tested recovery path. Report meaningful outcomes through the configured notification route once. Overlapping timer fires produce at most one launch. No helper activates an OS timer.
 
 ### Batch 8 [B8]: Native workers publish a final result after startup and stop failures.
 
