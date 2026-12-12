@@ -440,6 +440,12 @@ On this legacy bounded path only, `implement gate` may read the done report when
 completion fallback: primary full-run readiness requires the validated `status: complete` report
 described above. Host still owns protected refs, merge, and final readiness.
 
+The legacy gate updates `last_batch` only when the tests pass and the report
+proves completion at the tested tip. The first launch can supply an initial
+batch hint. A late gate or a concurrent resume preserves later progress for
+the same session. Gates and resumes read the latest state under the same
+lock after their tests or probes finish.
+
 ## What Grok may do (when selected as implementer / Mode A1)
 
 - Edit owned product surfaces only

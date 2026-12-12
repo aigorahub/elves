@@ -494,6 +494,19 @@ class PublicApiSnapshotRegressionTests(unittest.TestCase):
             reasons = result["diff"]["change_reasons"]["cli:cobbler_agents worker refresh"]
             self.assertTrue(any("positional" in reason for reason in reasons), reasons)
 
+    def test_parent_positional_cannot_cross_a_subcommand(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self._write_cli(root)
+            repo = '    worker.add_argument("repo")\n'
+            sub = '    actions = worker.add_subparsers(dest="worker_action", required=True)\n'
+            self._replace_cli(root, sub, repo + sub)
+            self._commit_baseline(root)
+            self._replace_cli(root, repo + sub, sub + repo)
+            result = compatibility_gate(root, required=True, base_ref="origin/main")
+            self.assertFalse(result["ok"], result)
+            self.assertIn("cli:cobbler_agents worker", result["breaking"])
+
     def test_changed_positional_default_is_breaking(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

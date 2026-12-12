@@ -829,10 +829,14 @@ _CLI_INSPECTOR = textwrap.dedent(
 
     def walk(current, path_parts):
         subcommands = []
+        subcommand_position = None
         arguments = []
         child_parsers = []
         for action in current._actions:
             if isinstance(action, argparse._SubParsersAction):
+                # The selector consumes an argv token at this position, even
+                # though its choices are captured as separate child contracts.
+                subcommand_position = sum(not arg["flags"] for arg in arguments)
                 subcommands.extend(sorted(action.choices))
                 child_parsers.extend(sorted(action.choices.items()))
             else:
@@ -882,6 +886,7 @@ _CLI_INSPECTOR = textwrap.dedent(
                     ),
                     "path": path_parts,
                     "root": not path_parts,
+                    "subcommand_position": subcommand_position,
                     "subcommands": sorted(set(subcommands)),
             }
         )
@@ -1881,6 +1886,9 @@ def _cli_break_reasons(baseline_signature: str, current_signature: str) -> list[
 
     old_positions = [arg.get("dest") for arg in baseline_arguments if not arg.get("flags")]
     new_positions = [arg.get("dest") for arg in current_arguments if not arg.get("flags")]
+    if (baseline_subcommands and "subcommand_position" in baseline
+            and baseline["subcommand_position"] != current.get("subcommand_position")):
+        reasons.append("subcommand position changed relative to positional arguments")
     if new_positions[:len(old_positions)] != old_positions:
         reasons.append("positional argument order changed")
 

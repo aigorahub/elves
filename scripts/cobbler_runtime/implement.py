@@ -30,6 +30,7 @@ from .schema import AMBIGUOUS_SESSION_TOKENS, ValidationIssue
 from .storage import (
     StorageError,
     atomic_write_json,
+    directory_lock,
     ensure_private_dir as ensure_storage_dir,
     list_repo_store_files,
     read_json,
@@ -255,12 +256,31 @@ def load_state(repo_root: Path) -> ImplementState | None:
         ) from exc
 
 
-def save_state(repo_root: Path, state: ImplementState) -> Path:
-    ensure_implement_dirs(repo_root)
+@contextmanager
+def _locked_state(repo_root: Path) -> Iterator[ImplementState | None]:
+    root = ensure_implement_dirs(repo_root)
+    try:
+        with directory_lock(root, name="state.lock", repo_root=Path(repo_root)):
+            yield load_state(repo_root)
+    except StorageError as exc:
+        raise _storage_issue(exc, path=state_path(repo_root), operation="lock") from exc
+
+
+def _write_state(repo_root: Path, state: ImplementState) -> Path:
     path = state_path(repo_root)
     state.updated_at = _utc_now()
     _write_private_json(repo_root, path, state.to_dict())
     return path
+
+
+def save_state(repo_root: Path, state: ImplementState) -> Path:
+    # Preparation and launch can span a capability probe. Only a gate may
+    # advance existing progress. A newly reported provider ID keeps its history.
+    with _locked_state(repo_root) as current:
+        if current and current.session_id in (None, state.session_id):
+            if current.last_batch is not None:
+                state.last_batch = current.last_batch
+        return _write_state(repo_root, state)
 
 
 def _reject_legacy_omp(adapter: str) -> None:
@@ -1555,12 +1575,12 @@ def run_gate(
     """Run tests, record tip + counts under gates/batch-N.json. Non-zero on fail."""
     batch = _require_nonnegative_batch(batch)
     ensure_implement_dirs(repo_root)
+    prepared = load_state(repo_root)
     if cwd:
         work_cwd = Path(cwd).expanduser().resolve()
     else:
         # The gate must test the checkout `implement prepare` recorded, because
         # the worker commits there and not in the repository root.
-        prepared = load_state(repo_root)
         work_cwd = (
             Path(prepared.worktree).resolve()
             if prepared is not None and prepared.worktree
@@ -1728,11 +1748,14 @@ def run_gate(
             ).text,
         ) from exc
 
-    state = load_state(repo_root)
-    if (state is not None and tests_ok and report_complete
-            and (state.last_batch is None or batch > state.last_batch)):
-        state.last_batch = batch
-        save_state(repo_root, state)
+    # Do not hold the lock across tests or credit a replacement session.
+    if prepared is not None and tests_ok and report_complete:
+        with _locked_state(repo_root) as state:
+            if (state is not None and state.session_id == prepared.session_id
+                    and state.worktree == prepared.worktree
+                    and (state.last_batch is None or batch > state.last_batch)):
+                state.last_batch = batch
+                _write_state(repo_root, state)
 
     return record
 

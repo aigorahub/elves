@@ -739,6 +739,56 @@ class VerifyRepoUnitTests(unittest.TestCase):
             self.assertFalse(ok, message)
             self.assertIn(extra[-1], message)
 
+    def test_local_change_without_base_and_mixed_discovery_execute_selected_modules_once(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            tests = root / "tests"
+            tests.mkdir()
+            (tests / "__init__.py").touch()
+            for name in ("merge_evidence", "dispatch_isolation", "storage_isolation_git",
+                         "cobbler_agents_dispatch", "full_run_supervisor", "faster_goal_runs_policy",
+                         "joyful_runs_contract", "architecture_evidence", "verify_repo"):
+                (tests / f"test_{name}.py").write_text(
+                    "import unittest\nfrom pathlib import Path\nclass Selected(unittest.TestCase):\n"
+                    "    def test_run(self):\n"
+                    "        with open('ran', 'a') as log: print(__name__, file=log)\n"
+                    "        if __name__ == 'tests.test_merge_evidence' and not Path('mixed').exists():\n"
+                    "            self.fail('selected failure')\n"
+                )
+            runtime = root / "scripts/cobbler_runtime"
+            runtime.mkdir(parents=True)
+            for name in ("merge_evidence", "isolation"):
+                (runtime / f"{name}.py").touch()
+
+            def git(*args):
+                subprocess.run(["git", *args], cwd=root, check=True)
+
+            git("init", "-q", "-b", "trunk")
+            git("add", ".")
+            git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+            (runtime / "merge_evidence.py").write_text("changed = True\n")
+            with (
+                mock.patch.object(self.verify, "compile_scripts", return_value=(True, "ok")),
+                mock.patch.object(self.verify, "check_installed_smokes", return_value=(True, "ok")),
+                mock.patch.object(self.verify, "check_secret_patterns", return_value=(True, "ok")),
+            ):
+                with self.subTest(base="missing"):
+                    ok, message = self.verify.check_evidence_review_plan(root, execute_focused=True)
+                    self.assertFalse(ok, message)
+                    self.assertIn("selected failure", message)
+                    self.assertEqual((root / "ran").read_text().splitlines().count("tests.test_merge_evidence"), 1)
+                git("branch", "main")
+                (runtime / "isolation.py").write_text("changed = True\n")
+                (root / "mixed").touch()
+                (root / "ran").write_text("")
+                ok, message = self.verify.check_evidence_review_plan(root, execute_focused=True)
+                self.assertTrue(ok, message)
+                self.assertIn("full_unittest", message)
+                ran = (root / "ran").read_text().splitlines()
+                self.assertIn("tests.test_merge_evidence", ran)
+                self.assertIn("tests.test_dispatch_isolation", ran)
+                self.assertEqual(len(ran), len(set(ran)), ran)
+
     def test_runtime_review_runs_focused_modules_without_ordinary_broad_gate(self) -> None:
         cache: dict[str, tuple[bool, str]] = {}
         success = (True, "ok")

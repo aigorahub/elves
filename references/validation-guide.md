@@ -95,12 +95,21 @@ user configured in the survival guide under `## Tool Configuration`.
 3. **E2E / browser** for UI flows you touched when configured (strongly recommended for UI work).
    Prefer the flows you changed, not every browser project, mid-run.
 
+When the base is unavailable, ordinary verification still checks index,
+worktree and untracked changes. It cannot prove the committed range. Strict
+verification requires the merge base. When the plan includes full discovery,
+it covers selected modules under `tests/` that match `test_*.py`. Other
+selected modules run separately. The CLI comparison checks the position of
+each subcommand relative to its parent arguments.
+
 Repository consistency checks keep commands, required fields and scope
 boundaries that the helpers read. Use the current release version for
 cross-file checks. Historical titles and example model versions can change.
 For workflow updates, preserve the required actions and their supported
 runtime. The version rules enforce minimum majors. Check actual `uses` steps
-and the `VERIFY_VERSION` assignment when a workflow check fails.
+and the active `VERIFY_VERSION` assignment and verifier command. Quoted
+action references work. A comment cannot supply a required command.
+The Grok recovery example must put `--resume` on the launch command.
 
 ### Terminal / high-risk gate order
 

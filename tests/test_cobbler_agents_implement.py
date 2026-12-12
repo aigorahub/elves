@@ -880,6 +880,67 @@ class RunGateTests(unittest.TestCase):
                 resume_batch_payload(root, batch=2, packet=packet)
             self.assertEqual(json.loads(state_path(root).read_text())["last_batch"], 5)
 
+    def test_overlapping_gate_and_resume_keep_the_latest_completed_batch(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            head = _git_repo(root)
+            prepare_implement(root, session_id=TEST_GROK_SESSION)
+            command = [sys.executable, "-c", "print('Ran 1 test'); print('OK')"]
+            for batch in (5, 7, 9):
+                (implement_root(root) / "done" / f"batch-{batch}.json").write_text(json.dumps({
+                    "batch": batch, "head": head, "status": "complete", "commits": [],
+                    "session_id": TEST_GROK_SESSION, "blockers": [],
+                    "tests": {"passed": 1, "failed": 0, "skipped": 0},
+                    "acceptance": [{"criterion": "x", "met": True, "evidence": "log"}],
+                }))
+
+            # Hold 5 at replacement until 7 either saves or contends on the state lock.
+            ready, release = threading.Event(), threading.Event()
+            write = implement_module.atomic_write_json
+            flock = storage_module.fcntl.flock
+
+            def pause(path, payload, **kwargs):
+                if path == state_path(root) and payload["last_batch"] == 5:
+                    ready.set()
+                    self.assertTrue(release.wait(10))
+                return write(path, payload, **kwargs)
+
+            def observe(fd, operation):
+                try:
+                    return flock(fd, operation)
+                except BlockingIOError:
+                    release.set()
+                    raise
+
+            with (
+                ThreadPoolExecutor(max_workers=1) as pool,
+                mock.patch.object(implement_module, "atomic_write_json", pause),
+                mock.patch.object(storage_module.fcntl, "flock", observe),
+            ):
+                first = pool.submit(run_gate, root, batch=5, test_command=command)
+                self.assertTrue(ready.wait(10))
+                try:
+                    self.assertTrue(run_gate(root, batch=7, test_command=command)["ok"])
+                finally:
+                    release.set()
+                self.assertTrue(first.result()["ok"])
+            with self.subTest(writer="gate"):
+                self.assertEqual(json.loads(state_path(root).read_text())["last_batch"], 7)
+
+            def complete_during_probe(*args, **kwargs):
+                self.assertTrue(run_gate(root, batch=9, test_command=command)["ok"])
+                return _proven_grok_capabilities()
+
+            packet = root / "retry.md"
+            packet.write_text("retry")
+            with mock.patch("cobbler_runtime.worker_routing.probe_grok_capabilities",
+                            side_effect=complete_during_probe):
+                resume_batch_payload(root, batch=2, packet=packet)
+            self.assertEqual(json.loads(state_path(root).read_text())["last_batch"], 9)
+
     def test_gate_confidence_signal_valid_and_malformed_fields(self) -> None:
         base_report = {
             "batch": 5,

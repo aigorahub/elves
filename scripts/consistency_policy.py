@@ -445,8 +445,6 @@ REPO_CONSISTENCY_WORKFLOW_PHRASES = {
         'BASE_REF="$(git describe --tags --abbrev=0 --exclude="v${VERIFY_VERSION}" HEAD^)"',
         'python3 scripts/verify_repo.py --ci --version "$VERIFY_VERSION"',
         "--base-ref",
-        "uses: actions/checkout@",
-        "uses: actions/setup-python@",
     ],
 }
 
@@ -2497,6 +2495,11 @@ EXPLICIT_HANDOFF_V1_PHRASES = {
 
 # A worker must have separate stop, resume and authentication controls.
 # One-packet fallback protects the run when the installed CLI lacks goal support.
+# A flag in narrative text cannot make the recovery command resume the session.
+COMMAND_FLAG_REQUIREMENTS = {
+    ("references/grok-open-source-worker.md", "--resume"): "implement full-run-launch",
+}
+
 GROK_OPEN_SOURCE_WORKER_PHRASES = {
     "SKILL.md": [
         "authenticated live",

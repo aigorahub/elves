@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
 from typing import Iterable
 
@@ -41,6 +42,19 @@ def verify_order(label: str, text: str, tokens: list[str], errors: list[str]) ->
 
 
 def _has_requirement(label: str, text: str, phrase: str) -> bool:
+    command = COMMAND_FLAG_REQUIREMENTS.get((label, phrase))
+    if command:
+        # Inspect one shell command at a time, including continued arguments.
+        for line in text.replace("\\\n", " ").splitlines():
+            if not line.lstrip().startswith("python3 "):
+                continue
+            try:
+                argv = shlex.split(line, comments=True)
+            except ValueError:
+                continue
+            if argv[2:4] == command.split() and phrase in argv[4:]:
+                return True
+        return False
     if phrase in text:
         return True
     # Prose can wrap and change case. Commands, field names, code examples
@@ -90,8 +104,6 @@ def find_forbidden_phrases(
     errors: list[str] = []
     for label, phrases in phrase_map.items():
         text = texts.get(label, "")
-        if label in WORKFLOW_ACTION_FLOORS and "uses:" in text:
-            errors.extend(workflow_action_errors(label, text))
         for phrase in phrases:
             if phrase in text:
                 errors.append(f"{label}: stale {category} phrase `{phrase}`")

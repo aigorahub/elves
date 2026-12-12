@@ -430,6 +430,17 @@ def _focused_unit_modules(changed_paths: list[str], checks: tuple[str, ...] | No
     return list(dict.fromkeys(modules)) or ["tests.test_architecture_evidence"]
 
 
+def _unit_discovered(repo_root: Path, module: str) -> bool:
+    parts = module.split(".")
+    if parts[0] != "tests" or not parts[-1].startswith("test_"):
+        return False
+    path = repo_root.joinpath(*parts).with_suffix(".py")
+    return path.is_file() and all(
+        (repo_root.joinpath(*parts[:i]) / "__init__.py").is_file()
+        for i in range(2, len(parts))
+    )
+
+
 def check_installed_smokes(repo_root: Path) -> tuple[bool, str]:
     proc = _run(
         [sys.executable, "scripts/installed_bundle_smoke.py", "--host", "all"],
@@ -1626,33 +1637,32 @@ def _cumulative_changed_paths(
     repo_root: Path, *, base_ref: str | None = None
 ) -> tuple[bool, list[str], str]:
     resolved_base = base_ref or _resolve_default_branch_ref(repo_root)
-    if resolved_base is None:
-        return False, [], "could not resolve default branch ref"
-    merge_base = _merge_base(repo_root, resolved_base)
-    if merge_base is None:
-        return False, [], f"could not resolve merge-base for {resolved_base}...HEAD"
-    range_spec = f"{merge_base}..HEAD"
+    # A missing comparison base loses committed history, not local edits.
+    # Strict callers still require the complete cumulative diff.
+    merge_base = _merge_base(repo_root, resolved_base) if resolved_base else None
     paths: set[str] = set()
-    commands = (
-        ("committed", ["git", "diff", "--name-only", range_spec]),
+    commands = []
+    if merge_base:
+        context = f"{resolved_base}...HEAD (merge-base {merge_base})"
+        commands.append(("committed", ["git", "diff", "--name-only", f"{merge_base}..HEAD"]))
+    else:
+        context = (f"could not resolve merge-base for {resolved_base}...HEAD"
+                   if resolved_base else "could not resolve default branch ref")
+    commands.extend((
         ("index", ["git", "diff", "--name-only", "--cached"]),
         ("working tree", ["git", "diff", "--name-only"]),
         (
             "untracked",
             ["git", "ls-files", "--others", "--exclude-standard"],
         ),
-    )
+    ))
     for label, command in commands:
         diff = _run(command, cwd=repo_root)
         if diff.returncode != 0:
             detail = (diff.stderr or diff.stdout or f"git {label} diff failed").strip()
             return False, [], _redact_message(detail)
         paths.update(path for path in diff.stdout.splitlines() if path.strip())
-    return (
-        True,
-        sorted(paths),
-        f"{resolved_base}...HEAD (merge-base {merge_base}) + index/worktree/untracked",
-    )
+    return bool(merge_base), sorted(paths), f"{context} + index/worktree/untracked"
 
 
 def check_evidence_review_plan(
@@ -1675,7 +1685,7 @@ def check_evidence_review_plan(
         diff_ok, paths, diff_context = _cumulative_changed_paths(
             repo_root, base_ref=base_ref
         )
-        if final_readiness and not diff_ok:
+        if not diff_ok and (final_readiness or not paths):
             return False, f"evidence-review cumulative diff failed: {diff_context}"
         plan = plan_review(
             changed_paths=paths or ["scripts/verify_repo.py"],
@@ -1688,16 +1698,20 @@ def check_evidence_review_plan(
             )
         executed: list[str] = []
         if execute_focused:
-            # Unit labels can overlap. Execute their union once, including
-            # explicit modules selected after other non-unit gates.
+            # A broad plan already runs every discoverable test_*.py in tests.
+            # Keep explicit modules outside that pattern, such as a root foo_test.py.
+            modules = _focused_unit_modules(paths, plan.focused_checks)
+            if "full_unittest" in plan.focused_checks:
+                modules = [m for m in modules if not _unit_discovered(repo_root, m)]
+
             def focused_units() -> tuple[bool, str]:
-                modules = _focused_unit_modules(paths, plan.focused_checks)
                 executed.append("unit-focused modules=" + ",".join(modules))
                 return check_unit_test_modules(repo_root, modules)
 
-            unit_gate = ("unit-focused", focused_units)
+            discovery = ("unit-tests", lambda: check_unit_tests(repo_root))
+            unit_gate = ("unit-focused", focused_units) if modules else discovery
             concrete_checks = {
-                "full_unittest": ("unit-tests", lambda: check_unit_tests(repo_root)),
+                "full_unittest": discovery,
                 "consistency": ("consistency", lambda: check_consistency(repo_root)),
                 "release": (
                     "release",

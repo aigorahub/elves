@@ -1478,6 +1478,38 @@ Cobbler
             [f"{label}: stale repo-consistency workflow phrase `{stale}`"],
         )
 
+    def test_active_workflow_and_recovery_commands_survive_reformatting(self):
+        read = self.consistency.read_text
+        workflow = ".github/workflows/repo-consistency.yml"
+        cases = (
+            ("SKILL.md", "commit and push, re-read", "commit and push,\nre-read", 0),
+            ("references/operations-guide.md", "never resumes a terminal run",
+             "never resumes a\nterminal run", 0),
+            (workflow, 'VERIFY_VERSION="Unreleased"', '# VERIFY_VERSION="Unreleased"', 1),
+            (workflow, "python3 scripts/verify_repo.py --ci", "# python3 scripts/verify_repo.py --ci", 1),
+            ("references/grok-open-source-worker.md", "--session-id <uuid> --resume",
+             "--session-id <uuid>", 1),
+        )
+        try:
+            for label, old, new, expected in cases:
+                with self.subTest(label=label, change=old):
+                    pattern = r"\s+".join(re.escape(word) for word in old.split())
+                    self.assertRegex(read(REPO_ROOT / label), re.compile(pattern, re.I))
+
+                    def changed(path):
+                        text = read(path)
+                        return re.sub(pattern, new, text, flags=re.I) if path == REPO_ROOT / label else text
+
+                    self.consistency.read_text = changed
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        result = self.consistency.main()
+                    self.assertEqual(result, expected, output.getvalue())
+                    if expected:
+                        self.assertIn(label, output.getvalue())
+        finally:
+            self.consistency.read_text = read
+
     def test_editorial_and_compatible_updates_preserve_required_commands(self):
         original = self.consistency.read_text
         changes = {
@@ -1501,8 +1533,8 @@ Cobbler
                 text = re.sub(r"GPT-\d+(?:\.\d+)* Astra", "GPT-6.3 Astra", text)
             if label == ".github/workflows/repo-consistency.yml":
                 text, changed_steps = re.subn(
-                    r"(uses: actions/(?:checkout|setup-python)@v)(\d+)(?:\.\d+)*",
-                    lambda m: f"{m[1]}{int(m[2]) + 1}.0.1", text,
+                    r"""uses:\s*["']?(actions/(?:checkout|setup-python)@v)(\d+)(?:\.\d+)*["']?""",
+                    lambda m: f'uses: "{m[1]}{int(m[2]) + 1}.0.1"', text,
                 )
                 self.assertGreaterEqual(changed_steps, 2)
             return text
