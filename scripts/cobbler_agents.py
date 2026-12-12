@@ -128,8 +128,9 @@ from cobbler_runtime.context import (  # noqa: E402
     redact_text,
 )
 from cobbler_runtime.leases import (  # noqa: E402
-    LIVE_LEASE_STATES,
+    LeaseState,
     LeaseStore,
+    WriterLease,
     build_write_task_packet,
 )
 from cobbler_runtime.host_profiles import resolve_host_profile  # noqa: E402
@@ -333,7 +334,7 @@ def _redacted_validation_issue(issue: ValidationIssue) -> dict[str, Any]:
 
 def _reject_live_worker_lease(
     store: LeaseStore,
-    lease_id: str,
+    lease: WriterLease,
     reason: object,
 ) -> None:
     """Best-effort terminalization after a partially published worker transition."""
@@ -342,9 +343,9 @@ def _reject_live_worker_lease(
         exact_values=collect_secret_env_values(),
     ).text
     try:
-        lease = store.get(lease_id)
-        if lease.state in LIVE_LEASE_STATES:
-            store.reject(lease_id, safe_reason or "worker lifecycle transition failed")
+        if lease.state in (LeaseState.PREPARED, LeaseState.AUDITING):
+            store.reject(lease.lease_id, safe_reason or "worker lifecycle transition failed",
+                         expected_revision=lease.revision)
     except Exception:
         # Preserve the primary exception. A secondary storage failure is surfaced
         # by subsequent strict store reads and must not replace the root cause.
@@ -1966,7 +1967,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
                     ).to_dict()
                 store.activate(lease.lease_id)
             except BaseException as exc:
-                _reject_live_worker_lease(store, lease.lease_id, exc)
+                _reject_live_worker_lease(store, lease, exc)
                 raise
             payload = {
                 "ok": True,
@@ -1997,6 +1998,13 @@ def cmd_worker(args: argparse.Namespace) -> int:
             supplied_grant_names = normalize_worker_credential_grant_names(
                 list(getattr(args, "grant_env", None) or [])
             )
+            accepted = lease.state in {
+                LeaseState.AUDITED_PASS, LeaseState.EXPORTED, LeaseState.APPLY_CHECKED,
+            }
+            if not accepted:
+                # Take ownership before any fallible audit input read. A failed
+                # claim gives the caller no right to reject another operation.
+                lease = store.mark_auditing(lease.lease_id, expected_revision=lease.revision)
             try:
                 if lease.credential_grant_context_digest is None:
                     if supplied_grant_names or lease.credential_grant_names:
@@ -2019,11 +2027,27 @@ def cmd_worker(args: argparse.Namespace) -> int:
                         supplied_grant_names,
                     )
             except BaseException as exc:
-                _reject_live_worker_lease(store, lease.lease_id, exc)
+                _reject_live_worker_lease(store, lease, exc)
                 raise
             exact_secret_values = frozenset(
                 set(collect_secret_env_values()) | set(verified_grant_values)
             )
+            if accepted:
+                if args.observed_command:
+                    raise ValidationIssue(
+                        "audit_replay_new_observations",
+                        "An accepted audit cannot incorporate further command observations",
+                    )
+                receipt = store._read_verified_audit_evidence(lease)
+                audit = {k: v for k, v in receipt.items() if k not in {"evidence_digest", "pre_snapshots"}}
+                if args.json:
+                    return _emit_json(
+                        {"ok": True, "audit": audit, "mutated_repo": False},
+                        exit_code=0, exact_secret_values=exact_secret_values,
+                    )
+                print("worker audit: OK (verified receipt)")
+                print(f"Process check: {audit.get('process_check', 'unavailable')}")
+                return 0
             pre_path = store.snapshot_dir(args.lease_id) / "pre.json"
             try:
                 # Missing or unsafe pre.json is terminal for this lease: audit
@@ -2033,7 +2057,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
                     _read_worker_snapshot(repo_root, pre_path),
                 )
             except BaseException as exc:
-                _reject_live_worker_lease(store, lease.lease_id, exc)
+                _reject_live_worker_lease(store, lease, exc)
                 if not isinstance(exc, StorageError) or exc.code != "not_found":
                     raise
                 raise ValidationIssue(
@@ -2042,9 +2066,8 @@ def cmd_worker(args: argparse.Namespace) -> int:
                     path=str(pre_path),
                 ) from exc
             try:
-                store.mark_auditing(lease.lease_id)
                 result = audit_lease_turn(
-                    store.get(args.lease_id),
+                    lease,
                     pre_refs_digest=pre.get("refs_digest"),
                     pre_remotes=pre.get("remotes"),
                     pre_config=pre.get("config"),
@@ -2060,7 +2083,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
                     exact_secret_values=exact_secret_values,
                 )
                 if not result.ok:
-                    store.reject(args.lease_id, "; ".join(result.reasons))
+                    store.reject(args.lease_id, "; ".join(result.reasons), expected_revision=lease.revision)
                 else:
                     # Persist immutable evidence + atomic audited_pass transition.
                     evidence = build_audit_evidence(
@@ -2068,9 +2091,9 @@ def cmd_worker(args: argparse.Namespace) -> int:
                         pre_snapshots=pre,
                         exact_secret_values=exact_secret_values,
                     )
-                    store.mark_audited_pass(args.lease_id, evidence=evidence)
+                    store.mark_audited_pass(args.lease_id, evidence=evidence, expected_revision=lease.revision)
             except BaseException as exc:
-                _reject_live_worker_lease(store, lease.lease_id, exc)
+                _reject_live_worker_lease(store, lease, exc)
                 raise
             payload = {
                 "ok": result.ok,

@@ -949,6 +949,12 @@ class LeaseStore:
             ) from exc
 
     def save(self, lease: WriterLease, *, expected_revision: int | None = None) -> WriterLease:
+        return self._save(lease, expected_revision=expected_revision)
+
+    def _save(
+        self, lease: WriterLease, *, expected_revision: int | None = None,
+        evidence: Mapping[str, Any] | None = None,
+    ) -> WriterLease:
         if not self._create:
             raise ValidationIssue(
                 "lease_store_read_only",
@@ -1010,6 +1016,17 @@ class LeaseStore:
                         path=str(path),
                     )
                 next_revision = 1
+            # Publish proof only after the revision check, under the same lock.
+            # A late result must never overwrite a newer lease's evidence.
+            if evidence is not None:
+                filename = {
+                    LeaseState.AUDITED_PASS: "audit_evidence.json",
+                    LeaseState.APPLY_CHECKED: "apply_check_evidence.json",
+                }[lease.state]
+                atomic_write_json(
+                    self.snapshot_dir(lease.lease_id) / filename, evidence,
+                    repo_root=self.repo_root,
+                )
             lease.revision = next_revision
             lease.updated_at = _utc_now()
             if not lease.created_at:
@@ -1414,10 +1431,10 @@ class LeaseStore:
         lease.state = transition_lease_state(lease.state, LeaseState.ACTIVE)
         return self.save(lease)
 
-    def mark_auditing(self, lease_id: str) -> WriterLease:
+    def mark_auditing(self, lease_id: str, *, expected_revision: int | None = None) -> WriterLease:
         lease = self.get(lease_id)
         lease.state = transition_lease_state(lease.state, LeaseState.AUDITING)
-        return self.save(lease)
+        return self.save(lease, expected_revision=expected_revision)
 
     @staticmethod
     def _canonical_evidence_digest(evidence: Mapping[str, Any]) -> str:
@@ -1714,6 +1731,7 @@ class LeaseStore:
         lease_id: str,
         *,
         evidence: Mapping[str, Any] | None = None,
+        expected_revision: int | None = None,
     ) -> WriterLease:
         """Record immutable audit success. Requires proof evidence; never bare promote."""
         if evidence is None or not isinstance(evidence, Mapping):
@@ -1723,6 +1741,8 @@ class LeaseStore:
                 path=f"leases.{lease_id}",
             )
         lease = self.get(lease_id)
+        if lease.state != LeaseState.AUDITING:
+            raise ValidationIssue("lease_not_auditing", "An audit can publish only from its auditing revision")
         verified, evidence_digest = self._validate_audit_evidence(
             lease,
             evidence,
@@ -1731,15 +1751,7 @@ class LeaseStore:
         lease.state = transition_lease_state(lease.state, LeaseState.AUDITED_PASS)
         lease.worker_tip = str(verified["worker_tip"])
         lease.audit_evidence_digest = evidence_digest
-        # Persist evidence under store-owned snapshot path.
-        evidence_dir = self.snapshot_dir(lease_id)
-        ensure_private_dir(evidence_dir, repo_root=self.repo_root)
-        atomic_write_json(
-            evidence_dir / "audit_evidence.json",
-            verified,
-            repo_root=self.repo_root,
-        )
-        return self.save(lease)
+        return self._save(lease, expected_revision=expected_revision, evidence=verified)
 
     def mark_exported(self, lease_id: str, patch_dir: str) -> WriterLease:
         lease = self.get(lease_id)
@@ -1889,16 +1901,9 @@ class LeaseStore:
         evidence_digest = hashlib.sha256(
             json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
-        evidence_dir = self.snapshot_dir(lease_id)
-        ensure_private_dir(evidence_dir, repo_root=self.repo_root)
-        atomic_write_json(
-            evidence_dir / "apply_check_evidence.json",
-            canonical,
-            repo_root=self.repo_root,
-        )
         lease.state = transition_lease_state(lease.state, LeaseState.APPLY_CHECKED)
         lease.apply_check_evidence_digest = evidence_digest
-        return self.save(lease)
+        return self._save(lease, evidence=canonical)
 
     def mark_integrated(self, lease_id: str, *, new_tip: str) -> WriterLease:
         """Verify host integration before recording the terminal integration state."""
@@ -2017,11 +2022,13 @@ class LeaseStore:
         lease.integrated_tip = new_tip
         return self.save(lease)
 
-    def reject(self, lease_id: str, reason: str) -> WriterLease:
+    def reject(self, lease_id: str, reason: str, *, expected_revision: int) -> WriterLease:
         lease = self.get(lease_id)
+        if lease.state not in (LeaseState.PREPARED, LeaseState.AUDITING):
+            raise ValidationIssue("lease_reject_conflict", "Only the pending operation can reject its revision")
         lease.state = transition_lease_state(lease.state, LeaseState.REJECTED)
         lease.rejection_reason = redact_text(str(reason)).text
-        return self.save(lease)
+        return self.save(lease, expected_revision=expected_revision)
 
     def close(self, lease_id: str) -> WriterLease:
         lease = self.get(lease_id)

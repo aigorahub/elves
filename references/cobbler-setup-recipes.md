@@ -119,6 +119,12 @@ The detached writer runs outside the lease CLI. Its audit reports
 must check for remaining processes separately. The library compares supplied
 samples and rejects new processes.
 
+After a lost `worker audit` reply, repeat the same lease ID and grant names
+with the original grant values. Omit new command observations. The host
+checks the stored proof and the live worker before returning an accepted
+audit. A failed retry leaves that evidence intact. A new audit failure can
+reject only the revision it claimed.
+
 ## Recipe: Sakana / codex-fugu only (experimental)
 
 - planning/review: `codex-fugu` or `codex-fugu-planning`
