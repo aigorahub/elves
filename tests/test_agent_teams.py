@@ -388,6 +388,28 @@ print(json.dumps(reply))
         self.assertEqual((mailbox / "calls").read_bytes(), calls)
         self.assertEqual(driver.status()["inbox"][0]["status"], "received")
 
+    def test_lost_receive_and_reconcile_replies_retain_the_decision(self):
+        def protocol(*args):
+            if args[0] == "capabilities":
+                return {"protocol": 1, "delivery": "checkpoint", "automatic_wake": False}
+            if args[0] == "receive":
+                return {"messages": [], "unresolved": ["m1"]}
+            self.assertEqual(args[0], "reconcile")
+            raise ValidationIssue("team_callback_ambiguous", "lost reply")
+
+        with patch.object(self.adapter, "call", side_effect=protocol):
+            self.assertEqual(self.adapter.checkpoint("before-review")["unresolved"], ["m1"])
+            with self.assertRaises(ValidationIssue):
+                self.adapter.reconcile("m1", "consumed")
+        restarted = CallbackAdapter(self.config, self.root / "runtime")
+        self.assertEqual(restarted.status()["inbox"], [{"message_id": "m1", "status": "decided"}])
+        reply = {"message_id": "m1", "status": "consumed"}
+        with patch.object(restarted, "call", return_value=reply) as call:
+            self.assertEqual(restarted.reconcile("m1", "consumed"), reply)
+            self.assertTrue(restarted.reconcile("m1", "consumed")["duplicate"])
+            call.assert_called_once()
+        self.assertEqual(restarted.status()["inbox"][0]["status"], "consumed")
+
     def test_reconcile_consumed_settles_received_and_decided_inbox(self):
         root, state, sender, driver, mailbox = self.local_mailbox()
         for mid in ("m1", "expired-ack"):

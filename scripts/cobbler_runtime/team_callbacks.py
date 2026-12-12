@@ -240,6 +240,8 @@ class CallbackAdapter:
             if row[1] != 'consumed':
                 db.execute('UPDATE inbox SET status=?,result=? WHERE id=?', ('decided', encoded, mid))
         message = json.loads(row[0])
+        if not message.get('receipt'):
+            raise fail('team_callback_receipt', 'Retry reconciliation for this ID without a receipt')
         # The host result is durable before the remote receipt. On an expired claim,
         # reconciliation is explicit and does not repeat the host action.
         return self._ack(mid, message['receipt'])
@@ -253,8 +255,13 @@ class CallbackAdapter:
                 row = db.execute('SELECT status FROM inbox WHERE id=?', (mid,)).fetchone()
                 if row == ('consumed',):
                     return {'message_id': mid, 'status': 'consumed', 'duplicate': True}
-                if row == ('received',):
-                    decision = json.dumps({'outcome': outcome, 'source': 'reconcile'}, sort_keys=True)
+                decision = json.dumps({'outcome': outcome, 'source': 'reconcile'}, sort_keys=True)
+                if row is None:
+                    # Receive may have claimed the ID without returning its
+                    # body. Record the decision without inventing a receipt.
+                    db.execute("INSERT INTO inbox VALUES (?,?,'decided',?)",
+                               (mid, json.dumps({'message_id': mid}), decision))
+                elif row == ('received',):
                     db.execute("UPDATE inbox SET status='decided',result=? WHERE id=?", (decision, mid))
         reply = self.call('reconcile', '--actor', self.config['actor_credential'],
                           '--message-id', mid, '--outcome', outcome)
