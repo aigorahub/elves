@@ -175,7 +175,8 @@ class TransientFailureScopingTests(unittest.TestCase):
                     f"print(json.dumps(dict(type='error', message={message!r})))\n"
                     "raise SystemExit(7)\n")
                 spec = native_worker.build_native_worker_spec(
-                    host="fixture", worktree=repo, effort="low", requested_model="fixture", fixture_script=script)
+                    host="fixture", worktree=repo, effort="low", requested_model="fixture",
+                    fixture_script=script, session_id="local-session")
                 native_worker.launch_native_worker(repo_root=repo, run_id="once", spec=spec, packet=script,
                                                    cli_path=SCRIPTS / "cobbler_agents.py")
                 worker = native_worker.follow_native_worker(repo, "once", output=io.StringIO(), timeout_seconds=5)

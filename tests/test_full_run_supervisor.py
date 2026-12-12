@@ -7801,6 +7801,8 @@ class FullRunLifecycleTests(unittest.TestCase):
                                ("connection reset", "provider_transport")):
             with self.subTest(cause=cause):
                 state = self._lost_supervisor()
+                state.supervision_token = "c" * 48
+                m.save_state(self.repo, state)
                 root = full_run_root(self.repo, self.session)
                 transcript = root / "transcript.log"
                 transcript.write_text(json.dumps(dict(type="error", message=message, detail="private text")) +

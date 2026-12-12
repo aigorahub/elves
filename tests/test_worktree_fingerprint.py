@@ -127,6 +127,14 @@ class RedriveGuardTests(unittest.TestCase):
             self.assertIn("failure_recorded", kinds)
             self.assertIn("redrive_evaluated", kinds)
 
+    def test_first_evaluation_has_no_previous_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp))
+            first = wf.evaluate_redrive(repo, batch="B1", failure_class="substantive", budget=3)
+            self.assertEqual(first.comparison, "no_prior_failure")
+            self.assertEqual(first.attempts_used, 0)
+            self.assertFalse(first.escalation_required)
+
     def test_clean_commit_after_failure_changes_the_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
