@@ -421,6 +421,10 @@ exec {shlex.quote(str(real_git))} "$@"
         self.run_git(repo, "fetch", "origin")
         self.run_git(repo, "merge", "--ff-only", "origin/main")
 
+        tip = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree,
+                                      env=self.base_env(), text=True).strip()
+        release = self.run_preflight_args(worktree, "--gc-worktrees", "--release", tip)
+        self.assertEqual(release.returncode, 0, release.stdout + release.stderr)
         result = self.run_preflight_args(repo, "--gc-worktrees", "--apply")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

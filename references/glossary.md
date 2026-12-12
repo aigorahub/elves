@@ -64,7 +64,8 @@ in this file, it is not project vocabulary — plain English wins.
 - **Ride-along** — a user message prefixed `ra:`/`ride-along:` answered in 1–3 sentences without
   breaking the run.
 - **Worktree gc** — the reclaim helper (`preflight.sh --gc-worktrees`) that removes only clean,
-  fully merged, fully pushed worktrees; separate from the create helper.
+  fully merged, fully pushed worktrees. The owner runs `--release <full-tip>` inside the
+  checkout. Ignored files or missing remote proof block removal.
 - **Elves report** — the static HTML end-of-run report under `/tmp`.
 - **Domain workflow** — a specialized Cobbler-managed pack (math is the first).
 - **Codex Goals** — optional Codex continuation plumbing; distinct from Grok Build goal mode.

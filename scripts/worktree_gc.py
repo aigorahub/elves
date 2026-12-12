@@ -14,6 +14,7 @@ are listed in the report and never deleted.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import subprocess
 import sys
@@ -32,8 +33,11 @@ def run_git(
     args: list[str],
     cwd: Path | None = None,
     check: bool = False,
+    timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GCM_INTERACTIVE"] = "never"
     result = subprocess.run(
@@ -44,6 +48,8 @@ def run_git(
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        timeout=timeout,
+        errors='surrogateescape',
         check=False,
     )
     if check and result.returncode != 0:
@@ -81,12 +87,12 @@ class Worktree:
 
 
 def parse_worktrees(root: Path) -> list[Worktree]:
-    result = run_git(["worktree", "list", "--porcelain"], cwd=root, check=True)
+    result = run_git(["worktree", "list", "--porcelain", "-z"], cwd=root, check=True)
     worktrees: list[Worktree] = []
     current: Worktree | None = None
-    for line in result.stdout.splitlines():
+    for line in result.stdout.split('\0'):
         if line.startswith("worktree "):
-            current = Worktree(path=Path(line[len("worktree ") :]).resolve())
+            current = Worktree(path=Path(line[len("worktree ") :]))
             current.is_main = not worktrees
             worktrees.append(current)
         elif current is None:
@@ -106,13 +112,82 @@ def parse_worktrees(root: Path) -> list[Worktree]:
     return worktrees
 
 
-def worktree_is_clean(worktree: Worktree) -> bool:
+def owner_record(worktree: Worktree) -> tuple[Path, dict]:
+    path = worktree.path
+    admin = Path(run_git(["rev-parse", "--absolute-git-dir"], cwd=path, check=True).stdout.strip())
+    if (path.resolve() != path or not (path / ".git").is_file()
+            or (path / ".git").is_symlink() or admin.parent.name != "worktrees"
+            or Path((admin / "gitdir").read_text().rstrip("\n")).resolve() != path / ".git"):
+        raise WorktreeError(f"Cannot verify the linked checkout at {path}")
+    # A moved path or a different checkout at the same name needs a new release.
+    info = path.stat()
+    return admin / "elves-worktree-owner.json", {
+        "path": str(path), "branch": worktree.branch, "head": worktree.head,
+        "directory": [info.st_dev, info.st_ino], "git_dir": str(admin),
+    }
+
+
+def record_owner(worktree: Worktree, state: str) -> None:
+    from cobbler_runtime.storage import StorageError, atomic_write_json
+    try:
+        marker, binding = owner_record(worktree)
+        atomic_write_json(marker, {**binding, "state": state}, repo_root=marker.parent)
+    except (OSError, StorageError) as exc:
+        raise WorktreeError(f"Cannot record checkout ownership at {worktree.path}: {exc}") from exc
+
+
+def ownership_refusal(worktree: Worktree) -> str | None:
+    try:
+        marker, binding = owner_record(worktree)
+        if not marker.is_symlink() and marker.is_file():
+            owner = json.loads(marker.read_bytes())
+            if owner == {**binding, "state": "released"}:
+                return None
+            if isinstance(owner, dict) and owner.get("state") == "active":
+                return "active ownership (the owner has not released this checkout)"
+    except (OSError, ValueError, WorktreeError):
+        pass
+    return "ownership unknown or release does not match this path, branch and tip"
+
+
+def checkout_refusals(worktree: Worktree) -> list[str]:
     result = run_git(
-        ["--no-optional-locks", "status", "--porcelain"],
+        ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--ignored=matching",
+         "--untracked-files=all", "--ignore-submodules=none"],
         cwd=worktree.path,
         check=True,
     )
-    return not result.stdout.strip()
+    reasons = []
+    if result.stdout:
+        reasons.append("dirty (uncommitted or untracked changes)")
+    if any(row.startswith("!! ") for row in result.stdout.split("\0")):
+        reasons.append("ignored files or directories may contain recovery evidence")
+    if (worktree.path / ".elves-session.json").exists():
+        reasons.append("active session record")
+    return reasons
+
+
+def published_base(root: Path, base: str, head: str) -> bool:
+    # An obsolete tracking ref or an absent feature upstream is insufficient.
+    # Check the exact remote target without fetching or updating local refs.
+    target = run_git(["rev-parse", "--symbolic-full-name", "--verify", base], cwd=root)
+    ref = target.stdout.strip()
+    if ref.startswith("refs/heads/"):
+        ref = run_git(["rev-parse", "--symbolic-full-name", "--verify",
+                       f"{base}@{{upstream}}"], cwd=root).stdout.strip()
+    if not ref.startswith("refs/remotes/"):
+        return False
+    remote, _, branch = ref.removeprefix("refs/remotes/").partition("/")
+    if not remote or not branch:
+        return False
+    name = "refs/heads/" + branch
+    try:
+        # An unreachable remote must not stall teardown. Keep the checkout on timeout.
+        observed = run_git(["ls-remote", "--exit-code", "--refs", "--", remote, name],
+                           cwd=root, timeout=30)
+    except subprocess.TimeoutExpired:
+        return False
+    return observed.returncode == 0 and observed.stdout.splitlines() == [head + "\t" + name]
 
 
 def is_ancestor(root: Path, commit: str, base_commit: str) -> bool:
@@ -147,12 +222,13 @@ def refusal_reasons(
     root: Path,
     base_label: str,
     base_commit: str,
+    *, remote_verified: bool,
 ) -> list[str]:
     """Every clause of the candidate predicate, as human-readable refusals.
 
     An empty return value means the worktree is a removal candidate: a
     registered linked worktree that is not the main worktree, not the invoking
-    directory, clean (tracked and untracked), fully merged into the base ref,
+    directory, released, clean (including ignored files), merged into a verified remote base,
     and carrying zero commits ahead of its upstream.
     """
     if worktree.prunable:
@@ -178,8 +254,11 @@ def refusal_reasons(
     reasons: list[str] = []
     if not worktree.path.exists():
         return ["directory missing (registration is stale)"]
-    if not worktree_is_clean(worktree):
-        reasons.append("dirty (uncommitted or untracked changes)")
+    owner = ownership_refusal(worktree)
+    if owner:
+        reasons.append(owner)
+    if not remote_verified:
+        reasons.append("missing remote proof for the selected merge target")
     if not is_ancestor(root, worktree.head, base_commit):
         reasons.append(f"not merged into {base_label}")
     upstream = upstream_ref(root, worktree.branch)
@@ -187,6 +266,7 @@ def refusal_reasons(
         ahead = commits_ahead(root, upstream, worktree.head)
         if ahead:
             reasons.append(f"{ahead} commit(s) ahead of upstream {upstream} (unpushed)")
+    reasons.extend(checkout_refusals(worktree))
     return reasons
 
 
@@ -224,6 +304,8 @@ def select_worktrees(
         candidate = Path(raw)
         if not candidate.is_absolute():
             candidate = invoking_dir / candidate
+        if candidate.is_symlink():
+            raise WorktreeError(f"--path must name the registered directory itself: {candidate}")
         resolved = candidate.resolve()
         worktree = by_path.get(resolved)
         if worktree is None:
@@ -255,7 +337,7 @@ def print_report(
     print()
     print(f"candidates (registered, clean, merged into {base_label}, nothing unpushed):")
     for worktree in candidates:
-        print(f"  {worktree.path}  branch: {worktree.branch}")
+        print(f"  {worktree.path}  branch: {worktree.branch}  tip: {worktree.head}")
     if not candidates:
         print("  (none)")
     print()
@@ -273,10 +355,22 @@ def print_report(
         print("  (none)")
 
 
-def apply_removals(root: Path, base_label: str, candidates: list[Worktree]) -> int:
+def apply_removals(root: Path, base_label: str, candidates: list[Worktree], *,
+                   base_commit: str | None = None, prune_stale: bool = False) -> int:
     failures = 0
     removed_any = False
     for worktree in candidates:
+        # Selection is only a preview. Re-read the registration, release,
+        # publication and ignored files immediately before each removal.
+        current_base = resolve_base(root, base_label, explicit=True)
+        verified = published_base(root, base_label, current_base)
+        registered = [item for item in parse_worktrees(root) if item.path == worktree.path]
+        if (registered != [worktree] or (base_commit and current_base != base_commit)
+                or refusal_reasons(worktree, Path.cwd().resolve(), root, base_label,
+                                   current_base, remote_verified=verified)):
+            print(f"kept {worktree.path}: checkout or removal evidence changed")
+            failures += 1
+            continue
         result = run_git(["worktree", "remove", str(worktree.path)], cwd=root)
         if result.returncode != 0:
             failures += 1
@@ -284,6 +378,11 @@ def apply_removals(root: Path, base_label: str, candidates: list[Worktree]) -> i
             print(f"error: failed to remove worktree {worktree.path}: {detail}")
             continue
         removed_any = True
+        branch = run_git(["rev-parse", "--verify", "refs/heads/" + worktree.branch], cwd=root)
+        if branch.returncode or branch.stdout.strip() != worktree.head:
+            print(f"kept branch {worktree.branch}: branch tip changed during removal")
+            failures += 1
+            continue
         delete = run_git(["branch", "-d", worktree.branch], cwd=root)
         if delete.returncode != 0:
             failures += 1
@@ -296,7 +395,14 @@ def apply_removals(root: Path, base_label: str, candidates: list[Worktree]) -> i
             )
         else:
             print(f"removed worktree {worktree.path}; deleted branch {worktree.branch}")
-    if removed_any:
+    if removed_any and prune_stale:
+        # Git prune is global. Preserve owner evidence for inaccessible peers.
+        common = run_git(["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                         cwd=root, check=True)
+        for marker in (Path(common.stdout.strip()) / "worktrees").glob("*/elves-worktree-owner.json"):
+            if not Path((marker.parent / "gitdir").read_text().rstrip("\n")).is_file():
+                print("kept stale registrations with checkout ownership evidence")
+                return failures
         prune = run_git(["worktree", "prune"], cwd=root)
         if prune.returncode != 0:
             failures += 1
@@ -310,9 +416,22 @@ def apply_removals(root: Path, base_label: str, candidates: list[Worktree]) -> i
 def handle_gc(args: argparse.Namespace) -> int:
     root = repo_root()
     invoking_dir = Path.cwd().resolve()
+    worktrees = parse_worktrees(root)
+    if args.release is not None:
+        if args.apply or args.path or args.base:
+            raise WorktreeError("Run --release SHA alone from the checkout being released.")
+        matches = [tree for tree in worktrees if tree.path == root]
+        if len(matches) != 1:
+            raise WorktreeError("Cannot identify the invoking checkout.")
+        tree = matches[0]
+        if (tree.is_main or tree.locked or not tree.branch or tree.head != args.release
+                or checkout_refusals(tree)):
+            raise WorktreeError("Release requires the exact clean, unlocked linked checkout and tip.")
+        record_owner(tree, "released")
+        print(f"released {tree.path} on {tree.branch} at {tree.head}")
+        return 0
     base_ref = args.base or DEFAULT_BASE_REF
     base_commit = resolve_base(root, base_ref, explicit=args.base is not None)
-    worktrees = parse_worktrees(root)
     if not worktrees:
         raise WorktreeError("git worktree list reported no worktrees.")
     main_worktree_path = worktrees[0].path
@@ -321,8 +440,10 @@ def handle_gc(args: argparse.Namespace) -> int:
 
     candidates: list[Worktree] = []
     kept: list[tuple[Worktree, list[str]]] = []
+    verified = published_base(root, base_ref, base_commit)
     for worktree in selected:
-        reasons = refusal_reasons(worktree, invoking_dir, root, base_ref, base_commit)
+        reasons = refusal_reasons(worktree, invoking_dir, root, base_ref, base_commit,
+                                  remote_verified=verified)
         if reasons:
             kept.append((worktree, reasons))
         else:
@@ -343,7 +464,8 @@ def handle_gc(args: argparse.Namespace) -> int:
     if not args.apply:
         return 0
     print()
-    failures = apply_removals(root, base_ref, candidates)
+    failures = apply_removals(root, base_ref, candidates, base_commit=base_commit,
+                              prune_stale=not args.path)
     return 1 if failures else 0
 
 
@@ -354,6 +476,8 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
             "Report mode (the default) is read-only."
         ),
     )
+    parser.add_argument("--release", metavar="SHA",
+                        help="Record owner release from inside this linked worktree at the exact tip.")
     parser.add_argument(
         "--apply",
         action="store_true",
@@ -380,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
         return handle_gc(args)
-    except WorktreeError as exc:
+    except (OSError, WorktreeError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

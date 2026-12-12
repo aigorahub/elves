@@ -250,6 +250,11 @@ def handle_create(args: argparse.Namespace) -> int:
         cwd=root,
         check=True,
     ).stdout.strip()
+    from worktree_gc import Worktree, WorktreeError as OwnerError, record_owner
+    try:
+        record_owner(Worktree(worktree_dir, head=tripwire, branch=branch), "active")
+    except OwnerError as exc:
+        raise WorktreeError(f"Created {worktree_dir} but could not record ownership: {exc}") from exc
     print("Created dedicated worktree")
     print_plan(branch, worktree_dir, base_ref, command, tripwire)
     print(f"next: cd {shlex.quote(str(worktree_dir))} && ./scripts/preflight.sh")

@@ -217,7 +217,8 @@ review, strict grants and the check after cleanup.
   Exact-session prewalk for execution proof and driver handling of compaction.
 - **Worktree lifecycle:** One run owns one branch and one checkout; staging records
   `worktree_path`; post-merge teardown uses the separate gc helper
-  (`./scripts/preflight.sh --gc-worktrees`)
+  (`./scripts/preflight.sh --gc-worktrees`). Follow SKILL.md step 9 for owner release
+  at the exact tip, ignored evidence and remote checks before removal.
 - **Unattended:** gates and helper subprocesses run with closed stdin and explicit timeouts
   (`references/autonomy-guide.md`)
 - **Public API surface snapshots:** optional regression evidence; `required: true` only by

@@ -6,6 +6,7 @@
 # Usage:
 #   ./scripts/preflight.sh
 #   ./scripts/preflight.sh --create-worktree <branch> [--dry-run] [--base <ref>] [--worktree-dir <path>]
+#   ./scripts/preflight.sh --gc-worktrees --release <full-tip> (from the owning linked checkout)
 #   ./scripts/preflight.sh --gc-worktrees [--apply] [--base <ref>] [--path <worktree-dir>]
 #
 # Exit codes:
@@ -75,7 +76,7 @@ if [ "$#" -gt 0 ]; then
       echo "error: ${SCRIPT_DIR}/worktree_gc.py is missing" >&2
       exit 1
     fi
-    exec python3 "${SCRIPT_DIR}/worktree_gc.py" "$@"
+    exec python3 -B "${SCRIPT_DIR}/worktree_gc.py" "$@"
   fi
   if [ ! -f "${SCRIPT_DIR}/preflight_worktree.py" ]; then
     echo "error: ${SCRIPT_DIR}/preflight_worktree.py is missing" >&2

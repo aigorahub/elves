@@ -143,10 +143,16 @@ opt-in for the current PR.
    `gh pr merge --merge --match-head-commit <sha>` (never squash). On a release PR, review the diff
    against the PR base (`main`), and after it lands open the same-day back-merge PR from `main` into
    the default branch.
-9. Post-merge teardown: reclaim the run's own recorded worktree (`worktree_path` in
-   `.elves-session.json`) with `./scripts/preflight.sh --gc-worktrees --path <worktree_path>` —
-   report first, add `--apply` to remove. The gc helper is separate from the create helper and
-   removes only clean, fully merged, fully pushed worktrees.
+9. After merge, the owner verifies the recorded `worktree_path` from `.elves-session.json`
+   and confirms all writers have stopped. Creation records active ownership in the Git
+   worktree directory. To release this checkout (including an older one), run
+   `./scripts/preflight.sh --gc-worktrees --release <full-tip>` inside it. This records
+   the owner's decision for that directory, branch and commit. Preserve ignored evidence
+   before release. From the main checkout, run `./scripts/preflight.sh --gc-worktrees --path <worktree_path>`
+   for a read-only report. Add `--apply` to remove. The separate gc helper rechecks the
+   release and removes only clean, fully merged, fully pushed worktrees. Ignored files,
+   unresolved ownership or a remote target that cannot confirm the local base prevent
+   removal. A missing feature upstream gives no proof of publication.
 
 Active-run land-pr **grants driver authorization** without bypassing or restarting readiness.
 See `references/landing-authority.md`.
@@ -935,7 +941,7 @@ ignores `.elves-session.json`; see `references/schema-and-acceptance.md` for the
 cleanup sequence. Independent review subagent when available. Then remove survival guide / execution
 log / `.elves-session.json` from the PR (keep plan by default; keep learnings). Post-cleanup tip
 attestation. Notify with report path. Merge only if authorized — regular merge commit only.
-After an authorized merge, tear down the run's own recorded worktree (`worktree_path`):
+After an authorized merge, follow step 9 to release the run's own `worktree_path` before using
 `./scripts/preflight.sh --gc-worktrees --path <worktree_path>`, report first, then `--apply`;
 the `cleanup.worktrees` preference in `config.json.example` records whether teardown runs
 on merge, stays report-only, or never runs.

@@ -72,6 +72,11 @@ class WorktreeGcTests(unittest.TestCase):
         self.run_git(cwd, "add", filename)
         self.run_git(cwd, "commit", "-m", message)
 
+    def release(self, path: Path) -> None:
+        tip = self.run_git(path, "rev-parse", "HEAD").stdout.strip()
+        result = self.run_helper(path, "--release", tip)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def make_merged_worktree(self, repo: Path, name: str, branch: str) -> Path:
         """Clean worktree whose branch is pushed and fully merged into origin/main."""
         worktree = self.add_worktree(repo, name, branch)
@@ -80,6 +85,7 @@ class WorktreeGcTests(unittest.TestCase):
         self.run_git(repo, "push", "origin", f"{branch}:main")
         self.run_git(repo, "fetch", "origin")
         self.run_git(repo, "merge", "--ff-only", "origin/main")
+        self.release(worktree)
         return worktree
 
     def run_helper(
@@ -180,6 +186,7 @@ class WorktreeGcTests(unittest.TestCase):
         path = self.add_worktree(repo, "repo-private", "codex/private")
         self.commit_in(path, "never-pushed.txt", "local change")
         self.run_git(repo, "merge", "--ff-only", "codex/private")
+        self.release(path)
         preview = self.run_helper(repo, "--base", "main")
         result = self.run_helper(repo, "--base", "main", "--apply", "--path", str(path))
         self.assertTrue(path.exists(), result.stdout)
@@ -488,6 +495,7 @@ class WorktreeGcTests(unittest.TestCase):
         self.run_git(repo, "fetch", "origin")
         self.run_git(repo, "push", "origin", "--delete", "codex/gone")
         self.run_git(repo, "fetch", "--prune", "origin")
+        self.release(worktree)
         # Local main is intentionally left behind origin/main so `git branch -d`
         # (which falls back to HEAD containment when the upstream is gone) refuses.
 
@@ -517,6 +525,7 @@ class WorktreeGcTests(unittest.TestCase):
         self.run_git(repo, "push", "origin", "codex/develop-work:develop")
         self.run_git(repo, "fetch", "origin")
 
+        self.release(worktree)
         default_result = self.run_helper(repo)
         develop_result = self.run_helper(repo, "--base", "origin/develop")
 
