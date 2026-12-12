@@ -39,9 +39,13 @@ Omit `implementation_lane` entirely for host-native runs.
 
 ## Operator CLI
 
-The `python3 scripts/...` forms below are source-checkout shorthand. From an installed Claude Code
-or Codex skill, invoke the helper from the active Elves skill root and keep the target repository as
+The `python3 scripts/...` forms below are source-checkout shorthand. From an installed
+skill, invoke the helper from the active Elves skill root and keep the target repository as
 the working directory; see [`runtime-helper-paths.md`](runtime-helper-paths.md).
+
+Before prepare, set `ELVES_DRIVER_ACK_KEY` on the driver. Keep it outside the
+worker packet and push credentials. Both wake acknowledgements need the same
+key and the pending fact. See [driver authority](landing-authority.md).
 
 Primary trusted full-run (one launch, one persistent session, bounded driver monitoring):
 
@@ -85,6 +89,8 @@ points. Grok never creates, moves, or pushes refs other than its assigned featur
 
 `full-run-stop` explicitly cancels or recovers a live/wedged worker. It is not a normal close step,
 does not prove completion, and must not be used after a successful worker exit.
+Only after verified interruption use `implement full-run-launch --session-id <exact-uuid> --resume`.
+For a missing report after clean exit, use [reconciliation with proof per row](grok-open-source-worker.md).
 
 Choose exactly one noninteractive auth strategy at launch. `--grant-grok-auth` is the explicit
 trusted-Lane-A subscription/OAuth path: Elves keeps private per-run `HOME`/`GROK_HOME` state and

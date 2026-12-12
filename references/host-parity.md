@@ -47,7 +47,9 @@ The trusted full-run remote ref wakes are the same on every host. Local ref move
 run. Origin movement outside the feature branch raises `driver_wake_remote_ref_rebaseline`. The
 driver clears it with `--ack-remote-ref-delta <digest>` for the exact current delta, or stops the
 run. A completed run whose origin cannot be read raises `driver_wake_remote_audit_deferred` until
-one read succeeds. No host has a blanket re-baseline. The full contract is in
+one read succeeds. Both remote ref and checkpoint acknowledgements require
+the driver's private `ELVES_DRIVER_ACK_KEY` from prepare and the pending fact
+for this attempt. No host has a blanket re-baseline. The full contract is in
 [`grok-open-source-worker.md`](grok-open-source-worker.md).
 
 ## Exact-session prewalk parity

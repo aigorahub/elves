@@ -512,7 +512,7 @@
     <div class="masthead-inner">
       <div class="brand-row">
         <a class="wordmark" href="https://github.com/aigorahub/elves">Elves</a>
-        <a class="repo-link" href="https://github.com/aigorahub/elves">v2.46.0 source and releases on GitHub</a>
+        <a class="repo-link" href="https://github.com/aigorahub/elves">v2.47.0 source and releases on GitHub</a>
       </div>
       <h1>Using Elves</h1>
       <p class="intro">Plan with the main agent, hand implementation to a separate worker, then
@@ -818,7 +818,8 @@ python3 ~/.omp/agent/skills/elves/scripts/install_doctor.py --startup</code></pr
             items with independently tracked tasks, then synthesizes. Use <code>--fanout</code>
             to skip the native attempt, <code>--file</code> for explicit sources, and
             <code>--resume</code> with the printed ignored manifest. Resume preserves successful
-            and live task IDs while archiving and retrying only known-failed steps. New manifests
+            and live task IDs. If a stopped task lacks a result, resume reads the same ID
+            before repair. Only matching results count. Missing coverage blocks synthesis. New manifests
             stay under <code>.elves/runtime/manus/</code>, are exclusively reserved before upload,
             never replace existing files, and durably mark each roster-task creation before its
             request so an interrupted task-ID write cannot trigger an automatic duplicate. Requests
@@ -868,8 +869,11 @@ python3 ~/.omp/agent/skills/elves/scripts/install_doctor.py --startup</code></pr
           force-Wide or create-child endpoint. Cobbler's coverage check and deterministic fallback
           make the result auditable without pretending otherwise.</p>
         <p>These optional routes can consume paid provider capacity. They do not grant merge or
-          protected-branch authority. A local timeout leaves the remote Manus or Devin task alive
-          and prints its follow link.</p>
+          protected-branch authority. A timeout can leave remote work active. Keep the Manus
+          manifest or the Devin receipt in <code>.elves/runtime/devin/</code>. Check the original
+          task before retrying. A cancellation request alone cannot prove the task stopped.
+          Grok and omp stop owned processes on cancellation. If cleanup fails, inspect the
+          retained snapshot and child processes.</p>
       </section>
 
       <section id="first-run">
@@ -1165,16 +1169,18 @@ python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" route-worker --json \
           you an exact command to follow the log. You can watch the worker without asking the
           driver to narrate routine progress.</p>
 
-        <p>Set the active installed skill root first. Keep the target repository as your working
-          directory.</p>
+        <p>Choose the line for your active host. The example selects Codex. Keep the target
+          repository as your working directory. Use the run or session ID from the launch result.</p>
 
         <div class="code-block">
           <button class="copy" type="button" data-copy="roots">Copy</button>
-          <pre><code id="roots"># Claude Code
-export ELVES_SKILL_ROOT="$HOME/.claude/skills/elves"
-
-# Codex
-export ELVES_SKILL_ROOT="$HOME/.codex/skills/elves"</code></pre>
+          <pre><code id="roots">export ELVES_SKILL_ROOT="$HOME/.codex/skills/elves"
+# Claude Code
+# export ELVES_SKILL_ROOT="$HOME/.claude/skills/elves"
+# Grok Build
+# export ELVES_SKILL_ROOT="$HOME/.grok/skills/elves"
+# Oh My Pi
+# export ELVES_SKILL_ROOT="$HOME/.omp/agent/skills/elves"</code></pre>
         </div>
 
         <p>Then run the exact command Elves printed. Native workers use:</p>
@@ -1182,42 +1188,49 @@ export ELVES_SKILL_ROOT="$HOME/.codex/skills/elves"</code></pre>
         <div class="code-block">
           <button class="copy" type="button" data-copy="follow">Copy</button>
           <pre><code id="follow">python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" \
-  native-worker follow --run-id &lt;run-id&gt;</code></pre>
+  native-worker follow --run-id "$RUN_ID"</code></pre>
         </div>
 
-        <p>Grok full runs use the registered session ID instead:</p>
+        <p>Use <code>native-worker stop --run-id "$RUN_ID"</code> to request a stop.
+          Check the result for live children. To resume a failed native attempt, keep the
+          session ID and branch. Give <code>native-worker launch</code> a new
+          <code>--run-id</code> and the failed <code>--source-run-id</code>.</p>
+        <p>For supervised Grok runs, set a private <code>ELVES_DRIVER_ACK_KEY</code> before
+          prepare. Keep it on the driver for checkpoint and remote ref acknowledgements.
+          Use <code>--grant-grok-auth --grant-github-push</code> only for an authorized
+          initial launch with that credential route. Follow the registered session.</p>
 
         <div class="code-block">
           <button class="copy" type="button" data-copy="grok-follow">Copy</button>
           <pre><code id="grok-follow">python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" \
-  implement full-run-await --session-id &lt;session-id&gt;</code></pre>
+  implement full-run-await --session-id "$SESSION_ID"</code></pre>
         </div>
 
-        <p>After an interrupted run, resume the exact Grok identity. Preparation revalidates the
-          registered session, packet, branch, and worktree before launch:</p>
+        <p>If the supervisor disappears, check the attempt and record the result.</p>
+        <div class="code-block">
+          <button class="copy" type="button" data-copy="grok-stop">Copy</button>
+          <pre><code id="grok-stop">python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" \
+  implement full-run-stop --json --session-id "$SESSION_ID"</code></pre>
+        </div>
 
+        <p>Resume only after the host confirms interruption and verifies all owned processes
+          have stopped. Keep the same key, packet, branch and session. Launch checks the
+          current pushed commit and the original route. Then follow the session again.</p>
         <div class="code-block">
           <button class="copy" type="button" data-copy="grok-recover">Copy</button>
           <pre><code id="grok-recover">python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" \
-  implement full-run-prepare --session-id &lt;session-id&gt; \
-  --branch &lt;feature-branch&gt; --start-head &lt;start-head&gt; --worktree &lt;path&gt; \
-  --packet &lt;packet.json&gt; --session .elves-session.json \
-  --adapter grok-build --model auto --resume
-python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" \
-  implement full-run-launch --session-id &lt;session-id&gt; --resume \
-  --grant-grok-auth --grant-github-push
-python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" \
-  implement full-run-await --session-id &lt;session-id&gt;</code></pre>
+  implement full-run-launch --session-id "$SESSION_ID" --resume</code></pre>
         </div>
 
-        <p>If the worker exits cleanly after committing and pushing but omits a valid final report,
-          run the affected host tests and reconstruct only the independently provable fields:</p>
-
+        <p>After a clean exit and push, the host can reconstruct a missing or partial report.
+          Run the affected host tests first. In <code>PROOF_FILE</code>, map each criterion
+          ID to independent evidence in JSON. Unproved rows remain open. A rejected report
+          stays blocked with its diagnostics.</p>
         <div class="code-block">
           <button class="copy" type="button" data-copy="grok-reconcile">Copy</button>
           <pre><code id="grok-reconcile">python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" \
-  implement full-run-reconcile --json --session-id &lt;session-id&gt; \
-  --host-tests-pass</code></pre>
+  implement full-run-reconcile --json --session-id "$SESSION_ID" \
+  --host-tests-pass --acceptance-proof "$PROOF_FILE"</code></pre>
         </div>
 
         <p>The worker should also commit meaningful slices. Those commits are a durable progress
@@ -1242,6 +1255,11 @@ python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" \
         <p>Revisions get narrower checks. The driver should not rerun an unrelated full test suite
           after every small fix. It reruns the tests that the revision could reasonably affect,
           then performs one final readiness check at the exact branch tip.</p>
+
+        <p>Commit the plan and session before independent review. The driver uses
+          <code>--record-readiness</code> to save a receipt outside the clean checkout.
+          A separate grant controls landing. A cleanup commit needs fresh merge evidence.
+          See the <a href="https://github.com/aigorahub/elves/blob/main/references/landing-authority.md">host receipt commands</a>.</p>
 
         <h3>Project-specific landing checks</h3>
         <p>A repository can track <code>.elves/landing-profile.json</code> for bounded deterministic
@@ -1268,17 +1286,18 @@ python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" \
           path. The driver repeats only the checks needed for changes since readiness.</p>
 
         <h3>Worktree cleanup after merge</h3>
-        <p>Runs that used a dedicated git worktree reclaim it after the merge. The driver runs
-          <code>./scripts/preflight.sh --gc-worktrees</code> (installed bundles ship
-          <code>worktree_gc.py</code> with that helper), which first reports and then, with
-          <code>--apply</code>, removes only worktrees that are clean, fully merged, and fully
-          pushed. Anything unmerged, dirty, or not registered as a worktree is listed and left
-          alone, so parallel work and your own directories are never touched.</p>
+        <p>After merge, stop all writers. In the linked checkout, the owner runs
+          <code>./scripts/preflight.sh --gc-worktrees --release &lt;full-tip&gt;</code>.
+          From the main checkout, use <code>./scripts/preflight.sh --gc-worktrees</code>
+          with <code>--path &lt;worktree_path&gt;</code> to preview. The installed helper
+          <code>worktree_gc.py</code> checks the remote default or an explicit <code>--base</code>.
+          Add <code>--apply</code> to recheck the release and remove the clean, fully merged
+          and pushed checkout. Ignored files or uncertain ownership block removal.</p>
       </section>
 
       <section id="preferences">
         <h2>Save preferences</h2>
-        <p>Safe convenience choices can be stored once for both hosts in
+        <p>Safe convenience choices can be stored once for all four hosts in
           <code>${XDG_CONFIG_HOME:-~/.config}/elves/config.json</code>. Repository safety rules and
           explicit instructions for the current run still take precedence.</p>
 
@@ -1325,14 +1344,14 @@ open board.html</code></pre>
 
         <div class="code-block">
           <button class="copy" type="button" data-copy="v224-code">Copy</button>
-          <pre><code id="v224-code"># Futile re-drive guard: never burn budget re-running an unchanged workspace
+          <pre><code id="v224-code"># Reuse the same attempt ID if the evaluation reply is lost.
 python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" redrive record-failure --batch B3
-python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" redrive evaluate --batch B3 --budget 3
+python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" redrive evaluate --batch B3 --budget 3 --attempt-id B3-2
 
 # Learnings ledger: auditable, reversible durable memory (freehand files stay valid)
 python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" learnings validate --file learnings.md
-python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" learnings apply --file learnings.md --edits-file edits.json
-python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" learnings rollback --file learnings.md
+python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" learnings apply --file learnings.md --edits-file edits.json --run-id RUN
+python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" learnings rollback --file learnings.md --run-id RUN
 
 # Observed usage: driver supplies the records file; close/reconcile do not fill it
 python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" usage aggregate --records-file usage.jsonl --session .elves-session.json
@@ -1340,9 +1359,9 @@ python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" usage aggregate --records-
 # Salvage: bounded redacted tail of a dead worker's follow log (never a completion report)
 python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" salvage tail --log .elves/runtime/follow.log
 
-# Continuity watchdog (opt-in): OS-owned timer re-checks a full-run after the session dies
+# Continuity install writes templates only. The operator controls activation.
 python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" continuity install --session-id RUN --branch BR --start-head SHA --packet PACKET
-python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" continuity status
+python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" continuity status --session-id RUN
 
 # Review route: pick an available reviewer when an optional provider fails
 python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" review-route --host claude-code \

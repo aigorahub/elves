@@ -132,6 +132,9 @@ exact build and routes.
 
 ## Launch, follow, and recover
 
+Before prepare, set `ELVES_DRIVER_ACK_KEY` to a private random driver secret.
+Keep it outside the packet, worker environment and push credentials.
+
 Create the host-owned rollback ref, prepare one exact session, launch with one auth strategy, and
 park on the sanitized stream:
 
@@ -194,9 +197,8 @@ moves resume only when their recorded digests match. A changed checkpoint
 or material change needs new review. An unchanged accepted checkpoint carries
 to the next attempt with its original evidence.
 
-If the process exits cleanly after committing and pushing but omits a valid final report, do not
-resume it. Run the affected host tests, then reconstruct only the independently provable report
-fields:
+If the process exits cleanly after committing and pushing but leaves a missing or partial report,
+keep the original attempt. Run the affected host tests. Reconstruct only fields with evidence.
 
 ```bash
 python3 scripts/cobbler_agents.py implement full-run-reconcile --json \
@@ -232,9 +234,11 @@ delta is refused with `full_run_rebaseline_ack_stale`, and the refusal hint show
 delta and its digest. An acknowledgement with no pending delta, or while origin cannot be read, is
 refused with `full_run_rebaseline_ack_invalid`. There is no blanket re-baseline.
 
-The trusted full-run contract assigns acknowledgement to the driver. The remote ref
-acknowledgement and `--ack-high-risk-checkpoint` use the same policy trust model. Neither
-command authenticates the caller separately from the worker's OS user.
+Both `--ack-remote-ref-delta` and `--ack-high-risk-checkpoint` require
+the original driver key and the current pending fact for this attempt.
+A run prepared without a verifier cannot acknowledge either wake. A process
+that can read the driver secret or change trusted state under the same account
+can impersonate the driver. See [driver authority](landing-authority.md).
 
 A completed run freezes its remote audit after one successful origin read at the validated exit.
 After that, the monitor does not audit origin refs for that run. A resume clears the freeze.

@@ -296,7 +296,8 @@ target repository is not exempt.
    ignores the session, use `git add -f .elves-session.json`. The committed evidence tip is
    intentional run history.
 3. Obtain the independent review at the evidence tip. Record and verify the host
-   receipt as described in [landing authority](landing-authority.md).
+   receipt with `--repo-root . --session <session-path> --record-readiness <review.json>`
+   as described in [landing authority](landing-authority.md).
 4. After readiness passes, delete only the recorded session, survival guide and
    execution log in one direct child commit. Keep the plan.
 5. Run `elves_landing_check.py --repo-root . --cleanup-of <evidence-sha>` with the

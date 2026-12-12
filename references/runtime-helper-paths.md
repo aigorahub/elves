@@ -44,13 +44,14 @@ helper's `--repo-root <target-repository>` option where supported.
 The installed bundle ships `scripts/acceptance_contract.py` for prelaunch plan/session validation
 and proof-preserving session scaffolding, `scripts/landing_profile.py` for deterministic project
 checks, plus `scripts/elves_landing_check.py` for final readiness.
-Invoke both from the active skill root. Generic Elves runs combine final acceptance checking with
+Invoke all three from the active skill root. Generic Elves runs combine final acceptance checking with
 the target project's own broad gates: tests, lint, type checking, builds, links, secret scanning,
 API checks, or other checks appropriate to that repository.
 
 Repositories may track `.elves/landing-profile.json`; run it directly with
-`python3 "$ELVES_SKILL_ROOT/scripts/landing_profile.py" check --repo-root . --base origin/main
---json`. Strict landing runs it automatically and binds any present profile to exact HEAD, resolved
+`python3 "$ELVES_SKILL_ROOT/scripts/landing_profile.py" check --repo-root . --json`.
+Use `--base <ref>` to select a comparison base explicitly when the remote
+default is unavailable or a different target applies. Strict landing runs it automatically and binds any present profile to exact HEAD, resolved
 base/merge-base identity, normalized results, and host-owned readiness evidence. Schema v1 accepts
 only declarative path checks and post-merge checklist items; it never runs profile-supplied commands.
 The same CLI also exposes host-owned learning commands (`observe`, `propose`, `candidates`,
@@ -62,18 +63,27 @@ learning state stays under gitignored `.elves/runtime/landing-profile/`.
 Installed bundles also ship helpers that other entrypoints exec or load by relative path (not only
 CLI entry points themselves):
 
-- `scripts/worktree_gc.py` — used by `scripts/preflight.sh --gc-worktrees`
-- `scripts/provider_supervisor.py` — used by `scripts/cobbler_runtime/full_run.py` for provider child
-  supervision
+- `scripts/worktree_gc.py` handles `scripts/preflight.sh --gc-worktrees`.
+- `scripts/provider_supervisor.py` supervises full-run provider processes.
+- `scripts/resume_watchdog.py` runs the continuity check from the operator's timer.
 
-If either file is missing from an installed skill root, worktree GC and trusted full-run supervision
-fail closed. Bundle smoke requires both paths.
+To update existing installations, run these commands in the Elves source checkout.
+
+```bash
+python3 scripts/sync_installed_skills.py --apply --target all
+python3 scripts/sync_installed_skills.py --check --target all
+```
+
+For a new install, select `claude`, `codex`, `grok` or `omp` explicitly.
+Keep run records in the target repository. A single legacy watchdog configuration
+still works. After moving tools, check `continuity status --session-id ID` and
+[regenerate the templates](operations-guide.md) with the new paths.
 
 ## Source-only archives
 
 `docs/plans/` (historical plan archive) and `docs/elves/` (durable learnings and run memory for this
-source repo) are **source-checkout only**. They are not part of the installed Claude Code, Codex, or
-Grok Build skill surface. Committed examples and templates remain non-identifying.
+source repo) are **source-checkout only**. They are not part of the installed Claude Code, Codex,
+Grok Build or Oh My Pi skill surface. Committed examples and templates remain non-identifying.
 
 Repository-maintenance helpers such as `scripts/verify_repo.py`, `scripts/release_checklist.py`,
 and `scripts/check_repo_consistency.py` are intentionally not part of an installed bundle. Use one

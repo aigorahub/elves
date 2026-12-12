@@ -5,7 +5,7 @@ license: MIT
 compatibility: Works with Claude Code, Codex, Grok Build, Oh My Pi (omp), Claude.ai, and any Agent Skills compatible platform. Requires git and gh CLI.
 metadata:
   author: John Ennis
-  version: "2.46.0"
+  version: "2.47.0"
   argument-hint: Path to plan file, or plan text directly.
 ---
 
@@ -92,7 +92,7 @@ handoff remains valid for huge/unstable plans.
 `references/joyful-runs-contract.md`, `landing-authority.md`, `follow-mode.md`,
 `proof-and-review.md`, `host-parity.md`, `schema-and-acceptance.md`, `prewalk.md`.
 
-**User guide (v2.46.0):** `https://aigorahub.github.io/elves/` is the short task-first path for
+**User guide (v2.47.0):** `https://aigorahub.github.io/elves/` is the short task-first path for
 installation, kickoff, worker choice, live progress, review, and landing. The references above
 remain the detailed workflow contracts.
 
@@ -168,7 +168,10 @@ staging -> executing -> reconciling -> reviewing <-> revising -> ready -> termin
 ```
 
 These are host phases. The command handlers enforce permissions.
-See [host receipts and worker states](references/landing-authority.md).
+Commit the plan and session before review. On the clean tip the driver uses
+`--record-readiness` with independent evidence outside the checkout. A grant
+cannot supply proof. For a cleanup commit, use `--cleanup-of <evidence-sha>`
+and check fresh merge evidence. See [host receipts and worker states](references/landing-authority.md).
 Worker state, readiness evidence, and landing authority are **independent**:
 
 - `ready=true` never grants merge permission
@@ -263,7 +266,7 @@ falls back honestly to native. See `references/adaptive-worker-routing.md` and
 
 **Optional work drivers:** trusted Grok Build full-run
 (`implement full-run-prepare|full-run-launch|full-run-monitor|full-run-await|full-run-reconcile|full-run-logs`;
-`full-run-stop` for cancellation only); **Oh My Pi (`omp-cli`)** parked full-run with the same
+`full-run-stop` for cancellation or verified interruption recovery); **Oh My Pi (`omp-cli`)** parked full-run with the same
 lifecycle and host-owned authority; Devin CLI, OpenCode, and other adapters when configured; or
 legacy bounded batches. Host owns packets, protected refs, final gates, PR, and merge. Trusted
 full-run worker owns internal batches and feature-branch progress while the host stays **parked**.
@@ -271,6 +274,14 @@ Untrusted lease writers remain detached with host import only. The host checkout
 exit and owns [prepared lease recovery, audit and export retries](references/cobbler-setup-recipes.md#recipe-advanced-untrusted-grok-writer-lease). Oh My Pi as a **main driver** (`omp`
 host) is separate from optional **`omp-cli` / `/omp` worker** routes under other hosts; neither is
 required for Claude/Codex/Grok native runs (`references/omp-worker.md`).
+
+Before supervised prepare, keep `ELVES_DRIVER_ACK_KEY` private to the driver.
+Use it for checkpoint and remote ref acknowledgements. Keep it out of packets
+and push grants. After `full-run-stop` confirms interruption, use
+`implement full-run-launch --resume` with the stored session. For a clean exit
+with missing rows, supply independent proof per criterion to
+`full-run-reconcile --host-tests-pass --acceptance-proof <file>`.
+See [recovery duties](references/autonomy-guide.md#who-checks-recovery).
 
 Launch recipe: `references/grok-implementer-launch-prompt.md`. Credential grants are explicit;
 workers never inherit host HOME/SSH/git identity ambiently.
@@ -981,7 +992,7 @@ worktree from operator-created ones (the schema tolerates extra keys).
 
 ## Persistent Preferences
 
-Safe worker convenience is shared by both hosts at
+Safe worker convenience is shared by all four hosts at
 `${XDG_CONFIG_HOME:-~/.config}/elves/config.json`. Use `cobbler_agents.py preferences
 show|set|reset`; writes are private and atomic. Repository safety vetoes outrank everything;
 convenience precedence is explicit run intent, repository defaults, global preferences, then

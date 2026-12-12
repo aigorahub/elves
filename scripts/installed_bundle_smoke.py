@@ -150,6 +150,7 @@ RUNTIME_HELP_COMMANDS = (
         ["check", "--json"],
     ),
     ("openrouter-help", "scripts/openrouter_lens.py", ["--help"]),
+    ("resume-watchdog-help", "scripts/resume_watchdog.py", ["--help"]),
     ("workspace-guard-help", "scripts/workspace_guard.py", ["--help"]),
 )
 
@@ -589,6 +590,7 @@ def smoke_host(
                 "scripts/elves_landing_check.py": landing_check,
                 "scripts/landing_profile.py": landing_profile,
                 "scripts/openrouter_lens.py": openrouter,
+                "scripts/resume_watchdog.py": bundle_root / "scripts" / "resume_watchdog.py",
                 "scripts/workspace_guard.py": workspace_guard,
             }
             for label, relative, args in RUNTIME_HELP_COMMANDS:

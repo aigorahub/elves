@@ -63,6 +63,7 @@ class InstalledBundleSmokeTests(unittest.TestCase):
                     "installed-cli-explicit-repo-root=ok",
                     result["notes"],
                 )
+                self.assertIn("resume-watchdog-help=ok", result["notes"])
                 self.assertIn("landing-check-help=ok", result["notes"])
                 self.assertIn("landing-profile-check-missing=ok", result["notes"])
                 self.assertTrue(result["skill_present"])

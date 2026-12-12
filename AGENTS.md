@@ -1,5 +1,5 @@
 ---
-version: "2.46.0"
+version: "2.47.0"
 ---
 
 # Elves: Codex repository adapter
@@ -170,6 +170,10 @@ The host checkout owns the lease store. The host verifies detached writer inacti
 
 See [host receipt commands](references/landing-authority.md) for independent
 review, strict grants and the check after cleanup.
+
+For a supervised interruption, follow [stop and resume](references/grok-open-source-worker.md).
+For a failed native attempt, keep the branch and session. Link the new run ID
+to the [source run](references/adaptive-worker-routing.md).
 
 - **Default path:** one kickoff; **chat-to-work** stops at a landable PR, **chat-to-land** merges
   only with explicit authorization; the default worker is a separate

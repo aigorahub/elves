@@ -39,6 +39,9 @@
 - **Docs promoted this run:** [list / "none yet"]
 - **Deferred hygiene:** [none / count + top items; drain at terminal]
 - **Latest Elves Report:** [/tmp/elves-report-...html / "not generated yet"]
+- **Recovery evidence:** [source run, attempt, session, branch, observed outcome
+  and unresolved criteria or n/a]. Keep secrets and host readiness receipts
+  outside the log. For a reconstructed report, cite independent proof per row.
 - **Progress commits:** host-native/legacy uses
   `[branch · Batch N/total · Contract|Implement|Validate|Review|Close] concrete outcome`; the exact
   registered trusted `branch_progress` worker uses the same schema only on its assigned feature

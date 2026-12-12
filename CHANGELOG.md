@@ -4,6 +4,36 @@ All notable changes to the Elves skill are documented here.
 
 ## [Unreleased]
 
+## [2.47.0] - 2026-12-12
+
+### Changed
+
+- Commit the plan and session before review. The host records independent
+  review evidence outside the checkout. The receipt binds the clean commit,
+  every acceptance section and the applicable landing profile. A separate
+  grant controls landing. A cleanup commit needs fresh merge evidence.
+- Use `full-run-stop` to record a verified interruption, then
+  `full-run-launch --resume` with the same session. The watchdog checks each
+  session separately. It only reports by default. Native retries keep the
+  session and branch and link a new run ID to the failed attempt.
+- Release a worktree at its exact tip before cleanup. The helper checks
+  ownership, ignored files and remote history again before removal.
+
+### Fixed
+
+- Concurrent session writes preserve helper, usage and grant updates. The
+  driver records decisions before it acknowledges a delivery. Uncertain
+  merges stay reserved. Audit and export retries preserve accepted leases.
+- Monitors retain checkpoints and terminal failures across restarts. Host
+  reconstruction needs evidence for each criterion. Provider interruptions
+  preserve the retry budget. Review quorum and target confidence are separate.
+- Codex catalog reads stop at the deadline or output budget. Grok and omp
+  stop owned children on cancellation. Devin keeps uncertain create receipts.
+  Manus checks the original task ID and roster coverage before synthesis.
+- Learning edits preserve multiline text and recover interrupted history
+  writes. Local verification runs each selected test module. Release checks
+  include the installed watchdog.
+
 ## [2.46.0] - 2026-11-28
 
 ### Added
