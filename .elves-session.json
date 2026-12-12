@@ -438,7 +438,7 @@
     },
     {
       "criterion": "A stopped, repeated or concurrent operation retains its original identity and evidence or reports the precise unresolved state. Valid retries succeed once. Unknown outcomes stay explicit.",
-      "evidence": "See B1 for concurrent writers, B4 to B9 for interrupted execution and recovery, B10 to B13 for task identity and ownership, B14 to B17 for cleanup and durable progress. Each row names the test files and reviewed revision.",
+      "evidence": "See B1 for concurrent writers, B4 to B9 for interrupted execution and recovery, B10 to B13 for task identity and ownership, B14 to B17 for cleanup and durable progress. Each row names the test files and reviewed revision. The final review section records 282 tests at 0da6196bb2a686f7ac22fe81eb795d6a227c847a and 183 at c4ed60ed4b76ff4e1dcfdd7979f6456ff268c2b2.",
       "id": "M-A2",
       "met": true
     },

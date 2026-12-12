@@ -364,6 +364,12 @@ The issue table above identifies the responsible batches. The links below open t
 
 Batch 10 includes the original [catalog change](https://github.com/aigorahub/elves/commit/b196345fcec0763e4beece5f0c72a9055ee74f3b) from #327. The driver preserved its authorship. The ancestry check for #326 remains in the landing reader. The driver checks branch ancestry again before handoff.
 
+## The final review found nine more cases.
+
+At 0da6196bb2a686f7ac22fe81eb795d6a227c847a, 282 tests passed. They include case variants of one session file (B1), independent review without a saved checkout path (B2 and B13), two pull requests at one commit (B2 and B3), a stale default branch (B14 and B16) and a repeated rollback after a later edit (B15). Use a distinct run ID for each rollback.
+
+At c4ed60ed4b76ff4e1dcfdd7979f6456ff268c2b2, 183 tests passed. They include a checkpoint before a clean exit without a report (B3 and B5), a refused handoff and a missing driver key during a pending retry (B6 and B7), and the space for both Devin discovery events (B16). The release gate rejected two old API exceptions. The API comparison against the audit base passed with no exceptions for 2.47.0 (B18).
+
 ## Master Acceptance
 
 - [x] [M-A1] Each of the 27 open issues at staging and each additional audit finding has evidence at the repaired revision. Multi-part issues have evidence for every part. No closure rests on a title or a prior report.

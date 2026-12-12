@@ -109,3 +109,9 @@ Both reviewers passed 3add5767c1133aeacf53acac7aa8739b4bfddccf. Close commit cbb
 **Validate for B18:** At af5db225cf1a2ee6635ee5e8bbd85642f7f69909, 215 focused tests and 52 issue checks passed. Four installed hosts resolved the helpers and parsed 15 commands. The upgrade retained configuration and packet files. The strict reader rejected unrelated history for #326. The branch includes #327 once. After the guide corrections, 159 tests passed at 99f360cd3689cec6f5c876d3cd9bbb954636c8ec. Another 110 and the consistency check passed at this revision. Native Grok cannot use single-phase retry.
 
 Both reviewers passed 6996557d726023aedf62c8d9cf896cdacd3c9ec3. Close commit f8c0b67b5dafd431eee30a8856cd1c88a3082a7e.
+
+## The final review found nine more cases.
+
+At 0da6196bb2a686f7ac22fe81eb795d6a227c847a, 282 tests passed. They include case variants of one session file (B1), independent review without a saved checkout path (B2 and B13), two pull requests at one commit (B2 and B3), a stale default branch (B14 and B16) and a repeated rollback after a later edit (B15). Use a distinct run ID for each rollback.
+
+At c4ed60ed4b76ff4e1dcfdd7979f6456ff268c2b2, 183 tests passed. They include a checkpoint before a clean exit without a report (B3 and B5), a refused handoff and a missing driver key during a pending retry (B6 and B7), and the space for both Devin discovery events (B16). The release gate rejected two old API exceptions. The API comparison against the audit base passed with no exceptions for 2.47.0 (B18).
