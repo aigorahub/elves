@@ -7579,7 +7579,7 @@ class FullRunLifecycleTests(unittest.TestCase):
     def test_fresh_checkpoint_after_scope_change_survives_poll(self):
         m = full_run_module
         state = self._lost_supervisor()
-        state.planned_high_risk_checkpoints = ["proof"]
+        state.planned_high_risk_checkpoints = ["previous", "proof"]
         state.driver_ack_verifier = m.driver_ack_verifier(state)
         m.save_state(self.repo, state)
         common = dict(timestamp=m._utc_now(), branch=self.branch, head=self.start_head,
@@ -7588,13 +7588,22 @@ class FullRunLifecycleTests(unittest.TestCase):
                       change_id="change", change_kind="assumption")
         proof = dict(common, type="high_risk_checkpoint", checkpoint_id="proof")
         path = full_run_root(self.repo, self.session) / "events.jsonl"
-        path.write_text(json.dumps(change) + "\n" + json.dumps(proof) + "\n")
+        previous = dict(proof, checkpoint_id="previous")
+        path.write_text(json.dumps(previous) + "\n")
         with mock.patch.object(m, "verify_fingerprint", return_value=(True, "fixture")):
             monitor_full_run(self.repo, session_id=self.session)
+            with path.open("a") as stream:
+                stream.write(json.dumps(change) + "\n" + json.dumps(proof) + "\n")
+            monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(load_state(self.repo, self.session).pending_high_risk_checkpoint, "proof")
             monitor_full_run(self.repo, session_id=self.session, acknowledge_high_risk_checkpoint="proof")
             for force in (False, True):
                 monitor_full_run(self.repo, session_id=self.session, force_full=force)
                 self.assertEqual(load_state(self.repo, self.session).acknowledged_high_risk_checkpoints, ["proof"])
+            with path.open("a") as stream:
+                stream.write(json.dumps(previous) + "\n")
+            monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(load_state(self.repo, self.session).pending_high_risk_checkpoint, "previous")
 
     def test_lost_supervisor_requires_absent_domain_and_preserves_failed_stop(self):
         state = self._lost_supervisor()
@@ -8647,6 +8656,19 @@ class FullRunLifecycleTests(unittest.TestCase):
             unacknowledged.exception.code,
             "full_run_checkpoint_incomplete",
         )
+
+        state = load_state(self.repo, self.session)
+        state.carried_checkpoints = {"security-boundary": "old"}
+        state.acknowledged_high_risk_checkpoints = ["security-boundary"]
+        full_run_module.save_state(self.repo, state)
+        path = full_run_root(self.repo, self.session) / "events.jsonl"
+        change = dict(timestamp=full_run_module._utc_now(), session_id=self.session,
+                      branch=self.branch, head=tip, batch=1, summary="contract changed",
+                      type="material_scope_or_assumption_change", change_id="scope",
+                      change_kind="assumption")
+        path.write_text(json.dumps(change) + "\n")
+        with self.assertRaisesRegex(ValidationIssue, "material"):
+            reconcile_full_run_with_git(self.repo, session_id=self.session)
 
     def test_reconcile_binds_commit_chain_events_and_staged_acceptance_ids(self) -> None:
         remote = Path(self.tmp.name) / "evidence-origin.git"
