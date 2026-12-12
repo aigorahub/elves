@@ -1891,6 +1891,60 @@ class LocalCliRunnerTests(unittest.TestCase):
         self.assertNotIn("descendant absence", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def test_shortcut_cancel_and_timeout_stop_descendants_and_release_snapshot(self):
+        for name in ("grok", "omp"):
+            for action, code in (("TERM", 143), ("timeout", 124)):
+                with self.subTest(name=name, action=action), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    subprocess.run(["git", "init", "-q", str(root)], check=True)
+                    (root / "source").write_text("fixture")
+                    subprocess.run(["git", "add", "source"], cwd=root, check=True)
+                    # Supply a local stand-in for the kernel boundary. Keep the actual
+                    # runner, snapshot, subprocess group and cleanup on both platforms.
+                    (root / "sitecustomize.py").write_text(
+                        "from cobbler_runtime import isolation as iso\n"
+                        "iso.resolve_fs_sandbox_backend = lambda: None\n"
+                        "iso.prepare_fs_sandbox = lambda *a, **k: ('fixture', None)\n"
+                        "iso.wrap_argv_with_sandbox = lambda argv, *a, **k: argv\n"
+                    )
+                    fake = self.make_fake(root, name)
+                    fake.write_text(
+                        fake.read_text().split("printf 'unrelated-secret")[0]
+                        + f'exec "{sys.executable}" "{root}/provider.py"\n'
+                    )
+                    (root / "provider.py").write_text(
+                        "import os, signal, sys, time\nfrom pathlib import Path\n"
+                        f"root = Path({str(root)!r})\n"
+                        "(root / 'location').write_text(os.getcwd())\n"
+                        "if os.fork() == 0:\n"
+                        "    time.sleep(1.6)\n"
+                        "    (root / 'orphan').touch()\n"
+                        "    os._exit(0)\n"
+                        "print('diagnostic', file=sys.stderr, flush=True)\n"
+                        "time.sleep(0.1)\n"
+                        f"if {action!r} == 'TERM': os.kill(os.getppid(), signal.SIGTERM)\n"
+                        "time.sleep(2)\n"
+                    )
+                    result = run_script(
+                        f"run_{name}.sh", "fixture", cwd=root, env={
+                            "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+                            "PYTHONPATH": f"{root}{os.pathsep}{SCRIPTS}",
+                            "TMPDIR": str(root), "GROK_HOME": str(root),
+                            "XAI_API_KEY": "fixture-key", "ELVES_OMP_MODEL": "xai/test",
+                            f"ELVES_{name.upper()}_MAX_WAIT_SECONDS": "1",
+                        },
+                    )
+                    self.assertTrue((root / "location").exists(), result.stderr)
+                    snapshot = Path((root / "location").read_text())
+                    # A surviving grandchild inherits the pipe, or loses it when
+                    # the old omp runner closes the capture on abort.
+                    started = (root / "location").stat().st_mtime
+                    time.sleep(max(0, started + 1.9 - time.time()))
+                    self.assertFalse((root / "orphan").exists(), result.stderr)
+                    self.assertFalse(snapshot.parent.exists(), result.stderr)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertIn("diagnostic", result.stderr)
+
     @property
     def grok_inner_sandbox_nests(self) -> bool:
         """macOS Seatbelt refuses Grok's inner profile inside the outer boundary."""
@@ -3373,6 +3427,50 @@ class RemoteApiRunnerTests(unittest.TestCase):
             f"create did not complete inside the wall budget; manifest={manifest}",
         )
         self.assertEqual(manifest["main_task"]["id"], "wide-running")
+
+    def test_devin_interrupted_create_and_poll_keep_one_reconciliation_record(self):
+        for action in ("create", "poll", "lost_cancel"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "sitecustomize.py").write_text(
+                    "import io, os, signal, urllib.request\nfrom pathlib import Path\n"
+                    f"action = {action!r}\n"
+                    "def respond(req, **kwargs):\n"
+                    "    path = req.selector\n"
+                    "    with Path('requests').open('a') as f:\n"
+                    "        f.write(req.method + ' ' + path + '\\n')\n"
+                    "    if path == '/sessions':\n"
+                    "        records = list(Path('.elves/runtime/devin').glob('*.json'))\n"
+                    "        if records: Path('intent').write_bytes(records[0].read_bytes())\n"
+                    "        if action == 'create': os.kill(os.getpid(), signal.SIGTERM)\n"
+                    "        return io.BytesIO(b'{\"session_id\":\"known-1\"}')\n"
+                    "    if req.method == 'GET': os.kill(os.getpid(), signal.SIGTERM)\n"
+                    "    if action == 'lost_cancel': raise TimeoutError()\n"
+                    "    return io.BytesIO(b'{}')\n"
+                    "urllib.request.urlopen = respond\n"
+                )
+                env = {"PYTHONPATH": tmp, "DEVIN_API_KEY": "fixture-key",
+                       "DEVIN_API_BASE": "file://fixture", "DEVIN_MAX_WAIT_SECONDS": "2"}
+                first = run_script("run_devin.sh", "private task", env=env, cwd=root)
+                retry = run_script("run_devin.sh", "private task", env=env, cwd=root)
+                calls = (root / "requests").read_text().splitlines()
+                self.assertEqual(calls.count("POST /sessions"), 1, calls)
+                self.assertEqual(first.returncode, 143, first.stderr)
+                self.assertNotEqual(retry.returncode, 0)
+                self.assertEqual(json.loads((root / "intent").read_bytes())["state"], "creating")
+                record, = (root / ".elves/runtime/devin").glob("*.json")
+                self.assertNotIn("private task", record.read_text())
+                self.assertNotIn("fixture-key", record.read_text())
+                saved = json.loads(record.read_text())
+                if action == "create":
+                    self.assertEqual(calls, ["POST /sessions"])
+                    self.assertEqual(saved["state"], "create_unknown")
+                else:
+                    self.assertEqual(saved["session_id"], "known-1")
+                    self.assertEqual(calls[1:], ["GET /sessions/known-1",
+                                                "POST /sessions/known-1/terminate"])
+                    self.assertEqual(saved["state"], "cancel_unknown" if action == "lost_cancel"
+                                     else "cancel_requested")
 
     def test_devin_uses_official_sessions_api_and_repo_context(self) -> None:
         def responder(method, path, _payload):
