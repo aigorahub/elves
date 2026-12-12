@@ -125,7 +125,8 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
     state = load_state(repo_root, session_id)
     if state.resume_archive:
         return {"ok": False, "state": state.status, "session_id": session_id,
-                "next_action": "driver_wake_resume_archive", "attempt": state.attempt}
+                "next_action": "driver_wake_resume_archive", "attempt": state.attempt,
+                "material_transition": True, "merge_authority": False}
     initial_status = state.status
     initial_next_action = state.next_action
     initial_blocker = state.blocker
@@ -952,10 +953,7 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
         state.status = "complete"
         if unacknowledged_high_risk_checkpoints:
             state.next_action = "driver_wake_high_risk_checkpoint"
-        elif (
-            initial_next_action == "driver_wake_high_risk_checkpoint"
-            and acknowledge_high_risk_checkpoint is not None
-        ):
+        elif initial_next_action == "driver_wake_high_risk_checkpoint" and not missing_high_risk_checkpoints:
             state.next_action = "final_readiness"
         else:
             state.next_action = initial_next_action or "final_readiness"

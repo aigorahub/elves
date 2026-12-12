@@ -976,7 +976,7 @@ def _confidence_candidate(
 ) -> dict[str, Any] | None:
     """Project one already-validated confidence signal for review triage."""
 
-    has_confidence = "confidence" in container
+    has_confidence = container.get("confidence") in CONFIDENCE_LEVELS
     has_unsure = "unsure_about" in container or "unsure_about_count" in container
     if not has_confidence and not has_unsure:
         return None
