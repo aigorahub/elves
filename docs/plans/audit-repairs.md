@@ -302,9 +302,9 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B16-A1] Resolve each row of issue #315, including packet, log, history and digest sizes, retry budgets, backoff, phase waits, callback expiry, merge evidence policy, clock skew, stale windows, turn counts and branch lag. Remove arbitrary refusals. State the reason beside each necessary bound. Support valid input at the boundary.
-- [ ] [B16-A2] Default GC and profile comparison use the repository default branch and respect an explicit base. Verify a non-main repository. Provide a safe path when history fills.
-- [ ] [B16-A3] Account for all six contracts in #314. Identify the writer, reader and recovery for progress records, hang detection, notifications, Stop Gate on resume, prewalk compaction and Lantern quota recovery. Make executable promises accurate and keep manual actions explicit.
+- [x] [B16-A1] Resolve each row of issue #315, including packet, log, history and digest sizes, retry budgets, backoff, phase waits, callback expiry, merge evidence policy, clock skew, stale windows, turn counts and branch lag. Remove arbitrary refusals. State the reason beside each necessary bound. Support valid input at the boundary.
+- [x] [B16-A2] Default GC and profile comparison use the repository default branch and respect an explicit base. Verify a non-main repository. Provide a safe path when history fills.
+- [x] [B16-A3] Account for all six contracts in #314. Identify the writer, reader and recovery for progress records, hang detection, notifications, Stop Gate on resume, prewalk compaction and Lantern quota recovery. Make executable promises accurate and keep manual actions explicit.
 
 ### Batch 17 [B17]: Verification runs the tests that the plan selects.
 
