@@ -1507,6 +1507,9 @@ class ElvesLandingCheckTests(unittest.TestCase):
 
             command = ["--repo-root", str(root), "--session", str(session_path)]
             original = session_path.read_bytes()
+            import sqlite3
+            with mock.patch("sqlite3.connect", side_effect=sqlite3.OperationalError("database is locked")):
+                self.assertEqual(self.mod.main(command), 2)
             self.assertEqual(self.mod.main([*command, "--grant-driver-authorization", "land-pr"]), 0)
             self.assertEqual(session_path.read_bytes(), original)
             missing_merge = self.mod.run_checks(args)
