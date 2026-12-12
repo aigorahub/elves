@@ -322,7 +322,6 @@ class WatchdogSafetyTests(unittest.TestCase):
             events = root / "events.jsonl"
             events.write_bytes(events.read_bytes().splitlines(keepends=True)[0])
             state.status = "stopped"
-            state.supervisor_executable = None
             state.supervision_token = None
             full_run_module.save_state(repo, state)
             config = ct.read_config(repo)
@@ -351,21 +350,28 @@ class WatchdogSafetyTests(unittest.TestCase):
             self.assertEqual(len(notices.read_text().splitlines()), 1)
             self.assertEqual(self._state_snapshot(repo, sid), before)
             ct.write_config(repo, {**config, "auto_resume": True})
-            def capture_launch(repo_root, **kwargs):
-                self.assertTrue(kwargs["resume"])
+            def capture(**kwargs):
                 self.assertEqual(kwargs["session_id"], sid)
                 self.assertEqual(resume_watchdog.run_once(repo)["outcome"], "claim_busy")
-                observed = full_run_module.load_state(repo_root, sid)
+                return full_run_module.ProcessFingerprint(
+                    kwargs["pid"], kwargs["pgid"], "fixture", sys.executable, sid)
+
+            # Exercise launch and its durable handoff with a local reader in place of the provider.
+            with (mock.patch.object(full_run_module, "_provider_supervisor_script",
+                                    return_value="import sys; sys.stdin.buffer.readline()") as program,
+                  mock.patch.object(full_run_module, "capture_fingerprint", side_effect=capture)):
+                outcome = resume_watchdog.run_once(repo)
+                self.assertEqual(outcome["outcome"], "resumed", outcome)
+                observed = full_run_module.load_state(repo, sid)
+                self.assertEqual(os.waitpid(observed.pid, 0)[1], 0)
                 self.assertEqual((observed.adapter, observed.effort, observed.start_head),
                                  ("fixture", "low", original_head))
                 self.assertEqual(observed.packet_sha256, state.packet_sha256)
-                observed.status, observed.pid = "healthy", 2147483646
-                full_run_module.save_state(repo_root, observed)
-                return {"ok": True}
-            with mock.patch.object(full_run_module, "launch_full_run", side_effect=capture_launch) as launcher:
-                self.assertEqual(resume_watchdog.run_once(repo)["outcome"], "resumed")
+                self.assertEqual(observed.session_id, sid)
+                self.assertEqual((observed.attempt, observed.head), (2, tip))
+                self.assertFalse(observed.create_session)
                 self.assertNotEqual(resume_watchdog.run_once(repo)["outcome"], "resumed")
-                launcher.assert_called_once()
+                program.assert_called_once()
 
     def test_terminal_run_refused_byte_identical(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

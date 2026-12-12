@@ -49,6 +49,11 @@ def _notify(repo_root, session_id, outcome):
 
 def run_once(repo_root: Path, *, session_id: str | None = None, now: float | None = None) -> dict:
     repo_root = repo_root.resolve()
+    # Old timers did not supply an ID. Never redirect one to a newly installed session.
+    if session_id is None:
+        legacy = repo_root / ".elves/runtime/continuity" / continuity.CONFIG_FILE_NAME
+        if continuity.repo_regular_file_exists(repo_root, legacy):
+            session_id = continuity.read_json(legacy, repo_root=repo_root).get("session_id")
     config = continuity.read_config(repo_root, session_id)
     sid = config["session_id"]
     outcome = {"ts": now if now is not None else time.time(), "session_id": sid}
@@ -91,7 +96,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--session-id")
     args = parser.parse_args(argv)
     try:
-        outcome = run_once(Path(args.repo_root), session_id=args.session_id)
+        repo = Path(args.repo_root).resolve()
+        if args.session_id is None and not (repo / ".elves/runtime/continuity/config.json").is_file():
+            raise continuity.ContinuityError("continuity_missing_session", "Use the session-specific timer")
+        outcome = run_once(repo, session_id=args.session_id)
     except (continuity.ContinuityError, full_run.StorageError) as exc:
         print(json.dumps({"outcome": "error", "code": exc.code, "error": exc.message}))
         return 1

@@ -173,13 +173,13 @@ reported safely. Shared OAuth never exposes raw transcript text.
 
 After an interruption, stop the exact session and resume its stored attempt.
 Launch verifies the registered worktree, packet, original start and current
-pushed descendant. A second prepare can lose the interruption record.
+pushed descendant. Prepare refuses to replace a stopped attempt.
 
 ```bash
 python3 scripts/cobbler_agents.py implement full-run-stop --json --session-id <uuid>
 
 python3 scripts/cobbler_agents.py implement full-run-launch --json \
-  --session-id <uuid> --resume --grant-grok-auth --grant-github-push
+  --session-id <uuid> --resume
 
 python3 scripts/cobbler_agents.py implement full-run-await --json \
   --session-id <uuid>

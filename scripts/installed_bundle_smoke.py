@@ -48,6 +48,7 @@ CLAUDE_ALIAS_MARKER = "<!-- elves-managed-alias: claude-skill-alias v1 -->"
 REQUIRED_TOP_LEVEL_RUNTIME_PATHS = (
     "scripts/preflight.sh",
     "scripts/preflight_worktree.py",
+    "scripts/resume_watchdog.py",
     "scripts/notify.sh",
     "scripts/install_doctor.py",
     "scripts/validate_survival_guide.py",

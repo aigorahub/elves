@@ -698,7 +698,7 @@ def cmd_continuity(args: argparse.Namespace) -> int:
                     "session_id": args.session_id,
                     "branch": args.branch,
                     "start_head": args.start_head,
-                    "packet": str(Path(args.packet).resolve()),
+                    "packet": str((repo_root / args.packet).resolve()),
                     "interval_seconds": args.interval,
                     "auto_resume": bool(args.auto_resume),
                 },

@@ -128,8 +128,8 @@ def watchdog_argv(config: dict[str, Any]) -> list[str]:
         str(config.get("watchdog") or _script()),
         "--repo-root",
         str(config["repo_root"]),
-        "--session-id",
-        config["session_id"],
+        *([f"--session-id={config['session_id']}"] if config["session_id"].startswith("-")
+          else ["--session-id", config["session_id"]]),
     ]
 
 
