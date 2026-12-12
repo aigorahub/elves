@@ -61,7 +61,7 @@ from cobbler_runtime.landing_profile import evaluate_landing_profile
 from cobbler_runtime.merge_evidence import compute_merge_evidence
 from cobbler_runtime.schema import ValidationIssue
 from cobbler_runtime.storage import StorageError
-from cobbler_runtime.teams import session_update
+from cobbler_runtime.teams import session_object, session_update
 
 
 DEFAULT_SESSION = ".elves-session.json"
@@ -241,7 +241,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def load_json(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=session_object)
     except OSError as exc:
         raise SystemExit(f"Session file could not be read: {path}: {exc}") from exc
     except json.JSONDecodeError as exc:
@@ -1457,7 +1457,7 @@ def _check_host_landing_control(session, repo_root, report, *, args, path, curre
     report.landing.update(receipt=str(receipts.path(kind)), proof_status="ready" if attestation.ready else "unproved")
 
 
-def _grant_session_driver_authorization(session_path: Path, source: str, *, repo_root=None) -> dict[str, Any]:
+def _grant_session_driver_authorization(session_path: Path, source: str, *, repo_root=None, plan=None) -> dict[str, Any]:
     """Validate the selected session while holding the same lock as helper registration."""
     with session_update(session_path, repo_root=repo_root) as (session, save):
         report = Report()
@@ -1469,6 +1469,11 @@ def _grant_session_driver_authorization(session_path: Path, source: str, *, repo
             else:
                 _strict_repo_file(session["plan_path"], base=repo_root, repo_root=repo_root,
                                   label="plan", report=report)
+        if plan is not None:
+            base = repo_root or session_path.parent
+            recorded = session.get("plan_path")
+            if not recorded or resolve_path(str(recorded), base) != resolve_path(plan, base):
+                report.error("plan_path_mismatch", "Explicit --plan must match the session.")
         _landing_control_from_session(session, report)
         if report.errors:
             raise ValueError(", ".join(item.code for item in report.errors))
@@ -1532,7 +1537,7 @@ def run_checks(args: argparse.Namespace) -> Report:
         if args.cleanup_of:
             if not EXACT_COMMIT_RE.fullmatch(args.cleanup_of):
                 raise ValueError("Cleanup needs an exact evidence SHA")
-            session_path = Path(os.path.abspath(repo_root / args.session))
+            session_path = (repo_root / args.session).resolve()
             session_path.relative_to(repo_root)
         else:
             session_path = _strict_repo_file(args.session, base=repo_root, repo_root=repo_root,
@@ -1540,7 +1545,7 @@ def run_checks(args: argparse.Namespace) -> Report:
             if session_path is None:
                 return report
         committed = _blob(repo_root, session_path, args.cleanup_of or head)
-        session = json.loads(committed)
+        session = json.loads(committed, object_pairs_hook=session_object)
         if not isinstance(session, dict):
             raise ValueError("Committed session must be a JSON object")
         if not args.cleanup_of and session_path.read_bytes() != committed:
@@ -1556,7 +1561,12 @@ def run_checks(args: argparse.Namespace) -> Report:
     base = repo_root or session_path.parent
 
     if repo_root is not None:
+        prior_errors = len(report.errors)
         _check_session_git_identity(session, repo_root, report)
+        if len(report.errors) != prior_errors and (
+            session.get("team_callback") or any(e.code == "session_worktree_mismatch" for e in report.errors)
+        ):
+            return report
 
     check_session_batches(session, report)
     check_session_master_acceptance(session, report)
@@ -1704,8 +1714,14 @@ def main(argv: list[str] | None = None) -> int:
         session_path = (root or Path.cwd()) / session_path
     try:
         if args.grant_driver_authorization is not None:
+            if root is not None:
+                report = Report()
+                session_path = _strict_repo_file(session_path, base=root, repo_root=root,
+                                                 label="session", report=report)
+                if session_path is None:
+                    raise ValueError(", ".join(item.code for item in report.errors))
             landing = _grant_session_driver_authorization(
-                session_path, args.grant_driver_authorization, repo_root=root
+                session_path, args.grant_driver_authorization, repo_root=root, plan=args.plan
             )
             if args.json:
                 print(

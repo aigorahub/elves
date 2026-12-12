@@ -591,6 +591,14 @@ class WriterLanesTests(unittest.TestCase):
         self.assertEqual(state["lanes"]["L1"]["reason"], "User cancelled this item")
         tl.readiness_check(session, self.git(self.repo, "rev-parse", "HEAD"))
 
+    def test_lane_write_preserves_ambiguous_session_for_recovery(self):
+        self.link_session()
+        original = self.session_path.read_text()
+        bad = '{"usage_observed":1,"usage_observed":2,' + original.lstrip()[1:]
+        self.session_path.write_text(bad)
+        self.assertIssue("team_input_invalid", self.register)
+        self.assertEqual(self.session_path.read_text(), bad)
+
     def test_linked_session_identity_drift_blocks_mutations(self):
         self.link_session()
         _, worker = self.register()

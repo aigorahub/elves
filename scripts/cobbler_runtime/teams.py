@@ -85,6 +85,15 @@ def save_session(path, document, *, repo_root):
     atomic_write_json(target, document, repo_root=repo_root)
 
 
+def session_object(pairs):
+    value = {}
+    for key, child in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON object key: {key}")
+        value[key] = child
+    return value
+
+
 @contextmanager
 def session_update(path, *, repo_root=None, create=False):
     """Hold the canonical lock across validation and every explicit checkpoint."""
@@ -94,20 +103,12 @@ def session_update(path, *, repo_root=None, create=False):
     target = guard_repo_path(repo_root, path)
     try:
         with session_lock(target):
-            def unique(pairs):
-                value = {}
-                for key, child in pairs:
-                    if key in value:
-                        raise ValueError(f"duplicate JSON object key: {key}")
-                    value[key] = child
-                return value
-
             if create and not target.exists():
                 session = {}
             else:
                 if not target.is_file() or target.is_symlink():
                     raise ValueError("Session must be a regular file")
-                session = json.loads(target.read_text(encoding="utf-8"), object_pairs_hook=unique)
+                session = json.loads(target.read_text(encoding="utf-8"), object_pairs_hook=session_object)
                 if not isinstance(session, dict):
                     raise ValueError("Session must contain a JSON object")
 
@@ -262,7 +263,7 @@ def read_json(path):
     try:
         if target.is_symlink() or not target.is_file() or target.stat().st_size > 1024 * 1024:
             issue('team_input_invalid', 'Team input must be a bounded regular JSON file')
-        value = json.loads(target.read_text())
+        value = json.loads(target.read_text(), object_pairs_hook=session_object)
     except (OSError, ValueError) as exc:
         issue('team_input_invalid', f'Cannot read team JSON input {target}: {exc}')
     if not isinstance(value, dict):

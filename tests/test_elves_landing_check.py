@@ -1302,6 +1302,7 @@ class ElvesLandingCheckTests(unittest.TestCase):
                 subprocess.run(["git", "add", "."], cwd=b, check=True)
                 subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                                 "commit", "-qm", "fixture"], cwd=b, check=True)
+            (b / "other.md").write_text("other")
             (b / "plan.md").write_text("plan")
             commit()
             start = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=b, text=True).strip()
@@ -1319,7 +1320,8 @@ class ElvesLandingCheckTests(unittest.TestCase):
             self.assertEqual(local.read_bytes(), saved)
             commit()
             self.assertEqual(json.loads(invoke(command).stdout)["session"], str(target))
-            result = invoke(grant)
+            self.assertNotEqual(invoke([*grant, "--plan", "other.md"]).returncode, 0)
+            result = invoke([*grant, "--plan", "plan.md"])
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)["session"], str(target))
             self.assertTrue(json.loads(result.stdout)["landing"]["driver_authorized"])
@@ -1330,6 +1332,10 @@ class ElvesLandingCheckTests(unittest.TestCase):
                 bad = target.read_bytes()
                 self.assertNotEqual(invoke(grant).returncode, 0)
                 self.assertEqual(target.read_bytes(), bad)
+                with mock.patch.object(self.mod, "_check_host_landing_control") as checks:
+                    self.mod.run_checks(self.mod.parse_args(command[2:]))
+                    if "worktree_path" in mismatch:
+                        checks.assert_not_called()
 
     def test_land_pr_grant_preserves_active_run_readiness(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
