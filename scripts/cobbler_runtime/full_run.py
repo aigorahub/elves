@@ -4736,6 +4736,16 @@ def _capture_devin_session_id(
     return None
 
 
+def _check_resume_report(repo_root, state, report_path):
+    if repo_regular_file_exists(repo_root, report_path):
+        prior = _read_bounded_json_object(report_path, label="prior report", repo_root=repo_root)
+        if prior.get("status") != "running" or validate_run_report(
+                prior, expected_session_id=state.session_id, expected_branch=state.branch,
+                expected_start_head=state.start_head, expected_attempt=state.attempt,
+                expected_run_id=_expected_run_id(state.session_id), credential_grant_state=state):
+            raise ValidationIssue("full_run_resume_prepare_terminal", "Prior result requires driver review")
+
+
 def _prepare_resume_attempt(repo_root: Path, state: FullRunState, *, inspect_only=False) -> str:
     supported_adapters = {"fixture", "grok-build", "devin-cli", "omp-cli"}
     if state.adapter not in supported_adapters:
@@ -4822,13 +4832,7 @@ def _prepare_resume_attempt(repo_root: Path, state: FullRunState, *, inspect_onl
         if not inspect_only:
             state.supervision_canary_passed = _run_supervision_canary(Path(state.supervisor_executable))
     report_path = _resume_file(repo_root, state, "report.json")
-    if repo_regular_file_exists(repo_root, report_path):
-        prior = _read_bounded_json_object(report_path, label="prior report", repo_root=repo_root)
-        if prior.get("status") != "running" or validate_run_report(
-                prior, expected_session_id=state.session_id, expected_branch=state.branch,
-                expected_start_head=state.start_head, expected_attempt=state.attempt,
-                expected_run_id=_expected_run_id(state.session_id), credential_grant_state=state):
-            raise ValidationIssue("full_run_resume_prepare_terminal", "Prior result requires driver review")
+    _check_resume_report(repo_root, state, report_path)
     events_path = _resume_file(repo_root, state, "events.jsonl")
     terminal_types = _terminal_event_types_present(events_path, repo_root=Path(repo_root))
     if terminal_types:
@@ -5351,18 +5355,23 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+MISSING_SUPERVISOR_EXIT = "supervisor disappeared without a validated exit record"
+
+
 def _process_group_alive(pgid: int | None) -> bool:
     if not pgid:
         return False
     try:
-        os.killpg(int(pgid), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+        # Group numbers can be reused. Inspect membership without a group
+        # signal, and never treat a failed process-table read as absence.
+        result = subprocess.run(["/bin/ps", "-axo", "pgid=,stat="], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=True, timeout=30)
+        rows = [row.split() for row in result.stdout.splitlines() if row.strip()]
+        if not rows or any(len(row) != 2 or not row[0].isdigit() for row in rows):
+            raise ValueError("incomplete process table")
+        return any(int(group) == pgid and not status.startswith("Z") for group, status in rows)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValidationIssue("full_run_supervision_scan_failed", "Cannot verify process group") from exc
 
 
 def _settle_recorded_supervisor_exit(
@@ -6543,6 +6552,9 @@ def stop_full_run(
             from .full_run_monitor import monitor_full_run
             monitor_full_run(repo_root, session_id=session_id, force_full=True)
             state = load_state(repo_root, session_id)
+            if not state.closed_process_identity:
+                raise ValidationIssue("full_run_supervision_unverified",
+                                      "Supervisor exit has no verified domain closure")
             return {
                 "ok": True,
                 "action": "full_run_stop",
@@ -6560,11 +6572,19 @@ def stop_full_run(
         if exit_record_errors or _process_group_alive(pgid):
             raise ValidationIssue("full_run_fingerprint_mismatch",
                                   "; ".join(exit_record_errors) or "Prior process group still live")
-        if state.fingerprint and state.status not in {"complete", "failed", "blocked"}:
+        if state.fingerprint and (not state.launched_at or state.fingerprint.get("pid") != pid
+                                  or state.fingerprint.get("pgid") != pgid
+                                  or state.fingerprint.get("session_id") != session_id):
+            raise ValidationIssue("full_run_fingerprint_mismatch", "No matching launched supervisor")
+        def recoverable():
+            return bool(state.fingerprint and (state.status not in {"complete", "failed", "blocked"}
+                        or (state.status == "failed" and state.blocker == MISSING_SUPERVISOR_EXIT)))
+        if recoverable():
             from .full_run_monitor import monitor_full_run
             monitor_full_run(repo_root, session_id=session_id, force_full=True)
             state = load_state(repo_root, session_id)
-            if state.fingerprint and state.status not in {"complete", "failed", "blocked"}:
+            if recoverable():
+                _check_resume_report(repo_root, state, root / "report.json")
                 if _terminal_event_types_present(root / "events.jsonl", repo_root=repo_root):
                     raise ValidationIssue("full_run_terminal", "A terminal event requires driver review")
                 state.status = state.next_action = "stopped"
@@ -6668,7 +6688,10 @@ def stop_full_run(
     if not still_alive:
         # The exit record may have arrived during the stop handshake.
         settled = stop_full_run(repo_root, session_id=session_id, grace_seconds=grace_seconds)
-        return {**settled, "signaled": signaled, "fingerprint_verified": fingerprint_verified}
+        return {"ok": settled["ok"], "action": "full_run_stop", "session_id": session_id,
+                "signaled": signaled, "fingerprint_verified": fingerprint_verified,
+                "still_alive": settled["still_alive"], "status": settled["status"],
+                "reason": settled.get("reason"), "exit_record_errors": settled.get("exit_record_errors", [])}
     if state.status not in {"complete", "failed", "blocked"}:
         state.status = "stale"
         state.next_action = "driver_wake_error"

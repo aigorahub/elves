@@ -400,7 +400,9 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
                     supervision_scan_ok = False
                 else:
                     supervision_scan_ok = True
-            if pid_still_alive or group_alive or supervised_pids:
+            if not supervision_scan_ok:
+                fp_reason = "cannot confirm absence of descendants"
+            elif pid_still_alive or group_alive or supervised_pids:
                 exit_record_errors.append(
                     "premature exit record while supervised process identity remains alive"
                 )
@@ -886,8 +888,8 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
             state.blocker = f"supervisor exited with live descendants {sorted(supervised_pids)}"
             state.next_action = "driver_wake_error"
         elif state.launched_at:
-            state.status = "stale"
-            state.blocker = "supervisor disappeared without a validated exit record"
+            state.status = "failed"
+            state.blocker = MISSING_SUPERVISOR_EXIT
             state.next_action = "driver_wake_error"
         elif last_type == "blocked":
             state.status = "blocked"
