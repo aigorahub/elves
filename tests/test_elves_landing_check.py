@@ -1308,6 +1308,7 @@ class ElvesLandingCheckTests(unittest.TestCase):
                 subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
                                 "commit", "-qm", "fixture"], cwd=b, check=True)
             (b / "other.md").write_text("other")
+            (b / "alias.md").symlink_to("plan.md")
             (b / "plan.md").write_text("plan")
             commit()
             start = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=b, text=True).strip()
@@ -1326,6 +1327,8 @@ class ElvesLandingCheckTests(unittest.TestCase):
             commit()
             self.assertEqual(json.loads(invoke(command).stdout)["session"], str(target))
             self.assertNotEqual(invoke([*grant, "--plan", "other.md"]).returncode, 0)
+            self.assertNotEqual(invoke([*grant, "--plan", "alias.md"]).returncode, 0)
+            self.assertEqual(invoke([*grant, "--plan", str(Path(raw) / "b" / "plan.md")]).returncode, 0)
             self.assertNotEqual(invoke([*grant, "--merge-evidence-only"]).returncode, 0)
             self.assertNotEqual(invoke([*grant, "--record-readiness"]).returncode, 0)
             result = invoke([*grant, "--plan", "plan.md"])
