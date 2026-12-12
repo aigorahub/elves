@@ -268,6 +268,15 @@ def _runtime_manifest_path(
                 0o600,
                 dir_fd=current_fd,
             )
+        if sys.platform == "darwin":
+            # Use the volume's spelling for the lock and for os.replace. The
+            # same case or Unicode alias must still work after an inode change.
+            identity = os.fstat(leaf_fd)
+            with os.scandir(current_fd) as entries:
+                names = [e.name for e in entries if e.inode() == identity.st_ino]
+            if len(names) != 1:
+                raise ManusError("Manus manifest was replaced or has multiple links.")
+            candidate = candidate.with_name(names[0])
     except ManusError:
         raise
     except FileExistsError as exc:
@@ -520,11 +529,6 @@ def _prepare_resume_task_records(manifest: dict[str, Any]) -> None:
     """Archive only known failures after outstanding result reads."""
     refreshed = False
     synthesis = manifest.get("synthesis_task")
-    if isinstance(synthesis, dict) and synthesis.get("status") == "error":
-        _archive_failed_task(manifest, "synthesis", synthesis)
-        manifest["synthesis_task"] = None
-        refreshed = True
-
     fanout = manifest.get("fanout_tasks") or {}
     failed_item_ids = [
         item_id
@@ -555,6 +559,14 @@ def _prepare_resume_task_records(manifest: dict[str, Any]) -> None:
     ):
         _archive_failed_task(manifest, "main", main)
         manifest["main_task"] = None
+        refreshed = True
+
+    # A previous summary is evidence about the inputs it actually received.
+    if synthesis and (refreshed or synthesis.get("obsolete") or synthesis["status"] == "error"):
+        if synthesis["status"] not in {"stopped", "error"}:
+            raise ManusError("Resume the existing synthesis before replacing its inputs.")
+        _archive_failed_task(manifest, "synthesis", synthesis)
+        manifest["synthesis_task"] = None
         refreshed = True
 
     if refreshed:
@@ -789,7 +801,7 @@ class ManusClient:
             detail = self.request_json(
                 "GET", "/file.detail?" + urllib.parse.urlencode({"file_id": file_id})
             )
-            detail_data = detail.get("data") or detail
+            detail_data = detail.get("data", detail)
             if not isinstance(detail_data, dict):
                 raise ManusError("Manus file.detail returned an invalid data shape.")
             current = detail_data.get("file") or detail_data
@@ -870,17 +882,27 @@ class ManusClient:
         }
 
     def inspect_task(self, task: dict[str, Any]) -> dict[str, Any]:
+        def verify_id(record, *, message=False):
+            if not isinstance(record, dict):
+                return
+            # A message has its own id. Only task_id binds it to the request.
+            for key in (("task_id",) if message else ("id", "task_id")):
+                if key in record and record[key] != task["id"]:
+                    raise ManusError("Manus returned a different task ID.")
+
         detail = self.request_json(
             "GET", "/task.detail?" + urllib.parse.urlencode({"task_id": task["id"]})
         )
         detail_data = detail.get("data") or detail
         if not isinstance(detail_data, dict):
             raise ManusError("Manus task.detail returned an invalid data shape.")
-        payload = detail_data.get("task") or detail_data
+        payload = detail_data.get("task", detail_data)
         if not isinstance(payload, dict):
             raise ManusError("Manus task.detail returned an invalid task shape.")
+        for record in (detail, detail_data, payload):
+            verify_id(record)
         status = str(payload.get("status") or "unknown").lower()
-        if status not in TERMINAL_STATUSES:
+        if status != "stopped":
             task["status"] = status
             return task
         # A timeout persists the manifest. A stopped provider alone does
@@ -893,7 +915,11 @@ class ManusClient:
                 {"task_id": task["id"], "order": "desc", "limit": 200, "verbose": "true"}
             ),
         )
-        message_data = messages.get("data") or messages
+        message_data = messages.get("data", messages)
+        for record in (messages, message_data):
+            verify_id(record)
+            if isinstance(record, dict):
+                verify_id(record.get("task"))
         if isinstance(message_data, dict):
             entries = message_data.get("messages")
         elif isinstance(message_data, list):
@@ -907,6 +933,10 @@ class ManusClient:
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
+            verify_id(entry, message=True)
+            verify_id(entry.get("task"))
+            verify_id(entry.get("assistant_message"), message=True)
+            verify_id(entry.get("structured_output_result"), message=True)
             assistant = entry.get("assistant_message") or {}
             if not isinstance(assistant, dict):
                 assistant = {}
@@ -1146,14 +1176,22 @@ def _orchestrate(
     for task in existing:
         if not task:
             continue
-        # A v1 writer could persist "stopped" before listMessages returned.
-        legacy = (manifest.get("state") == "timed_out" and task["status"] == "stopped"
-                  and not task.get("messages_read"))
-        if legacy or task["status"] in {"result_pending", "waiting"}:
+        # A waiting sibling can change the manifest state before we reach a
+        # v1 stopped task. Only a per-task read can validate its saved types.
+        legacy = task["status"] == "stopped" and task.get("messages_read") is not True
+        synthesis = manifest.get("synthesis_task")
+        settling = task is synthesis and task["status"] not in TERMINAL_STATUSES
+        if legacy or settling or task["status"] in {"result_pending", "waiting"}:
             if max_wait == 0:
                 print(json.dumps({"manifest": str(manifest_path), "state": manifest.get("state")}))
                 return 3 if task["status"] == "waiting" else 124
-            client.inspect_task(task)
+            previous = task.get("structured")
+            if settling:
+                _wait_tasks(client, [task], interval)
+            else:
+                client.inspect_task(task)
+            if synthesis and task is not synthesis and previous != task.get("structured"):
+                synthesis["obsolete"] = True
             if task["status"] == "waiting":
                 manifest["state"] = "waiting"
                 _atomic_write_json(manifest_path, manifest)

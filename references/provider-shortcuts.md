@@ -456,11 +456,14 @@ symlinks, and may not already exist; the destination is exclusively reserved bef
 upload or provider task call.
 Continue an existing record only through `--resume`. Resume paths have the same confinement.
 One process holds a lock beside the manifest through the result read and any
-paid creation. A concurrent caller must wait for that owner to finish before
+paid creation. Mac filename aliases share this lock. A concurrent caller must wait for that owner to finish before
 trying again. `--resume` reuses successful or still-live IDs and fills only
 unrecorded work. If `task.listMessages` times out, `result_pending` keeps the ID
-for another read. Resume also checks older timed-out `stopped` records without
-a message receipt before repair. An ambiguous `pending_create` blocks creation.
+for another read. Resume checks each older `stopped` record without a message
+receipt, even when another item changed the manifest state. Conflicting task IDs
+stop the read. A `waiting` or `error` detail needs no message read. If a repair
+changes an input, the runner archives the old synthesis and only requests a new
+one after all rows pass. An ambiguous `pending_create` blocks creation.
 Check the provider task list before any further action.
 
 Only a stopped task with a matching structured row, a nonempty text report
