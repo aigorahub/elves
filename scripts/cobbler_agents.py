@@ -500,9 +500,16 @@ def cmd_learnings(args: argparse.Namespace) -> int:
         elif action == "apply":
             raw = json.loads(Path(args.edits_file).read_text(encoding="utf-8"))
             edits = raw["edits"] if isinstance(raw, dict) else raw
-            payload = learnings_apply_edits(path, edits, run_id=args.run_id)
+            applied = learnings_apply_edits(path, edits, run_id=args.run_id)
+            # A replay reads a private journal. Publish the same CLI fields
+            # for fresh and recovered results without forwarding private data.
+            payload = {
+                "applied": applied["applied"], "ids": applied["ids"],
+                "original_bytes": applied["original_bytes"], "new_bytes": applied["new_bytes"],
+            }
         elif action == "rollback":
-            payload = learnings_rollback_last(path, run_id=args.run_id)
+            inverse = learnings_rollback_last(path, run_id=args.run_id)
+            payload = {"rolled_back": inverse["rolled_back"], "id": inverse["id"]}
         elif action == "digest":
             payload = learnings_regenerate_digest(path)
         else:
