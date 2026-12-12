@@ -7572,6 +7572,7 @@ class FullRunLifecycleTests(unittest.TestCase):
         with self.assertRaises(ValidationIssue):
             full_run_module._prepare_resume_attempt(self.repo, failed)
 
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
     def test_resume_archive_recovers_after_move_and_keeps_checkpoint(self):
         m = full_run_module
         state = self._lost_supervisor()
@@ -7580,7 +7581,15 @@ class FullRunLifecycleTests(unittest.TestCase):
                      timestamp=m._utc_now(), branch=self.branch, batch=1,
                      session_id=self.session, summary="verified schema")
         state.planned_high_risk_checkpoints = ["proof"]
-        state.acknowledged_high_risk_checkpoints = ["proof"]
+        state.driver_ack_verifier = m.driver_ack_verifier(state)
+        state.grok_auth_strategy = "oauth_shared_file"
+        m.save_state(self.repo, state)
+        (root / "events.jsonl").write_text(json.dumps(event) + "\n")
+        with mock.patch.object(m, "_pid_alive", return_value=True):
+            monitor_full_run(self.repo, session_id=self.session)
+            monitor_full_run(self.repo, session_id=self.session, acknowledge_high_risk_checkpoint="proof")
+        state = load_state(self.repo, self.session)
+        self.assertEqual(state.acknowledged_high_risk_checkpoints, ["proof"])
         state.report_provenance = "worker"
         state.status = "stopped"
         closed = m._retire_process_identity(state, reason="host_authenticated_interruption",
@@ -7610,6 +7619,23 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertEqual(retry.start_head, self.start_head)
         self.assertEqual(json.loads((root / "attempts/attempt-0001/events.jsonl").read_text()), event)
         self.assertFalse((root / "attempts/attempt-0002").exists())
+        (root / "events.jsonl").write_text(json.dumps(event) + "\n")
+        current = monitor_full_run(self.repo, session_id=self.session)
+        self.assertEqual(current["acknowledged_high_risk_checkpoints"], ["proof"])
+        (root / "events.jsonl").write_text(json.dumps(dict(event, summary="different schema")) + "\n")
+        changed = monitor_full_run(self.repo, session_id=self.session)
+        self.assertFalse(changed["acknowledged_high_risk_checkpoints"])
+
+    def test_archive_retains_a_torn_final_event_without_replaying_it(self):
+        m = full_run_module
+        state = self._lost_supervisor()
+        root = full_run_root(self.repo, self.session)
+        (root / "events.jsonl").write_bytes(b'{"type":')
+        stop_full_run(self.repo, session_id=self.session)
+        state = load_state(self.repo, self.session)
+        m._prepare_resume_attempt(self.repo, state)
+        self.assertEqual(state.attempt, 2)
+        self.assertEqual((root / "attempts/attempt-0001/events.jsonl").read_bytes(), b'{"type":')
 
     def test_attempt_archive_fails_closed_without_atomic_noreplace(self) -> None:
         prepare_full_run(
