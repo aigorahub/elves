@@ -56,11 +56,26 @@ def _session_target(path):
     return target
 
 
+def _session_lock_key(target):
+    if sys.platform != "darwin":
+        return str(target)
+    # realpath preserves the caller's directory case on macOS. Ask the
+    # kernel for the actual parent spelling to keep existing lock names.
+    import fcntl
+    fd = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        # Darwin F_GETPATH writes a MAXPATHLEN buffer (1024 bytes).
+        parent = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024)).split(b"\0", 1)[0]
+        return os.path.join(os.fsdecode(parent), target.name)
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def session_lock(path):
     """Serialize canonical session changes across processes and nested callers."""
     target = _session_target(path)
-    lock_key = str(target)
+    lock_key = _session_lock_key(target)
     held = getattr(_SESSION_LOCKS, 'held', None)
     if held is None:
         held = {}
@@ -95,7 +110,7 @@ def session_lock(path):
 
 def save_session(path, document, *, repo_root):
     target = _session_target(guard_repo_path(repo_root, path))
-    if str(target) not in getattr(_SESSION_LOCKS, "held", {}):
+    if _session_lock_key(target) not in getattr(_SESSION_LOCKS, "held", {}):
         raise StorageError("session_unlocked", "Lock the session before loading or saving it")
     atomic_write_json(target, document, repo_root=repo_root)
 
