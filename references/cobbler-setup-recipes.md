@@ -104,6 +104,43 @@ review uses an external high model.
 - Never use headless `--worktree --resume` as isolation on Grok Build `0.2.93`
 - Sandbox: prefer `devbox` for detached commit handoff; `workspace` is not assumed commit-capable
 
+Use the host checkout for both `--repo-root` and `--host-checkout`. The same
+checkout owns the lease store and recovery.
+
+If the host exits after `prepare` publishes a `prepared` lease, check that
+the host never started a writer. From the original host checkout run
+`python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" worker abandon-prepared --lease-id ID --session-id SESSION --expected-revision REV --reason "host evidence"`.
+Use the exact session and revision from the reservation. The command records
+a rejection only after the prepare PID is absent on that host and the registered
+worker remains clean at base. An active lease, a reused PID or missing owner
+evidence blocks recovery. Older records remain readable. The host must
+reconcile older reservations without process evidence separately. Use a fresh
+lease ID after rejection.
+
+The detached writer runs outside the lease CLI. Its audit reports
+`process_check` as `unavailable` without both host process samples. The host
+must check for remaining processes separately. The library compares supplied
+samples and rejects new processes. Older audit receipts without samples report
+`unavailable` on replay. The stored evidence stays unchanged.
+
+After a lost `worker audit` reply, repeat the same lease ID and grant names
+with the original grant values. Repeat `--observed-command` values in their
+original order or omit them to read the receipt. A digest binds the list
+without storing command text. Older receipts without a digest support only
+a read with no command arguments. The host
+checks the stored proof and the live worker before returning an accepted
+audit. A failed retry leaves that evidence intact. A new audit failure can
+reject only the revision it claimed.
+
+Use the same `worker export --lease-id ID --output-dir PATH` after a lost
+reply. Both the CLI and the library reserve the path before writing patches. A retry verifies the
+complete ordered bundle in place. Keep any partial or changed directory for
+host inspection. Add `--host-apply-check` to prove the cumulative tree in a
+disposable checkout. An `exported` lease alone cannot import. After
+`apply_checked`, `worker import` still requires a clean host at the original
+base. Check the index and tree after a lost import reply. The host owns the
+integration commit and `worker refresh --new-tip SHA`.
+
 ## Recipe: Sakana / codex-fugu only (experimental)
 
 - planning/review: `codex-fugu` or `codex-fugu-planning`

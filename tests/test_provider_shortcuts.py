@@ -1891,6 +1891,117 @@ class LocalCliRunnerTests(unittest.TestCase):
         self.assertNotIn("descendant absence", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def shortcut_environment(self, root, name):
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / "source").write_text("fixture")
+        subprocess.run(["git", "add", "source"], cwd=root, check=True)
+        # Supply a local stand-in for the kernel boundary. Keep the actual
+        # runner, snapshot, subprocess group and cleanup on both platforms.
+        (root / "sitecustomize.py").write_text(
+            "from cobbler_runtime import isolation as iso\n"
+            "iso.resolve_fs_sandbox_backend = lambda: None\n"
+            "iso.prepare_fs_sandbox = lambda *a, **k: ('fixture', None)\n"
+            "iso.wrap_argv_with_sandbox = lambda argv, *a, **k: argv\n"
+        )
+        return {
+            "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+            "PYTHONPATH": f"{root}{os.pathsep}{SCRIPTS}",
+            "TMPDIR": str(root), "GROK_HOME": str(root),
+            "XAI_API_KEY": "fixture-key", "ELVES_OMP_MODEL": "xai/test",
+            f"ELVES_{name.upper()}_MAX_WAIT_SECONDS": "1",
+        }
+
+    def test_grok_signal_during_probe_stops_the_probe(self):
+        for flag in ("--help", "--version", "models"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                env = self.shortcut_environment(root, "grok")
+                env["ELVES_GROK_MODEL"] = "grok-4.6"
+                fake = self.make_fake(root, "grok")
+                fake.write_text(fake.read_text().replace("#!/bin/sh", f"""#!/bin/sh
+if [ "$1" = "{flag}" ]; then
+    kill -TERM "$PPID"
+    sleep 0.4
+    touch "{root}/orphan"
+    exit 0
+fi"""))
+                result = run_script("run_grok.sh", "fixture", cwd=root, env=env)
+                time.sleep(0.6)
+                self.assertFalse((root / "orphan").exists(), result.stderr)
+                self.assertEqual(result.returncode, 143, result.stderr)
+
+    def test_shortcut_cancellation_breaks_output_backpressure(self):
+        for name in ("grok", "omp"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                env = self.shortcut_environment(root, name)
+                fake = self.make_fake(root, name)
+                fake.write_text(fake.read_text().split("printf 'unrelated-secret")[0]
+                                + f'exec "{sys.executable}" "{root}/provider.py"\n')
+                (root / "provider.py").write_text(
+                    "import os, json\nfrom pathlib import Path\n"
+                    f"Path({str(root / 'location')!r}).write_text(os.getcwd())\n"
+                    "os.write(2, b'provider detail')\n"
+                    "print(json.dumps({'type':'agent_end', 'data':'x' * 2097152}), flush=True)\n"
+                )
+                env["PATH"] = f"{_SUITE_PYTHON_SHIM.name}{os.pathsep}{env['PATH']}"
+                with subprocess.Popen([str(SCRIPTS / f"run_{name}.sh"), "fixture"],
+                                      cwd=root, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner:
+                    try:
+                        import select
+                        self.assertTrue(select.select([runner.stdout], [], [], 5)[0])
+                        runner.terminate()
+                        self.assertEqual(runner.wait(timeout=2), 143)
+                    finally:
+                        _, stderr = runner.communicate(timeout=5)
+                self.assertIn(b"provider detail", stderr)
+                self.assertFalse(Path((root / "location").read_text()).parent.exists())
+
+    def test_shortcut_cancel_and_timeout_stop_descendants_and_release_snapshot(self):
+        for name in ("grok", "omp"):
+            for action, code in (("TERM", 143), ("timeout", 124), ("detached", 143),
+                                 ("detached_timeout", 124), ("exit", 143), ("orphan", 143)):
+                with self.subTest(name=name, action=action), tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp).resolve()
+                    env = self.shortcut_environment(root, name)
+                    fake = self.make_fake(root, name)
+                    fake.write_text(
+                        fake.read_text().split("printf 'unrelated-secret")[0]
+                        + f'exec "{sys.executable}" "{root}/provider.py"\n'
+                    )
+                    (root / "provider.py").write_text(
+                        "import os, signal, sys, time\nfrom pathlib import Path\n"
+                        f"root = Path({str(root)!r})\n"
+                        "(root / 'location').write_text(os.getcwd())\n"
+                        f"action = {action!r}\n"
+                        "print('diagnostic', file=sys.stderr, flush=True)\n"
+                        "if action == 'exit': os.close(1); os.close(2)\n"
+                        "if os.fork() == 0:\n"
+                        "    if action == 'orphan' and os.fork(): os._exit(0)\n"
+                        "    if action.startswith('detached') or action == 'orphan': os.setsid()\n"
+                        "    time.sleep(1.6)\n"
+                        "    (root / 'orphan').touch()\n"
+                        "    os._exit(0)\n"
+                        "time.sleep(0.1)\n"
+                        "if action in ('TERM','detached','exit','orphan'): os.kill(os.getppid(), signal.SIGTERM)\n"
+                        "if action == 'exit': os._exit(0)\n"
+                        "time.sleep(2)\n"
+                    )
+                    result = run_script(
+                        f"run_{name}.sh", "fixture", cwd=root, env=env,
+                    )
+                    self.assertTrue((root / "location").exists(), result.stderr)
+                    snapshot = Path((root / "location").read_text())
+                    # A surviving grandchild inherits the pipe, or loses it when
+                    # the old omp runner closes the capture on abort.
+                    started = (root / "location").stat().st_mtime
+                    time.sleep(max(0, started + 1.9 - time.time()))
+                    self.assertFalse((root / "orphan").exists(), result.stderr)
+                    self.assertFalse(snapshot.parent.exists(), result.stderr)
+                    self.assertEqual(result.returncode, code, result.stderr)
+                    self.assertIn("diagnostic", result.stderr)
+
     @property
     def grok_inner_sandbox_nests(self) -> bool:
         """macOS Seatbelt refuses Grok's inner profile inside the outer boundary."""
@@ -2146,6 +2257,238 @@ class LocalCliRunnerTests(unittest.TestCase):
     sys.version_info < (3, 10),
     "provider runner heredocs require Python >= 3.10 (repo floor); skipping on older interpreter",
 )
+class ManusRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.manifest = self.root / ".elves/runtime/manus/test.json"
+        (self.root / "items").write_text('["a"]')
+        self.args = ["--items-file", "items", "--manifest", str(self.manifest), "test"]
+        # File-only transport, shared across runner processes. The first detail
+        # read can pause so both old readers see the same incomplete wide task.
+        (self.root / "sitecustomize.py").write_text("""
+import io, json, os, signal, time, urllib.request
+from pathlib import Path
+def respond(req, **kwargs):
+    case = os.environ["CASE"]
+    path = req.selector.split("?")[0]
+    with open("calls", "a") as log:
+        print(req.selector, file=log)
+    first = "task_id=t1&" in req.selector + "&"
+    if path == "/task.create":
+        if case == "lost": signal.raise_signal(signal.SIGALRM)
+        data = {"task_id": "t" + str(Path("calls").read_text().count("/task.create"))}
+    elif path == "/task.detail":
+        if case == "race" and first:
+            Path("reading").touch()
+            time.sleep(0.6)
+        data = {"status": "waiting" if case == "waiting" or (case == "race" and not first) else "stopped"}
+        if case == "resuming" and first and not Path("running").exists():
+            Path("running").touch()
+            data = {"status": "running"}
+        if case.startswith("waiting-"): data = {"status": "waiting"}
+        if case.startswith("error-") or (case == "fallback" and first):
+            data = {"status": "error"}
+        if case == "other-detail": data = {"data": {"task": {"id": "foreign", **data}}}
+    elif path == "/task.listMessages":
+        if case == "timeout": signal.raise_signal(signal.SIGALRM)
+        row = {"id": "a", "status": "uncertain", "report": "evidence"}
+        if case == "two" and not first: row["id"] = "b"
+        if case == "coerced": row = {"id": 1, "status": "complete", "report": ["bad"]}
+        if case == "stale" and first: row["status"] = "failed"
+        if case == "complete": row["status"] = "complete"
+        if case == "wrong": row["id"] = "b"
+        if case == "failed": row["status"] = "failed"
+        if case == "malformed": row["report"] = ["bad"]
+        if case == "wide": row = {"items": [row], "summary": "recovered"}
+        if case == "race": row = None
+        data = {"messages": [{"assistant_message": {"content": "prose"},
+                              "structured_output_result": {"success": True, "value": row}}]}
+        if case == "other-list": data = {"data": {"task_id": "foreign", **data}}
+        if case == "other-entry": data["messages"][0]["task_id"] = "foreign"
+        if case.endswith("-empty"): data = {"data": []}
+        if case.endswith("-timeout"): signal.raise_signal(signal.SIGALRM)
+    elif path == "/file.upload":
+        data = {"file": {"id": "attachment"}, "upload_url": "file://fixture/put"}
+    elif path == "/file.detail": data = {"status": "uploaded"}
+    elif path == "/put": data = {}
+    else: raise AssertionError(path)
+    return io.BytesIO(json.dumps(data).encode())
+urllib.request.urlopen = respond
+""")
+
+    def invoke(self, case, *args, wait="4"):
+        return run_script("run_manus.sh", *(args or ("--resume", str(self.manifest))),
+                          cwd=self.root, env={"MANUS_API_KEY": "fixture", "CASE": case,
+                          "MANUS_API_BASE": "file://fixture", "PYTHONPATH": str(self.root),
+                          "MANUS_MAX_WAIT_SECONDS": wait, "MANUS_CREATE_INTERVAL_SECONDS": "0.1"})
+
+    def test_timeout_after_stopped_reads_original_before_repair(self):
+        first = self.invoke("timeout", "--wide", "--no-fallback", *self.args)
+        self.assertEqual(first.returncode, 124, first.stderr)
+        retry = self.invoke("wide")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        calls = (self.root / "calls").read_text()
+        self.assertEqual(calls.count("/task.create"), 1, calls)
+        self.assertEqual(calls.count("/task.listMessages?task_id=t1&"), 2)
+        self.assertEqual(json.loads(retry.stdout)["items"][0]["status"], "uncertain")
+
+    def test_v1_timeout_with_stopped_fanout_reuses_the_recorded_id(self):
+        first = self.invoke("timeout", "--fanout", *self.args)
+        self.assertEqual(first.returncode, 124, first.stderr)
+        saved = json.loads(self.manifest.read_text())
+        task = saved["fanout_tasks"]["a"]
+        self.assertEqual(task["status"], "result_pending")
+        task["status"] = "stopped"
+        self.manifest.write_text(json.dumps(saved))
+        retry = self.invoke("complete")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        calls = (self.root / "calls").read_text()
+        self.assertEqual(json.loads(retry.stdout)["items"][0]["status"], "complete")
+        self.assertEqual(calls.count("/task.listMessages?task_id=t1&"), 2, calls)
+        self.assertEqual(calls.count("/task.create"), 2, calls)
+        self.assertEqual(json.loads(self.manifest.read_text())["fanout_tasks"]["a"]["id"], "t1")
+
+    def test_waiting_item_does_not_hide_another_v1_pending_read(self):
+        (self.root / "items").write_text('["a","b"]')
+        first = self.invoke("two", "--fanout", *self.args, wait="0")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        saved = json.loads(self.manifest.read_text())
+        saved["state"] = "timed_out"
+        saved["fanout_tasks"]["a"]["status"] = "waiting"
+        saved["fanout_tasks"]["b"]["status"] = "stopped"
+        self.manifest.write_text(json.dumps(saved))
+        self.assertEqual(self.invoke("waiting").returncode, 3)
+        retry = self.invoke("two")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        calls = (self.root / "calls").read_text()
+        self.assertIn("/task.listMessages?task_id=t2&", calls)
+        self.assertEqual(json.loads(self.manifest.read_text())["fanout_tasks"]["b"]["id"], "t2")
+        self.assertEqual(calls.count("/task.create"), 3, calls)
+
+    def test_v1_coerced_result_must_be_read_again_before_synthesis(self):
+        (self.root / "items").write_text('["1"]')
+        first = self.invoke("coerced", "--fanout", *self.args, wait="0")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        saved = json.loads(self.manifest.read_text())
+        saved["state"] = "complete"
+        saved["fanout_tasks"]["1"].update(status="stopped", structured={
+            "id": "1", "report": "['bad']", "status": "complete",
+        })
+        self.manifest.write_text(json.dumps(saved))
+        retry = self.invoke("coerced")
+        calls = (self.root / "calls").read_text()
+        self.assertIn("/task.listMessages?task_id=t1&", calls)
+        self.assertNotIn("/file.upload", calls)
+        self.assertEqual(retry.returncode, 4, retry.stderr)
+
+    def test_task_identity_mismatch_cannot_supply_a_matching_row(self):
+        for case in ("other-detail", "other-list", "other-entry"):
+            with self.subTest(case=case):
+                self.args[3] = str(self.manifest.with_name(case + ".json"))
+                result = self.invoke(case, "--fanout", *self.args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn("/file.upload", (self.root / "calls").read_text())
+
+    def test_known_waiting_and_error_do_not_require_messages(self):
+        for case in ("waiting-timeout", "waiting-empty", "error-empty", "error-timeout"):
+            with self.subTest(case=case):
+                self.args[3] = str(self.manifest.with_name(case + ".json"))
+                result = self.invoke(case, "--fanout", *self.args)
+                self.assertEqual(result.returncode, 3 if case.startswith("waiting") else 4, result.stderr)
+        self.assertNotIn("/task.listMessages", (self.root / "calls").read_text())
+        retry = self.invoke("fixed", "--resume", self.args[3])
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+
+    def test_repaired_item_invalidates_the_old_synthesis(self):
+        first = self.invoke("failed", "--fanout", *self.args)
+        self.assertEqual(first.returncode, 4, first.stderr)
+        saved = json.loads(self.manifest.read_text())
+        saved["state"] = "complete"
+        saved["fanout_tasks"]["a"].pop("messages_read")
+        saved["synthesis_task"] = {
+            "id": "old", "status": "stopped", "messages_read": True,
+            "structured": {"items": [{"id": "a", "report": "obsolete", "status": "complete"}]},
+        }
+        self.manifest.write_text(json.dumps(saved))
+        retry = self.invoke("stale")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout)["items"][0]["report"], "evidence")
+        saved = json.loads(self.manifest.read_text())
+        self.assertEqual(saved["synthesis_task"]["id"], "t3")
+        self.assertIn("old", [task["id"] for task in saved["failed_task_attempts"]])
+
+    def test_successful_repairs_after_wide_error_reuse_their_summary(self):
+        first = self.invoke("fallback", "--wide", *self.args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        calls = (self.root / "calls").read_text()
+        self.assertEqual(calls.count("/task.create"), 3)
+        retry = self.invoke("fallback")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual((self.root / "calls").read_text().count("/task.create"), 3)
+
+    def test_waiting_item_changes_after_a_running_poll(self):
+        first = self.invoke("waiting", "--fanout", *self.args)
+        self.assertEqual(first.returncode, 3, first.stderr)
+        saved = json.loads(self.manifest.read_text())
+        previous = {"id": "a", "status": "complete", "report": "old"}
+        saved["fanout_tasks"]["a"]["structured"] = previous
+        saved["synthesis_task"] = {
+            "id": "old", "status": "stopped", "messages_read": True,
+            "structured": {"items": [previous]},
+        }
+        self.manifest.write_text(json.dumps(saved))
+        retry = self.invoke("resuming")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout)["items"][0]["report"], "evidence")
+        self.assertEqual(json.loads(self.manifest.read_text())["synthesis_task"]["id"], "t2")
+
+    def test_two_resumes_cannot_create_the_same_repair(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        first = self.invoke("race", "--wide", *self.args, wait="0")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            owner = pool.submit(self.invoke, "race")
+            deadline = time.monotonic() + 4
+            while not (self.root / "reading").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.root / "reading").exists())
+            alias = self.manifest.with_name("TEST.json")
+            other = self.invoke("race", "--resume", str(alias if alias.exists() else self.manifest))
+            self.assertEqual(owner.result().returncode, 3)
+        calls = (self.root / "calls").read_text()
+        self.assertEqual(calls.count("/task.create"), 2, calls)
+        self.assertIn(other.returncode, (2, 3), other.stderr)
+        self.assertEqual(json.loads(self.manifest.read_text())["fanout_tasks"]["a"]["id"], "t2")
+
+    def test_lost_create_stays_blocked(self):
+        first = self.invoke("lost", "--fanout", *self.args)
+        self.assertEqual(first.returncode, 124, first.stderr)
+        retry = self.invoke("wide")
+        self.assertEqual(retry.returncode, 2, retry.stderr)
+        self.assertEqual((self.root / "calls").read_text().splitlines(), ["/task.create"])
+
+    def test_prose_cannot_cover_invalid_or_waiting_items(self):
+        for case in ("wrong", "failed", "malformed", "waiting"):
+            with self.subTest(case=case):
+                self.manifest = self.manifest.with_name(case + ".json")
+                self.args[3] = str(self.manifest)
+                result = self.invoke(case, "--fanout", *self.args)
+                self.assertEqual(result.returncode, 3 if case == "waiting" else 4, result.stderr)
+                saved = json.loads(self.manifest.read_text())
+                self.assertEqual(saved["coverage"]["missing"], ["a"])
+                self.assertIsNone(saved["synthesis_task"])
+        self.assertNotIn("/file.upload", (self.root / "calls").read_text())
+        self.manifest = self.manifest.with_name("failed.json")
+        retry = self.invoke("fixed")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout)["items"][0]["status"], "uncertain")
+        saved = json.loads(self.manifest.read_text())
+        self.assertEqual(saved["failed_task_attempts"][0]["item_id"], "a")
+
+
 class RemoteApiRunnerTests(unittest.TestCase):
     def test_manus_uses_v2_private_max_task_contract(self) -> None:
         def responder(method, path, _payload):
@@ -3373,6 +3716,56 @@ class RemoteApiRunnerTests(unittest.TestCase):
             f"create did not complete inside the wall budget; manifest={manifest}",
         )
         self.assertEqual(manifest["main_task"]["id"], "wide-running")
+
+    def test_devin_interrupted_create_and_poll_keep_one_reconciliation_record(self):
+        for action in ("create", "poll", "lost_cancel", "timeout", "finished"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "sitecustomize.py").write_text(
+                    "import io, os, signal, urllib.request\nfrom pathlib import Path\n"
+                    f"action = {action!r}\n"
+                    "def respond(req, **kwargs):\n"
+                    "    path = req.selector\n"
+                    "    with Path('requests').open('a') as f:\n"
+                    "        f.write(req.method + ' ' + path + '\\n')\n"
+                    "    if path == '/sessions':\n"
+                    "        records = list(Path('.elves/runtime/devin').glob('*.json'))\n"
+                    "        if records: Path('intent').write_bytes(records[0].read_bytes())\n"
+                    "        if action == 'timeout': raise TimeoutError()\n"
+                    "        if action == 'create': os.kill(os.getpid(), signal.SIGTERM)\n"
+                    "        return io.BytesIO(b'{\"session_id\":\"known-1\"}')\n"
+                    "    if action == 'finished': return io.BytesIO(b'{\"status\":\"finished\"}')\n"
+                    "    if req.method == 'GET': os.kill(os.getpid(), signal.SIGTERM)\n"
+                    "    if action == 'lost_cancel': raise TimeoutError()\n"
+                    "    return io.BytesIO(b'{\"detail\":\"Session terminated successfully\"}')\n"
+                    "urllib.request.urlopen = respond\n"
+                )
+                env = {"PYTHONPATH": tmp, "DEVIN_API_KEY": "fixture-key",
+                       "DEVIN_API_BASE": "file://fixture", "DEVIN_MAX_WAIT_SECONDS": "2"}
+                first = run_script("run_devin.sh", "private task", env=env, cwd=root)
+                retry = run_script("run_devin.sh", "private task", env=env, cwd=root)
+                calls = (root / "requests").read_text().splitlines()
+                self.assertEqual(calls.count("POST /sessions"), 1, calls)
+                expected = {"timeout": 124, "finished": 0}.get(action, 143)
+                self.assertEqual(first.returncode, expected, first.stderr)
+                self.assertNotEqual(retry.returncode, 0)
+                self.assertEqual(json.loads((root / "intent").read_bytes())["state"], "creating")
+                record, = (root / ".elves/runtime/devin").glob("*.json")
+                self.assertNotIn("private task", record.read_text())
+                self.assertNotIn("fixture-key", record.read_text())
+                saved = json.loads(record.read_text())
+                if action == "finished":
+                    self.assertEqual(calls, ["POST /sessions", "GET /sessions/known-1"])
+                    self.assertEqual(saved, {"state": "finished", "session_id": "known-1"})
+                elif action in {"create", "timeout"}:
+                    self.assertEqual(calls, ["POST /sessions"])
+                    self.assertEqual(saved["state"], "create_unknown")
+                else:
+                    self.assertEqual(saved["session_id"], "known-1")
+                    self.assertEqual(calls[1:], ["GET /sessions/known-1",
+                                                "DELETE /sessions/known-1"])
+                    self.assertEqual(saved["state"], "cancel_unknown" if action == "lost_cancel"
+                                     else "cancel_requested")
 
     def test_devin_uses_official_sessions_api_and_repo_context(self) -> None:
         def responder(method, path, _payload):

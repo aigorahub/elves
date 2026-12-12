@@ -10,7 +10,9 @@ Defines once (not in prose forks):
 - safety-kernel inventory with canonical destinations and proving tests
 - migration ledger entries for 2.2 → 2.3
 
-This module is pure policy: no process I/O, no credentials, no network.
+This is a descriptive index of host phases and responsibilities. These tables do
+not authorize a command. The launch, monitor, reconciliation and landing guards
+enforce their own runtime contracts. See references/landing-authority.md.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ RUN_STATES: tuple[str, ...] = (
     "terminal",
 )
 
-# Allowed transitions. reviewing <-> revising is the only cycle.
+# Host phases can also return to execution after reconciliation.
 STATE_TRANSITIONS: dict[str, frozenset[str]] = {
     "staging": frozenset({"executing", "terminal"}),
     "executing": frozenset({"reconciling", "terminal"}),
@@ -373,7 +375,7 @@ MIGRATION_LEDGER: tuple[MigrationEntry, ...] = (
         old_location="risk_policy RISK_TIERS trivial_docs|standard_trusted|high_risk_trusted|untrusted",
         new_location="canonical_contract RISK_LEVELS × TRUST_MODES; legacy map retained",
         summary="Risk is low|standard|high; trust_mode is independently trusted|untrusted",
-        proof="tests/test_joyful_runs_contract.py::RiskTrustIndependenceTests",
+        proof="tests/test_joyful_runs_contract.py::CanonicalContractTests::test_risk_and_trust_independent",
     ),
     MigrationEntry(
         id="parked-monitor",
@@ -525,7 +527,7 @@ MIGRATION_LEDGER: tuple[MigrationEntry, ...] = (
         old_location="Run Mode, Stop Gate, continuation_guard",
         new_location="SKILL.md run control + session continuation_guard",
         summary="Finite/open-ended semantics and positive stop permission remain durable",
-        proof="tests/test_goal_policy.py",
+        proof="tests/test_faster_goal_runs_policy.py",
     ),
     MigrationEntry(
         id="run-memory-and-strategic-forgetting",
@@ -541,7 +543,7 @@ MIGRATION_LEDGER: tuple[MigrationEntry, ...] = (
         old_location="Coordinator-to-Implementer Handoff Standard",
         new_location="SKILL.md worker contract + joyful-runs-contract reference",
         summary="Intent, rationale, Build On, owned/forbidden surfaces, proof, pitfalls, and identity remain required",
-        proof="tests/test_worker_packet_contract.py",
+        proof="tests/test_acceptance_contract.py",
     ),
     MigrationEntry(
         id="untrusted-detached-import-boundary",
@@ -589,7 +591,7 @@ MIGRATION_LEDGER: tuple[MigrationEntry, ...] = (
         old_location="poll comments and checks after every host push",
         new_location="terminal feedback read plus final-tip required-check wait",
         summary="All review surfaces remain required without waking a healthy worker per push",
-        proof="tests/test_behavior_policy.py",
+        proof="tests/test_joyful_runs_contract.py",
     ),
     MigrationEntry(
         id="release-docs-and-installed-parity",

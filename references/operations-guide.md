@@ -8,20 +8,35 @@ Moved from the README so the front page stays a front page; content unchanged.
 
 This is the most common failure mode for overnight runs. If your machine sleeps, the session stops. Handle this before you walk away.
 
-**Continuity watchdog (opt-in, trusted full-runs only).** When the session dies anyway, an
-operator-owned OS timer can re-enter a resumable full-run:
-`cobbler_agents.py continuity install --session-id … --branch … --start-head … --packet …`
-writes the watchdog config plus launchd/systemd user-timer **templates** and prints the exact
-activation commands — Elves never runs `launchctl` or `systemctl` and activates nothing itself;
-the OS owns the timer. Default posture is detect-and-report (`--check` + notification);
-relaunching requires the explicit `--auto-resume` opt-in. Every fire is a stateless
-claim-before-act check (overlapping fires are single-flight). A coalesced or delayed OS
-timer is still a full check; launchd `StartInterval` coalescing after sleep has not been
-live-trialed. Every safety decision belongs to `full-run-prepare --resume`: a possibly-live
-run refuses, and the watchdog **never resumes a terminal run** — terminal or unverifiable
-event logs refuse byte-for-byte unchanged (v2.23 semantics). It holds no landing, merge, or
-credential authority, and cannot revive host-native driver sessions (those need the recovery
-read order in a fresh session). `continuity status|remove` manage it; removal is idempotent.
+For a trusted full run, use `continuity install --session-id ID --branch BRANCH
+--start-head SHA --packet FILE` through `cobbler_agents.py`. It writes separate
+launchd and systemd templates for each session. The Linux template requires
+systemd 250 or later. It keeps the service active while the resumed supervisor
+runs. Only the operator activates timers.
+`continuity status --session-id ID` reports the latest result and missing tools.
+Regenerate the templates after moving the interpreter or the installed skill.
+`continuity remove --session-id ID` keeps the logs. A single old configuration
+still works. Select the session explicitly when more than one exists.
+
+For a run with a saved driver verifier, the watchdog needs the original
+`ELVES_DRIVER_ACK_KEY` for both reports and automatic resume. The generated
+service files do not supply the key. Configure the service to start a private
+wrapper outside the repository. Have the wrapper load the key from the host
+secret store into its environment and execute the generated watchdog command
+with its original arguments. Keep the key out of the service files, packets
+and worker environment. If inspection reports `full_run_ack_authority_required`,
+restore that key before the next check.
+
+The watchdog inspects the saved interruption and current descendant commit without
+writing worker files. It never runs prepare. Use `implement full-run-stop` to
+record a verified interruption. Only `--auto-resume` permits a direct authenticated
+`full-run-launch --resume` on the stored route. A live or uncertain domain blocks
+relaunch. The watchdog **never resumes a terminal run**. The worker keeps the original
+packet, branch, provider session and credential strategy. Overlapping fires share a
+session claim. Set `ELVES_NOTIFY_CMD` or `ELVES_SLACK_WEBHOOK` in the timer environment
+for notices. The watchdog records each changed result before it calls `notify.sh`.
+Inspect the log after an unconfirmed delivery. A repeated result cannot resend it.
+The driver owns recovery of its own session and the Stop Gate.
 
 ### macOS
 

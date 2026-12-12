@@ -19,10 +19,21 @@ For supervised native CLI workers, launch returns the exact watcher command:
 
 ```bash
 python3 scripts/cobbler_agents.py native-worker follow --repo-root <repo> --run-id <id>
+python3 scripts/cobbler_agents.py native-worker follow --repo-root <repo> --run-id <id> --timeout 300
+python3 scripts/cobbler_agents.py native-worker stop --repo-root <repo> --run-id <id> --json
 python3 scripts/cobbler_agents.py native-worker status --repo-root <repo> --run-id <id> --json
 ```
 
 (`python3 scripts/...` is source-checkout shorthand; prefer `$ELVES_SKILL_ROOT` when installed.)
+
+Native follow returns at the deadline or when status needs attention. The default
+deadline and inactivity window are 300 seconds. Set `--stale-after` to adjust the
+window. The last phase start or complete output record counts as activity. A retry
+backoff has its own wait. Silence marks the worker stale. It does not prove exit.
+Inspect the run before using `stop`. Stop requests go to the supervisor for that
+attempt. A timed out stop remains pending until the supervisor confirms exit.
+Status retains a live child after supervisor loss. The driver must resolve a live
+or unknown child identity before another writer can start.
 
 ## Guarantees
 

@@ -691,6 +691,24 @@ class QuorumPolicyTests(unittest.TestCase):
         self.assertEqual(confidence, "low")
         self.assertIn("No successful independent reports", notes)
 
+    def test_required_and_target_quorums_keep_distinct_votes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for required in (False, True):
+                with self.subTest(required_lane=required):
+                    lanes = [LaneSpec(lane_id=role, role=role, adapter="host-native",
+                                      profile="host-native", host_executor=_host_executor(role))
+                             for role in ("architect", "tester")]
+                    lanes.append(LaneSpec(lane_id="missing", role="skeptic", adapter="host-native",
+                                          profile="host-native", required=required))
+                    result = run_council_sync(lanes, repo_root=Path(tmp), task="local votes",
+                                              phase_required=True, required_quorum=2, target_quorum=3)
+                    self.assertEqual(len(set(result.successful_execution_ids)), 2)
+                    self.assertEqual(len(result.successful_reports), 2)
+                    self.assertEqual(result.ok, not required)
+                    self.assertEqual(result.blocked, required)
+                    self.assertFalse(result.council_verified)
+                    self.assertEqual(result.confidence, "blocked" if required else "reduced")
+
     def test_advisory_target_quorum_degrades_without_blocking(self) -> None:
         ok, verified, blocked, confidence, notes = evaluate_quorum(
             successful_count=1,

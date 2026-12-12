@@ -34,8 +34,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     check.add_argument(
         "--base",
-        default="origin/main",
-        help="Base ref to resolve once to an exact commit (default: origin/main).",
+        help="Resolve once to an exact commit (defaults to the origin default branch).",
     )
     check.add_argument(
         "--head",
@@ -53,7 +52,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Record an exact-HEAD observation under .elves/runtime/landing-profile/.",
     )
     observe.add_argument("--repo-root", default=".")
-    observe.add_argument("--base", default="origin/main")
+    observe.add_argument("--base")
     observe.add_argument("--note", default=None, help="Optional operator note.")
     observe.add_argument("--propose-id", default=None, help="Optional explicit candidate id.")
     observe.add_argument(
@@ -120,7 +119,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Record a host-owned exact-HEAD waiver for one check id.",
     )
     waive.add_argument("--repo-root", default=".")
-    waive.add_argument("--base", default="origin/main")
+    waive.add_argument("--base")
     waive.add_argument("--id", required=True, help="Check id to waive at the current HEAD.")
     waive.add_argument("--reason", required=True, help="Human reason bound into the outcome.")
     waive.add_argument("--json", action="store_true")

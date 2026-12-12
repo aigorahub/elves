@@ -8,7 +8,7 @@ Oh My Pi (omp) driver plans and reviews; a subscription-native (or optional exte
 implements; durable run files let the work survive context compaction. You write the plan and own
 the merge decision. The agent does the middle.
 
-**Current release: v2.46.0**. See [`CHANGELOG.md`](CHANGELOG.md) for version history. Coined terms
+**Current release: v2.47.0**. See [`CHANGELOG.md`](CHANGELOG.md) for version history. Coined terms
 are defined once in [`references/glossary.md`](references/glossary.md).
 
 Implementation runs get a draft PR at the first useful pushed commit,
@@ -103,7 +103,7 @@ shortcut sandbox readiness separately from external council process-boundary rea
 ELVES_TMP="$(mktemp -d)" && git clone --depth 1 https://github.com/aigorahub/elves.git "$ELVES_TMP/elves" && python3 "$ELVES_TMP/elves/scripts/sync_installed_skills.py" --apply --target claude && rm -rf "$ELVES_TMP"
 ```
 
-This installs `~/.claude/skills/elves/` plus eleven managed alias skills (`/cobbler`,
+This installs `~/.claude/skills/elves/` plus twelve managed alias skills (`/cobbler`,
 `/cobbler-mode`, `/council`, `/ec`, `/elves-council`, `/setup-cobbler`, `/setup-council`, `/fugu`,
 `/manus`, `/grok`, `/devin`, `/omp`). The sync
 helper creates missing aliases and updates only aliases carrying the Elves-managed marker. If it
@@ -209,14 +209,18 @@ Manus supports a normal private
 task plus Cobbler-managed `--wide` and deterministic `--fanout` rosters, explicit `--file`
 attachments, and duplicate-safe `--resume` that retries only known-failed steps; roster manifests
 are validated and exclusively reserved before any upload. A durable pre-create marker prevents
-resume from duplicating a paid Manus task when task-ID persistence was interrupted. Manus requests nest empty connector, enabled-skill, and forced-skill lists under
+resume from duplicating a paid Manus task when task-ID persistence was interrupted.
+A stopped task with a missing result keeps its ID. Resume reads that result
+before repair. Only matching roster rows count toward synthesis.
+Manus requests nest empty connector, enabled-skill, and forced-skill lists under
 `message`, so the wrapper grants no connector or forced-skill IDs explicitly; the documented API
 still loads account-default enabled skills when `enable_skills` is empty, and this route therefore
 does not claim skill isolation.
 
 Devin creates
 a bounded remote task, including its creation request, without granting stored secrets or knowledge
-by default.
+by default. Check the [request receipt](references/provider-shortcuts.md#stop-a-shortcut-at-its-runner)
+before retrying. Resolve an unknown creation or cancellation with the provider first.
 
 Oh My Pi (`/omp` / `$elves omp`) runs headless `omp` over the shared isolation
 snapshot with a single provider-matched API key and never modifies the live checkout from the
@@ -287,14 +291,19 @@ python3 ~/.omp/agent/skills/elves/scripts/install_doctor.py --startup
 
 ### Update or uninstall
 
+From the Elves source checkout, update and check existing installations.
+
 ```bash
-# Update every host that already has Elves installed:
-python3 /path/to/elves/scripts/sync_installed_skills.py --apply --target all
-# Or update one host:
-python3 /path/to/elves/scripts/sync_installed_skills.py --apply --target grok
-# Uninstall: remove the skill root you installed (and Claude aliases only if you want them gone):
-rm -rf ~/.claude/skills/elves ~/.codex/skills/elves ~/.grok/skills/elves ~/.omp/agent/skills/elves
+python3 scripts/sync_installed_skills.py --apply --target all
+python3 scripts/sync_installed_skills.py --check --target all
 ```
+
+To update one host, replace `all` with `claude`, `codex`, `grok` or `omp`.
+Keep run records in the target repository. See [installed helper paths](references/runtime-helper-paths.md)
+for the legacy watchdog configuration.
+
+To uninstall, remove only the selected host's Elves skill directory. Remove
+its managed Claude aliases only if you no longer use them.
 
 ### No plan yet? Start with Discovery
 
@@ -403,11 +412,22 @@ credential, origin, branch, worktree, ancestry, clean-tip, protected-ref, and re
 worker merge/tag/protected-ref/PR/landing authority; test integrity; independent terminal review;
 final CI.
 
-The optional **continuity watchdog** stays outside the kernel's authority surfaces: an
-operator-owned OS timer that Elves never activates itself, detect-and-report by default, and
-every safety decision delegated to `full-run-prepare --resume` — it never resumes a terminal
-run and holds no landing, merge, or credential authority
-(`references/operations-guide.md`).
+Commit the plan and session before independent review. The driver records a
+[readiness receipt](references/landing-authority.md) for the clean commit.
+A cleanup commit needs fresh merge evidence.
+
+The optional **continuity watchdog** checks one session and reports by default.
+Only the operator activates a timer. Explicit auto-resume uses the same checks
+as manual recovery. After `implement full-run-stop` confirms interruption, use
+`implement full-run-launch --session-id "$SESSION_ID" --resume`. Keep the
+original packet and driver key. A live, uncertain or terminal attempt cannot
+resume this way. See [watchdog operations](references/operations-guide.md).
+[Native recovery](references/adaptive-worker-routing.md) requires a host
+that supports single-phase launch. Native Grok cannot use this retry.
+On a supported host, keep the same
+session and branch. Link a distinct `--run-id` to the failed `--source-run-id`.
+Use the original `--session-id` with `--prewalk off`. Supply the execution
+route as `--model` and `--effort`. Omit the guide options.
 
 **Forbidden commands.** Never: `git reset --hard`, `git checkout .`, `git clean -fd`, force push,
 rebase on shared branches, `rm -rf` outside scope, operating on another agent's checkout.
@@ -419,11 +439,14 @@ and does not reuse, delete, or repair existing worktrees. `START_TIP` is the col
 any unexplained tip move is a collision and a Hard Stop.
 
 **Worktree lifecycle.** Staging records the created worktree path in `.elves-session.json`;
-after merge, the run's worktree is reclaimed with the separate gc helper
-(`./scripts/preflight.sh --gc-worktrees`; report by default, `--apply` removes only clean, fully
-merged, fully pushed worktrees; unregistered sibling directories are listed and never deleted).
-Installed skill bundles ship `scripts/worktree_gc.py` with that helper (and
-`scripts/provider_supervisor.py` for full-run provider supervision). Historical `docs/plans/` and
+after merge, confirm all writers stopped. From that worktree, the owner runs
+`"$ELVES_SKILL_ROOT/scripts/preflight.sh" --gc-worktrees --release <full-tip>`. From the main
+checkout, run `"$ELVES_SKILL_ROOT/scripts/preflight.sh" --gc-worktrees --path <worktree_path>`
+to preview. Use `--base <ref>` if the remote default is unclear. Add `--apply`
+to remove only clean, fully merged, fully pushed worktrees. Ignored evidence
+or unclear ownership blocks removal. Unregistered siblings stay in place.
+Installed bundles ship `scripts/worktree_gc.py`, `scripts/provider_supervisor.py`
+and `scripts/resume_watchdog.py`. Historical `docs/plans/` and
 source-repo `docs/elves/` archives stay source-checkout only — never part of the installed skill.
 
 **Unattended by construction.** Gates and helper subprocesses run with closed stdin and explicit

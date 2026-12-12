@@ -108,6 +108,9 @@ session-cookie approach. All existing auth tests must pass. The public API surfa
 - **Staging acceptance command:** [`python3 "$ELVES_SKILL_ROOT/scripts/acceptance_contract.py"
   validate --repo-root . --session <session-path>`; optional explicit `sync-session --write`]
 - **High-risk checkpoints:** [list or none]
+- **Supervised recovery:** [session and attempt ID or n/a]. Keep `ELVES_DRIVER_ACK_KEY`
+  on the driver from prepare through recovery. Never record its value. Use
+  `full-run-launch --resume` only after `full-run-stop` confirms interruption.
 - **GitHub push auth route:** [host `gh` projection | named GH_TOKEN | named GITHUB_TOKEN | local/file remote | n/a]
 - **Re-drive budget:** [N substantive external worker re-drives | n/a] — transient provider
   errors (overload/rate-limit/network) retry the same worker with escalating backoff and never

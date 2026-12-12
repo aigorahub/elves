@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import os
+import plistlib
+from unittest import mock
 import json
 import subprocess
 import sys
@@ -116,6 +119,61 @@ def _config_for(repo: Path, session_id: str = "cont-run") -> dict:
 
 
 class ConfigAndTemplateTests(unittest.TestCase):
+    def test_two_timer_targets_keep_distinct_claims_quoted_paths_and_latest_fire(self):
+        with tempfile.TemporaryDirectory(prefix="elves a & <50%> $") as tmp:
+            repo = _feature_repo(Path(tmp).resolve())
+            first, second = "a b", "a&b"
+            one = ct.install(repo, _config_for(repo, first))
+            two = ct.install(repo, _config_for(repo, second))
+            self.assertNotEqual(one["config"], two["config"])
+            with self.assertRaises(ct.ContinuityError):
+                ct.read_config(repo)
+            for sid, result in ((first, one), (second, two)):
+                self.assertEqual(ct.read_config(repo, sid)["session_id"], sid)
+                argv = plistlib.loads(Path(result["templates"][0]).read_bytes())["ProgramArguments"]
+                self.assertIn(str(repo), argv)
+                self.assertIn(sid, argv)
+                service = Path(result["templates"][1]).read_text()
+                self.assertIn('"' + str(repo).replace("%", "%%") + '"', service)
+                self.assertIn('"' + sid + '"', service)
+            with ct.claim(repo, first) as held, ct.claim(repo, second) as other:
+                self.assertTrue(held and other)
+            with mock.patch.object(ct, "LOG_MAX_BYTES", 1):
+                ct.append_log(repo, {"ts": 1}, first)
+                ct.append_log(repo, {"ts": 2}, first)
+            self.assertEqual(ct.status(repo, first)["last_fire"], {"ts": 2})
+            self.assertIsNone(ct.status(repo, second)["last_fire"])
+            ct.remove(repo, first)
+            self.assertTrue(ct.status(repo, second)["installed"])
+            self.assertFalse(ct.status(repo, first)["installed"])
+            cfg = Path(two["config"])
+            cfg.write_text(json.dumps({**json.loads(cfg.read_text()), "python": str(repo / "gone")}))
+            self.assertIn("python", ct.status(repo, second)["missing_tools"])
+
+    def test_legacy_watchdog_keeps_its_session_when_another_is_installed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _feature_repo(Path(tmp))
+            cfg = _config_for(repo, "original")
+            legacy = repo / ".elves/runtime/continuity/config.json"
+            legacy.parent.mkdir(parents=True)
+            legacy.write_text(json.dumps(cfg))
+            self.assertEqual(ct.read_config(repo)["session_id"], "original")
+            ct.install(repo, _config_for(repo, "other"))
+            self.assertEqual(json.loads(legacy.read_bytes()), cfg)
+            self.assertEqual(ct.read_config(repo, "original")["session_id"], "original")
+            templates = legacy.parent / "templates"
+            templates.mkdir()
+            (templates / "legacy.plist").write_bytes(plistlib.dumps({
+                "ProgramArguments": [sys.executable, str(repo / "moved/resume_watchdog.py")]}))
+            self.assertIn("watchdog", ct.status(repo, "original")["missing_tools"])
+            (templates / "legacy.plist").write_text("<plist><string>A&B</string></plist>")
+            self.assertIn("watchdog", ct.status(repo, "original")["missing_tools"])
+            legacy.write_text("{")
+            self.assertTrue(ct.status(repo, "other")["installed"])
+            ct.remove(repo, "other")
+            self.assertFalse(ct.status(repo, "other")["installed"])
+            self.assertEqual(legacy.read_text(), "{")
+
     def test_config_roundtrip_and_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _feature_repo(Path(tmp))
@@ -148,6 +206,8 @@ class ConfigAndTemplateTests(unittest.TestCase):
             self.assertIn("OnUnitActiveSec=900s", units["timer"])
             self.assertIn("resume_watchdog.py", units["service"])
             self.assertIn("never resumes a terminal run", units["service"])
+            self.assertIn("ExitType=cgroup", units["service"])
+            self.assertIn("Type=exec", units["service"])
 
     def test_install_status_remove_idempotent_and_never_activate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -265,6 +325,71 @@ class WatchdogSafetyTests(unittest.TestCase):
             for p in sorted(root.rglob("*"))
             if p.is_file()
         }
+
+    def test_report_only_keeps_worker_bytes_and_auto_resume_binds_the_same_descendant(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = self._terminal_fixture(Path(tmp))
+            sid = "cont-terminal"
+            root = full_run_module.full_run_root(repo, sid)
+            state = full_run_module.load_state(repo, sid)
+            original_head = state.start_head
+            events = root / "events.jsonl"
+            events.write_bytes(events.read_bytes().splitlines(keepends=True)[0])
+            state.status = "stopped"
+            state.supervision_token = None
+            full_run_module.save_state(repo, state)
+            config = ct.read_config(repo)
+            config["auto_resume"] = False
+            ct.write_config(repo, config)
+            (repo / "a.txt").write_text("two\n")
+            _git(repo, "commit", "-am", "checkpoint")
+            _git(repo, "push", "-q", "origin", "feat/x")
+            tip = _config_for(repo)["start_head"]
+            before = self._state_snapshot(repo, sid)
+            refused = resume_watchdog.run_once(repo)
+            self.assertEqual(self._state_snapshot(repo, sid), before)
+            self.assertNotIn(refused["outcome"], {"resumable_report_only", "resumed"})
+            closed = full_run_module._retire_process_identity(
+                state, reason="host_authenticated_interruption",
+                evidence={"observed_pid_dead": True, "observed_descendants_absent": True})
+            full_run_module._record_interruption(state, closed_identity=closed, reason="fixture stop")
+            full_run_module.save_state(repo, state)
+            before = self._state_snapshot(repo, sid)
+            sidecar = full_run_module.full_run_root(repo, sid) / "exit_record.json"
+            sidecar.write_text('{"exit_code":0}')
+            self.assertEqual(resume_watchdog.run_once(repo)["detail"], "full_run_stale_exit_artifact")
+            sidecar.unlink()
+            notices = Path(tmp) / "notices"
+            with mock.patch.dict(os.environ, {"ELVES_NOTIFY_CMD": f'echo "$BODY" >> "{notices}"'}):
+                outcome = resume_watchdog.run_once(repo)
+                self.assertEqual(outcome["outcome"], "resumable_report_only", outcome)
+                self.assertEqual(outcome["checkpoint"], tip)
+                resume_watchdog.run_once(repo)
+            self.assertEqual(len(notices.read_text().splitlines()), 1)
+            self.assertEqual(self._state_snapshot(repo, sid), before)
+            ct.write_config(repo, {**config, "auto_resume": True})
+            def capture(**kwargs):
+                self.assertEqual(kwargs["session_id"], sid)
+                self.assertEqual(resume_watchdog.run_once(repo)["outcome"], "claim_busy")
+                return full_run_module.ProcessFingerprint(
+                    kwargs["pid"], kwargs["pgid"], "fixture", sys.executable, sid)
+
+            # Exercise launch and its durable handoff with a local reader in place of the provider.
+            with (mock.patch.object(full_run_module, "_provider_supervisor_script",
+                                    return_value="import sys; sys.stdin.buffer.readline()") as program,
+                  mock.patch.object(full_run_module, "capture_fingerprint", side_effect=capture)):
+                outcome = resume_watchdog.run_once(repo)
+                self.assertEqual(outcome["outcome"], "resumed", outcome)
+                observed = full_run_module.load_state(repo, sid)
+                self.assertEqual(os.waitpid(observed.pid, 0)[1], 0)
+                self.assertEqual((observed.adapter, observed.effort, observed.start_head),
+                                 ("fixture", "low", original_head))
+                self.assertEqual(observed.packet_sha256, state.packet_sha256)
+                self.assertEqual(observed.session_id, sid)
+                self.assertEqual((observed.attempt, observed.head), (2, tip))
+                self.assertFalse(observed.create_session)
+                self.assertNotEqual(resume_watchdog.run_once(repo)["outcome"], "resumed")
+                program.assert_called_once()
 
     def test_terminal_run_refused_byte_identical(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

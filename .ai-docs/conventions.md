@@ -4,8 +4,8 @@
 
 - `SKILL.md` and `AGENTS.md` must change together when Elves behavior changes.
 - Template updates in `references/*` should reflect the same model as the skill files.
-- A release version bump is incomplete until the skill metadata, `AGENTS.md`, and
-  `CHANGELOG.md` all agree.
+- Keep the release version in `SKILL.md`, `AGENTS.md`, `README.md`,
+  `guide/index.html` and the latest `CHANGELOG.md` entry in sync.
 - Stable acceptance numbering is intentionally neutral: `B0` and `B1` are equally valid starts.
   Canonical batch ids are `B0` or `B1` and above; leading-zero aliases are invalid. Bare
   `- [ ] B0-A1: criterion` and bracketed `- [ ] [B0-A1] criterion` rows are equivalent; duplicate
@@ -47,13 +47,12 @@
   for real runs. Do not add durable state for one-off Quick Cobbler answers.
 - Math is a Cobbler-managed domain workflow. Keep provider keys optional by default and record
   math-specific evidence in `docs/math/*` ledgers, not in a separate Council ledger.
-- Installed Claude/Codex skill bundles should ship only the installable runtime surface:
-  `SKILL.md`, `AGENTS.md` (Codex), `config.json.example`, `references/`,
-  `scripts/preflight.sh`, `scripts/preflight_worktree.py`, `scripts/notify.sh`,
-  `scripts/install_doctor.py`, `scripts/validate_survival_guide.py`,
-  `scripts/acceptance_contract.py`, `scripts/elves_landing_check.py`, `scripts/landing_profile.py`,
-  `scripts/cobbler_agents.py`, `scripts/openrouter_lens.py`, and `scripts/workspace_guard.py` plus
-  `scripts/cobbler_runtime/` when those runtime modules exist.
+- Claude Code, Codex, Grok Build and Oh My Pi share `SKILL.md`, `AGENTS.md`,
+  `config.json.example`, `references/` and the runtime selected by
+  `scripts/sync_installed_skills.py`. Ship `scripts/cobbler_runtime/` recursively.
+  Include top-level dependencies such as `scripts/worktree_gc.py`,
+  `scripts/provider_supervisor.py` and `scripts/resume_watchdog.py`. Exercise them
+  from a target outside the source tree.
   Repo-only maintenance helpers stay in the checkout.
 - Local `.elves/models.toml` is ignored checkout preference; track only
   `references/models.toml.example` as the schema. Never stage credentials or personal paths.
@@ -64,9 +63,9 @@
   transcript tails because historical values may rotate.
 - Startup installation/update checks must stay advisory-only. They may alert the user, but they
   must never block a run or auto-update the installed skill.
-- When you add a cross-file behavioral concept, pin it with a `*_PHRASES` map in
-  `scripts/check_repo_consistency.py` (e.g. `WORKSPACE_ISOLATION_PHRASES`,
-  `NONSTOP_GUARDRAIL_PHRASES`) so the SKILL / AGENTS / README / template mirror can't silently drift.
+- When a shared contract needs an exact identifier, pin it with a `*_PHRASES` map
+  in `scripts/consistency_policy.py`. State the failure the check prevents.
+  Use `scripts/consistency_engine.py` to check behavior across wording changes.
 
 ## Documentation as part of done
 

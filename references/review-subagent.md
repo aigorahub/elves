@@ -786,6 +786,11 @@ Return a tight report:
 ### Missing Proof
 - [Any consumer or behavior that still needs direct verification]
 
+For `scripts/verify_repo.py`, compare the selected tests to the concrete module
+list. Ordinary verification combines overlapping focused checks into one unit
+test command. Each selected module must run once. A failed module blocks the
+gate. Strict CI and final readiness use live broad discovery.
+
 If an API surface snapshot exists, treat it as shape evidence only. Public API surface snapshots
 are optional regression evidence. Additive public contract changes are usually INFO, intentional
 breaking changes require a plan or execution-log note, and unexpected breaking changes are

@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import re
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -1396,7 +1397,7 @@ Cobbler
         self.assertIn("fetch-depth: 0", phrases)
         self.assertIn("--base-ref", phrases)
         self.assertIn("Unreleased", phrases)
-        self.assertIn("Development commits verify Unreleased", phrases)
+        self.assertIn('VERIFY_VERSION="Unreleased"', phrases)
         self.assertIn("scripts/release_checklist.py", phrases)
         self.assertIn("read_frontmatter_version", phrases)
         self.assertIn(
@@ -1428,21 +1429,33 @@ Cobbler
 
     def test_repo_consistency_workflow_requires_node24_action_majors(self) -> None:
         label = ".github/workflows/repo-consistency.yml"
-        phrases = self.consistency.REPO_CONSISTENCY_WORKFLOW_PHRASES[label]
+        phrases = self.consistency.WORKFLOW_ACTION_FLOORS[label]
         forbidden = self.consistency.REPO_CONSISTENCY_WORKFLOW_FORBIDDEN_PHRASES[label]
 
         self.assertIn("actions/checkout@v6", phrases)
         self.assertIn("actions/setup-python@v6", phrases)
         self.assertIn("actions/checkout@v4", forbidden)
         self.assertIn("actions/setup-python@v5", forbidden)
+        from consistency_engine import workflow_action_errors
+
+        workflow = (REPO_ROOT / label).read_text()
+        self.assertEqual(workflow_action_errors(label, workflow), [])
+        for action in ("checkout", "setup-python"):
+            stale = workflow.replace(f"actions/{action}@", f"actions/{action}@v5 # ")
+            self.assertTrue(workflow_action_errors(label, stale))
 
     def test_pages_workflow_uses_current_actions_and_publishes_only_the_guide(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "pages.yml").read_text()
 
-        self.assertIn("actions/checkout@v6", workflow)
-        self.assertIn("actions/configure-pages@v6", workflow)
-        self.assertIn("actions/upload-pages-artifact@v5", workflow)
-        self.assertIn("actions/deploy-pages@v5", workflow)
+        from consistency_engine import workflow_action_errors
+
+        label = ".github/workflows/pages.yml"
+        floors = self.consistency.WORKFLOW_ACTION_FLOORS[label]
+        for floor in ("actions/checkout@v6", "actions/configure-pages@v6",
+                      "actions/upload-pages-artifact@v5", "actions/deploy-pages@v5"):
+            self.assertIn(floor, floors)
+        self.assertEqual(workflow_action_errors(label, workflow), [])
+        self.assertTrue(workflow_action_errors(label, workflow.replace("actions/checkout@", "other@")))
         self.assertIn("path: guide", workflow)
         self.assertIn("pages: write", workflow)
         self.assertIn("id-token: write", workflow)
@@ -1464,6 +1477,93 @@ Cobbler
             errors,
             [f"{label}: stale repo-consistency workflow phrase `{stale}`"],
         )
+
+    def test_active_workflow_and_recovery_commands_survive_reformatting(self):
+        read = self.consistency.read_text
+        workflow = ".github/workflows/repo-consistency.yml"
+        cases = (
+            ("SKILL.md", "commit and push, re-read", "commit and push,\nre-read", 0),
+            ("references/operations-guide.md", "never resumes a terminal run",
+             "never resumes a\nterminal run", 0),
+            (workflow, 'VERIFY_VERSION="Unreleased"', '# VERIFY_VERSION="Unreleased"', 1),
+            (workflow, '--base-ref "$BASE_REF"', '# --base-ref "$BASE_REF"', 1),
+            (workflow, "python3 scripts/verify_repo.py --ci", "# python3 scripts/verify_repo.py --ci", 1),
+            ("references/grok-open-source-worker.md", "--session-id <uuid> --resume",
+             "--session-id <uuid>", 1),
+        )
+        try:
+            for label, old, new, expected in cases:
+                with self.subTest(label=label, change=old):
+                    pattern = r"\s+".join(re.escape(word) for word in old.split())
+                    self.assertRegex(read(REPO_ROOT / label), re.compile(pattern, re.I))
+
+                    def changed(path):
+                        text = read(path)
+                        return re.sub(pattern, new, text, flags=re.I) if path == REPO_ROOT / label else text
+
+                    self.consistency.read_text = changed
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        result = self.consistency.main()
+                    self.assertEqual(result, expected, output.getvalue())
+                    if expected:
+                        self.assertIn(label, output.getvalue())
+        finally:
+            self.consistency.read_text = read
+
+    def test_editorial_and_compatible_updates_preserve_required_commands(self):
+        original = self.consistency.read_text
+        changes = {
+            "SKILL.md": [("## Discovery", "## Survey the repository"),
+                         ("Default user path: one kickoff", "Start with one kickoff"),
+                         ("Work as hard as you can", "Keep working")],
+            "CHANGELOG.md": [("Explicit delegation route identity and Grok highest-effort default",
+                              "Delegation and Grok defaults")],
+            ".github/workflows/repo-consistency.yml": [
+                ("Development commits verify Unreleased", "Check the development version"),
+            ],
+        }
+
+        def changed(path):
+            text = original(path)
+            label = path.relative_to(REPO_ROOT).as_posix()
+            for before, after in changes.get(label, []):
+                # Old examples may already have been replaced in the checkout.
+                text = text.replace(before, after)
+            if label == "SKILL.md":
+                text = re.sub(r"GPT-\d+(?:\.\d+)* Astra", "GPT-6.3 Astra", text)
+            if label == ".github/workflows/repo-consistency.yml":
+                text, changed_steps = re.subn(
+                    r"""uses:\s*["']?(actions/(?:checkout|setup-python)@v)(\d+)(?:\.\d+)*["']?""",
+                    lambda m: f'uses: "{m[1]}{int(m[2]) + 1}.0.1"', text,
+                )
+                self.assertGreaterEqual(changed_steps, 2)
+            return text
+
+        self.consistency.read_text = changed
+        try:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = self.consistency.main()
+            self.assertEqual(result, 0, output.getvalue())
+            for label, command in (
+                ("references/e2e-chat-to-land.md", "--attempt-id"),
+                ("references/operations-guide.md", "--auto-resume"),
+                ("references/grok-open-source-worker.md", "full-run-stop --json"),
+                ("references/grok-open-source-worker.md", "--resume"),
+                ("references/grok-open-source-worker.md", "--grant-grok-auth"),
+            ):
+                with self.subTest(command=command):
+                    self.assertIn(command, original(REPO_ROOT / label))
+                    changes[label] = [(command, "--obsolete")]
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        result = self.consistency.main()
+                    del changes[label]
+                    self.assertEqual(result, 1)
+                    self.assertIn(command, output.getvalue())
+        finally:
+            self.consistency.read_text = original
 
     def test_main_rejects_stale_repo_consistency_workflow_action_majors(self) -> None:
         label = ".github/workflows/repo-consistency.yml"

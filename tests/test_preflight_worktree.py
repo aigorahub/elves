@@ -79,7 +79,7 @@ class PreflightWorktreeTests(unittest.TestCase):
             "initial",
         )
         remote = self.root / "remote.git"
-        self.run_git(self.root, "init", "--bare", str(remote))
+        self.run_git(self.root, "init", "--bare", "--initial-branch=main", str(remote))
         self.run_git(repo, "remote", "add", "origin", str(remote))
         if push_main:
             self.run_git(repo, "push", "-u", "origin", "main")
@@ -132,6 +132,27 @@ class PreflightWorktreeTests(unittest.TestCase):
         self.assertTrue(created.exists())
         branch = self.run_git(created, "branch", "--show-current").stdout.strip()
         self.assertEqual(branch, "codex/from-head")
+
+        gc = Path(__file__).resolve().parents[1] / "scripts/worktree_gc.py"
+        report = subprocess.run([sys.executable, str(gc), "--base", "HEAD"],
+                                cwd=repo, env=self.env(), text=True, capture_output=True, check=True)
+        self.assertIn("active ownership", report.stdout)
+        self.assertTrue(created.is_dir())
+
+    def test_create_release_and_cleanup_with_relative_worktree_links(self):
+        repo = self.create_repo()
+        self.run_git(repo, "config", "worktree.useRelativePaths", "true")
+        result = self.run_helper(repo, "--create-worktree", "codex/relative")
+        created = self.root / "repo-relative"
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(Path((created / ".git").read_text().split(": ", 1)[1].strip()).is_absolute())
+        gc = Path(__file__).resolve().parents[1] / "scripts/worktree_gc.py"
+        head = self.run_git(created, "rev-parse", "HEAD").stdout.strip()
+        for cwd, args in ((created, ["--release", head]), (repo, ["--apply", "--path", str(created)])):
+            result = subprocess.run([sys.executable, str(gc), *args], cwd=cwd, env=self.env(),
+                                    text=True, capture_output=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertFalse(created.exists(), result.stdout)
 
     def test_dirty_checkout_blocks_create_but_not_dry_run(self) -> None:
         repo = self.create_repo()

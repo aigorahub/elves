@@ -39,6 +39,9 @@
 - **Docs promoted this run:** [list / "none yet"]
 - **Deferred hygiene:** [none / count + top items; drain at terminal]
 - **Latest Elves Report:** [/tmp/elves-report-...html / "not generated yet"]
+- **Recovery evidence:** [source run, attempt, session, branch, observed outcome
+  and unresolved criteria or n/a]. Keep secrets and host readiness receipts
+  outside the log. For a reconstructed report, cite independent proof per row.
 - **Progress commits:** host-native/legacy uses
   `[branch · Batch N/total · Contract|Implement|Validate|Review|Close] concrete outcome`; the exact
   registered trusted `branch_progress` worker uses the same schema only on its assigned feature
@@ -197,7 +200,7 @@ never renumber them afterward.
 - `[command]` → [result / exit code / summary]
 
 **Validate:** _(required for stable batch id `B#` before `status: complete`; if closing multiple
-batches, repeat a labeled section per id, e.g. `**Validate for B3:**`)_
+batches, repeat a labeled section per id, e.g. `**Validate for B3:**` or `**Validate for batch 3:**`)_
 - Evidence dir: `[scratch/batch-N/ or N/A]`
 - Lint: [PASS / FAIL (N errors)] → transcript `[path or inline summary]`
 - Typecheck: [PASS / FAIL (N errors)] → transcript `[path or inline summary]`

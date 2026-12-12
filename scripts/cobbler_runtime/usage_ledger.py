@@ -17,8 +17,6 @@ lines, and an Elves Report panel. Honesty contract (locked product decision):
 from __future__ import annotations
 
 import html
-import json
-import os
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -143,13 +141,11 @@ def ceiling_check(
 def write_session_block(session_path: Path, usage_block: Mapping[str, Any]) -> None:
     """Additively set ``usage_observed`` preserving every other session key."""
 
-    data = json.loads(session_path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError("session file must contain a JSON object")
-    data[USAGE_BLOCK_KEY] = dict(usage_block)
-    tmp = session_path.with_suffix(session_path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, session_path)
+    from .teams import session_update
+
+    with session_update(session_path) as (data, save):
+        data[USAGE_BLOCK_KEY] = dict(usage_block)
+        save()
 
 
 def session_budget_lines(usage_block: Mapping[str, Any], ceiling: int | None) -> list[str]:

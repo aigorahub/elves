@@ -127,6 +127,24 @@ class RedriveGuardTests(unittest.TestCase):
             self.assertIn("failure_recorded", kinds)
             self.assertIn("redrive_evaluated", kinds)
 
+    def test_first_evaluation_has_no_previous_attempt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp))
+            first = wf.evaluate_redrive(repo, batch="B1", failure_class="substantive", budget=3)
+            self.assertEqual(first.comparison, "no_prior_failure")
+            self.assertEqual(first.attempts_used, 0)
+            self.assertFalse(first.escalation_required)
+
+    def test_clean_commit_after_failure_changes_the_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp))
+            wf.record_failure(repo, batch="B3", failure_class="substantive")
+            (repo / "a.txt").write_text("fixed\n")
+            _git(repo, "commit", "-qam", "fix")
+            decision = wf.evaluate_redrive(repo, batch="B3", failure_class="substantive", budget=3)
+            self.assertEqual(decision.comparison, "changed")
+            self.assertFalse(decision.relaunch_identical_forbidden)
+
     def test_changed_tree_allows_redrive(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             repo = _make_repo(Path(tmp))
@@ -229,6 +247,26 @@ class RedriveCliTests(unittest.TestCase):
             msg=completed.stderr.decode("utf-8", "replace"),
         )
         return json.loads(completed.stdout.decode("utf-8"))
+
+    def test_first_repeat_replay_and_transient_are_separate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp))
+            def check(attempt, failure="substantive"):
+                return self._run_cli(repo, "evaluate", "--batch", "B1", "--budget", "3",
+                                     "--attempt-id", attempt, "--failure-class", failure)
+            first = check("one")
+            self.assertEqual(first["comparison"], "no_prior_failure")
+            self.assertEqual(first["attempts_used"], 0)
+            for failure in ("provider_quota", "provider_transport"):
+                self.assertFalse(self._run_cli(repo, "record-failure", "--batch", "B1",
+                                               "--failure-class", failure)["recorded"])
+                self.assertEqual(check(failure, failure)["attempts_used"], 0)
+            second = check("two")
+            self.assertEqual(second["classification"], wf.FUTILE_CLASSIFICATION)
+            self.assertTrue(second["escalation_required"])
+            self.assertEqual(second["attempts_used"], 1)
+            self.assertEqual(check("two"), second)
+            self.assertEqual(self._run_cli(repo, "status", "--batch", "B1")["attempts_used"], 1)
 
     def test_cli_record_then_evaluate_futile(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

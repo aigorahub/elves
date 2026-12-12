@@ -30,6 +30,7 @@ from .schema import AMBIGUOUS_SESSION_TOKENS, ValidationIssue
 from .storage import (
     StorageError,
     atomic_write_json,
+    directory_lock,
     ensure_private_dir as ensure_storage_dir,
     list_repo_store_files,
     read_json,
@@ -255,12 +256,31 @@ def load_state(repo_root: Path) -> ImplementState | None:
         ) from exc
 
 
-def save_state(repo_root: Path, state: ImplementState) -> Path:
-    ensure_implement_dirs(repo_root)
+@contextmanager
+def _locked_state(repo_root: Path) -> Iterator[ImplementState | None]:
+    root = ensure_implement_dirs(repo_root)
+    try:
+        with directory_lock(root, name="state.lock", repo_root=Path(repo_root)):
+            yield load_state(repo_root)
+    except StorageError as exc:
+        raise _storage_issue(exc, path=state_path(repo_root), operation="lock") from exc
+
+
+def _write_state(repo_root: Path, state: ImplementState) -> Path:
     path = state_path(repo_root)
     state.updated_at = _utc_now()
     _write_private_json(repo_root, path, state.to_dict())
     return path
+
+
+def save_state(repo_root: Path, state: ImplementState) -> Path:
+    # Preparation and launch can span a capability probe. Only a gate may
+    # advance existing progress. A newly reported provider ID keeps its history.
+    with _locked_state(repo_root) as current:
+        if current and current.session_id in (None, state.session_id):
+            if current.last_batch is not None:
+                state.last_batch = current.last_batch
+        return _write_state(repo_root, state)
 
 
 def _reject_legacy_omp(adapter: str) -> None:
@@ -1150,7 +1170,9 @@ def launch_payload(
         state.permission_mode = perm if is_opencode else _normalize_permission(perm)
         state.executable = exe
     state.last_packet = str(Path(packet).expanduser().resolve())
-    if normalized_batch is not None:
+    # Keep the initial launch hint for legacy status readers. After that,
+    # printing argv cannot advance or undo the result of a completed gate.
+    if state.last_batch is None and normalized_batch is not None:
         state.last_batch = normalized_batch
     save_state(repo_root, state)
 
@@ -1210,7 +1232,7 @@ def resume_batch_payload(
         permission_mode=permission_mode,
         executable=executable,
         create=False,
-        batch=normalized_batch,
+        batch=None,
         effort=effort,
         check=check,
     )
@@ -1312,6 +1334,29 @@ def _read_done_report(
             return True, None, "done report is not valid JSON"
         raise _storage_issue(exc, path=path, operation="read") from exc
     return True, payload, None
+
+
+def _report_issues(report: Mapping[str, Any]) -> list[str]:
+    """Report explicit negative evidence even when the test subprocess passed."""
+    issues = []
+    status = report.get("status")
+    if status in ("blocked", "partial"):
+        issues.append(f"done report status is {status}")
+    elif status != "complete":
+        issues.append("done report has missing or invalid status")
+    if report.get("blockers"):
+        issues.append("done report lists unresolved blockers")
+    rows = report.get("acceptance")
+    if not isinstance(rows, list) or not rows:
+        issues.append("done report lacks acceptance rows")
+    else:
+        for index, row in enumerate(rows, 1):
+            if not isinstance(row, dict) or row.get("met") is not True:
+                issues.append(f"done report acceptance row {index} is unmet")
+            elif any(not isinstance(row.get(key), str) or not row[key].strip()
+                     for key in ("criterion", "evidence")):
+                issues.append(f"done report acceptance row {index} lacks a criterion or evidence")
+    return issues
 
 
 def _done_report_confidence_warnings(report: Mapping[str, Any]) -> list[str]:
@@ -1530,12 +1575,12 @@ def run_gate(
     """Run tests, record tip + counts under gates/batch-N.json. Non-zero on fail."""
     batch = _require_nonnegative_batch(batch)
     ensure_implement_dirs(repo_root)
+    prepared = load_state(repo_root)
     if cwd:
         work_cwd = Path(cwd).expanduser().resolve()
     else:
         # The gate must test the checkout `implement prepare` recorded, because
         # the worker commits there and not in the repository root.
-        prepared = load_state(repo_root)
         work_cwd = (
             Path(prepared.worktree).resolve()
             if prepared is not None and prepared.worktree
@@ -1629,7 +1674,9 @@ def run_gate(
     )
     if done_warning:
         warnings.append(done_warning)
+    report_issues = _report_issues(done_report) if done_report is not None else []
     if done_report is not None:
+        warnings.extend(report_issues)
         warnings.extend(_done_report_confidence_warnings(done_report))
     if not done_present:
         warnings.append(
@@ -1637,14 +1684,26 @@ def run_gate(
         )
 
     gate_path = gates_dir(repo_root) / f"batch-{int(batch)}.json"
+    tests_ok = (
+        proc.returncode == 0
+        and counts["failed"] == 0
+        and not timed_out
+        and tested_tip is not None
+        and tip_after == tested_tip
+    )
+    # Legacy reports can be absent. A passing test alone cannot mark a batch
+    # complete, and a receipt for another commit cannot establish progress.
+    report_complete = (
+        done_report is not None and not report_issues
+        and type(done_report.get("batch")) is int and done_report["batch"] == batch
+        and tested_tip is not None and done_report.get("head") == tested_tip
+    )
+    if done_report is not None and not report_issues and not report_complete:
+        warnings.append("done report does not match the tested batch and tip")
     record = {
-        "ok": (
-            proc.returncode == 0
-            and counts["failed"] == 0
-            and not timed_out
-            and tested_tip is not None
-            and tip_after == tested_tip
-        ),
+        "ok": tests_ok and not report_issues,
+        "tests_ok": tests_ok,
+        "report_complete": report_complete,
         "action": "gate",
         "batch": int(batch),
         "tip": tested_tip,
@@ -1689,10 +1748,14 @@ def run_gate(
             ).text,
         ) from exc
 
-    state = load_state(repo_root)
-    if state is not None:
-        state.last_batch = int(batch)
-        save_state(repo_root, state)
+    # Do not hold the lock across tests or credit a replacement session.
+    if prepared is not None and tests_ok and report_complete:
+        with _locked_state(repo_root) as state:
+            if (state is not None and state.session_id == prepared.session_id
+                    and state.worktree == prepared.worktree
+                    and (state.last_batch is None or batch > state.last_batch)):
+                state.last_batch = batch
+                _write_state(repo_root, state)
 
     return record
 

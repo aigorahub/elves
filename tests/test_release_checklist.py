@@ -191,12 +191,17 @@ class ReleaseChecklistTests(unittest.TestCase):
             repo = self.configure_temp_repo(tmpdir)
             self.configure_full_runtime_tree(repo)
             (repo / "scripts" / "workspace_guard.py").unlink()
+            (repo / "scripts" / "resume_watchdog.py").unlink(missing_ok=True)
 
             result = self.release_checklist.build_release_checklist(repo, base_ref=None)
 
         self.assertFalse(result.ok)
         self.assertIn(
             "scripts/workspace_guard.py: missing required runtime helper",
+            result.failures,
+        )
+        self.assertIn(
+            "scripts/resume_watchdog.py: missing required runtime helper",
             result.failures,
         )
 
@@ -210,9 +215,9 @@ class ReleaseChecklistTests(unittest.TestCase):
         self.assertTrue(result.ok, result.failures)
         self.assertIn(
             (
-                "Alias inventory (11) + required runtime helpers "
+                "Alias inventory (12) + required runtime helpers "
                 "(acceptance_contract.py, openrouter_lens.py, workspace_guard.py, "
-                "worktree_gc.py, provider_supervisor.py) "
+                "worktree_gc.py, provider_supervisor.py, resume_watchdog.py) "
                 "+ recursive compile smoke: OK"
             ),
             result.notes,

@@ -7,10 +7,17 @@ profile is neutral, so existing repositories keep generic Elves landing behavior
 
 ## Run the profile
 
+Worktree GC asks origin for its current default branch and verifies publication
+before removal. A cached `origin/HEAD` can refer to an old default. Use `--base`
+to select an explicit target. A standalone profile check can query only a
+local file remote. Supply a base for a network remote. Strict landing uses
+the verified pull request base and its tracking ref. `--project-base` takes
+precedence over the session `project_base_ref` and the pull request base.
+
 From a source checkout:
 
 ```bash
-python3 scripts/landing_profile.py check --repo-root . --base origin/main --json
+python3 scripts/landing_profile.py check --repo-root . --json
 ```
 
 From an installed bundle, resolve the active Elves skill root and keep the target repository as the

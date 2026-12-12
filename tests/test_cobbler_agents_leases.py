@@ -746,11 +746,26 @@ class AuditAndPatchTests(unittest.TestCase):
             store.mark_audited_pass(lease.lease_id, evidence=evidence)
             lease = store.get(lease.lease_id)
             patch_dir = root / "patches"
+            # A lost reply can occur during lease cleanup, before any patch.
+            # Retry below with the original caller object and a second fault
+            # at the patch itself. Both failures must leave the directory empty.
+            with mock.patch("cobbler_runtime.storage.os.unlink",
+                            side_effect=OSError("synthetic reservation cleanup failure")):
+                with self.assertRaises(ValidationIssue) as interrupted:
+                    export_binary_patches(lease, output_dir=patch_dir, chain=audit.commit_chain,
+                                          audit_evidence=evidence)
+            self.assertEqual(interrupted.exception.code, "export_reservation_failed")
+            reserved = store.get(lease.lease_id)
+            self.assertEqual(reserved.state, LeaseState.AUDITED_PASS)
+            self.assertEqual(Path(reserved.exported_patch_dir), patch_dir.resolve())
+            self.assertEqual(list(patch_dir.iterdir()), [])
+
             real_unlink = os.unlink
             unlink_calls = 0
 
             def fail_first_unlink(path, *args, **kwargs):
                 nonlocal unlink_calls
+                self.assertTrue(path.endswith(".patch"), path)
                 unlink_calls += 1
                 if unlink_calls == 1:
                     raise OSError("synthetic first unlink failure")
@@ -1166,6 +1181,26 @@ class AuditAndPatchTests(unittest.TestCase):
             self.assertGreaterEqual(len(patches), 2)
             self.assertTrue((patch_dir / "chain.json").is_file())
             self.assertEqual(verify_patch_manifest(lease, output_dir=patch_dir), patches)
+
+            # Simulate losing the library result before mark_exported. Keep
+            # the original caller object as well as the durable reservation.
+            from dataclasses import replace
+
+            before = {p: (p.stat().st_ino, p.read_bytes()) for p in patch_dir.iterdir()}
+            with self.subTest(retry="original"):
+                self.assertEqual(export_binary_patches(lease, output_dir=patch_dir), patches)
+                self.assertEqual(before, {p: (p.stat().st_ino, p.read_bytes()) for p in patch_dir.iterdir()})
+            with self.subTest(retry="path"):
+                other = root / "other"
+                with self.assertRaises(ValidationIssue):
+                    export_binary_patches(store.get("lease-ok"), output_dir=other)
+                self.assertFalse(other.exists())
+            with self.subTest(retry="session"):
+                wrong = replace(store.get("lease-ok"), session_id="unrelated")
+                with self.assertRaises(ValidationIssue) as caught:
+                    export_binary_patches(wrong, output_dir=patch_dir)
+                self.assertEqual(caught.exception.code, "export_lease_mismatch")
+            self.assertEqual(Path(store.get("lease-ok").exported_patch_dir or ""), patch_dir.resolve())
 
             # Host still at base; apply-check should pass without committing.
             checked = host_apply_check(
@@ -1964,6 +1999,7 @@ class AuditAndPatchTests(unittest.TestCase):
             )
             self.assertFalse(audit.ok)
             self.assertTrue(any("forbidden" in r for r in audit.reasons))
+            self.assertEqual(audit.process_check, "leaked")
             self.assertTrue(any("process leak" in r for r in audit.reasons))
 
     def test_dirty_index_fails(self) -> None:

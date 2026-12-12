@@ -1,7 +1,10 @@
 """Declarative repo-consistency policy inventory and phrase scenarios.
 
 Extracted from check_repo_consistency.py so the generic engine stays small.
-Semantic/mutation tests assert behavior, not preferred marketing phrases alone.
+Require the identifiers a reader parses and the instructions that prevent a
+wrong action. Keep section boundaries where they scope a command or an input
+to validate_survival_guide. The current release version is checked separately.
+Historical titles and example model versions have no runtime authority.
 """
 
 from __future__ import annotations
@@ -78,8 +81,6 @@ NONSTOP_GUARDRAIL_PHRASES = {
         "Do not send a final response unless the survival guide Stop Gate says stopping is allowed or a true blocker forces it.",
     ],
     "references/open-ended-guide.md": [
-        "## Stop Gate Pattern",
-        "## Forbidden Stop Reasons",
         "continuation_guard.stop_allowed: false",
     ],
 }
@@ -89,7 +90,6 @@ NONSTOP_GUARDRAIL_PHRASES = {
 # and the two contracts (evidence, leverage) must restate wherever Discovery appears.
 DISCOVERY_GUARDRAIL_PHRASES = {
     "SKILL.md": [
-        "## Discovery",
         "**read-only on source**",
         "advisor-plans/",
         "references/audit-playbook.md",
@@ -97,8 +97,8 @@ DISCOVERY_GUARDRAIL_PHRASES = {
         "gh issue create",
     ],
     "references/audit-playbook.md": [
-        "## Finding format",
-        "## Prioritization rubric",
+        "[CATEGORY-NN]",
+        "impact ÷ effort",
     ],
     "references/finding-plan-template.md": [
         "advisor-plans/NNN-short-slug.md",
@@ -114,14 +114,12 @@ DISCOVERY_GUARDRAIL_PHRASES = {
 # not only SKILL.md. Anchors only.
 OUT_OF_SCOPE_GUARDRAIL_PHRASES = {
     "SKILL.md": [
-        "## Out-of-Scope Findings",
         "gh issue create",
         "never file a duplicate",
         "deferred hygiene",
         "Scout Mode",
     ],
     "references/survival-guide-template.md": [
-        "## Out-of-scope findings",
         "Filed this run:",
         "Could not file:",
     ],
@@ -135,26 +133,20 @@ OUT_OF_SCOPE_GUARDRAIL_PHRASES = {
 # Editorial rewording of effort guidance must not break CI.
 EFFORT_GUARDRAIL_PHRASES = {
     "SKILL.md": [
-        "## Effort Standard",
-        "Work as hard as you can",
         "plan acceptance and blockers",
         "deferred hygiene",
     ],
     "references/survival-guide-template.md": [
+        # validate_survival_guide reads both the heading and this required field.
         "## Effort Standard",
         "Work as hard as you can",
-        "## Deferred hygiene",
         "impact path mid-run",
     ],
     "references/kickoff-prompt-template.md": [
-        "Work as hard as you can",
-        "Do not coast after the first success",
         "deferred hygiene",
         "impact-path",
     ],
     "references/open-ended-guide.md": [
-        "## Sustain Effort",
-        "Work as hard as you can",
         "deferred hygiene",
         "impact path",
     ],
@@ -200,7 +192,6 @@ FINAL_READINESS_REVIEW_PHRASES = {
         "review subagent",
     ],
     "references/review-subagent.md": [
-        "## Final Readiness Review",
         "git diff [DEFAULT_BRANCH]...HEAD",
     ],
     "references/kickoff-prompt-template.md": [
@@ -211,8 +202,8 @@ FINAL_READINESS_REVIEW_PHRASES = {
 
 SINGLE_KICKOFF_PHRASES = {
     "SKILL.md": [
-        "Default user path: one kickoff",
-        "Trusted full-run delegation keeps that path",
+        "one kickoff",
+        "Trusted full-run delegation",
         "chat-to-work",
         "chat-to-land",
         "Legacy two-call handoff",
@@ -220,30 +211,28 @@ SINGLE_KICKOFF_PHRASES = {
         "parked",
     ],
     "references/kickoff-prompt-template.md": [
-        "Recommended: one kickoff",
+        "one kickoff",
         "trusted full-run / parked-monitor",
         "Chat-to-work (E2E, no merge)",
         "Chat-to-land (E2E through merge)",
         "Use separate calls only for the legacy path",
     ],
     "references/e2e-chat-to-land.md": [
-        "recommended default user path",
         "Trusted Grok full-run delegation is the optional parked shape",
         "without waiting for a second human call",
-        "Legacy / advanced",
     ],
 }
 
+# A stable attempt ID prevents a replay from charging the retry budget twice.
 FUTILE_REDRIVE_GUARD_PHRASES = {
     "SKILL.md": [
         "redrive_futile:workspace_unchanged",
-        "manufacture futility",
         "do not repeat the previous approach",
         "redrive record-failure|evaluate|status",
     ],
     "references/e2e-chat-to-land.md": [
         "redrive_futile:workspace_unchanged",
-        "manufacture futility",
+        "--attempt-id",
         "do not repeat the previous approach",
     ],
     "references/glossary.md": [
@@ -298,10 +287,11 @@ CURRENT_STATE_AUDIT_PHRASES = {
     ],
 }
 
+# Automatic relaunch needs opt-in and cannot reopen terminal work.
 CONTINUITY_WATCHDOG_PHRASES = {
     "references/operations-guide.md": [
         "never resumes a terminal run",
-        "the OS owns the timer",
+        "--auto-resume",
         "continuity install",
     ],
     "references/glossary.md": [
@@ -385,10 +375,6 @@ INSTALLED_HELPER_PATH_PHRASES = {
         "board html --session",
     ],
     "references/runtime-helper-paths.md": [
-        "## Source checkout shorthand",
-        "## Installed Claude Code, Codex, Grok Build, or Oh My Pi skill",
-        "## Shipped call-site runtime deps",
-        "## Source-only archives",
         "target repository as the working directory",
         "$HOME/.claude/skills/elves",
         "$HOME/.codex/skills/elves",
@@ -422,6 +408,18 @@ INSTALLED_REPO_ONLY_HELPER_FORBIDDEN_PATTERNS = {
     for label in _INSTALLED_FINAL_READINESS_SURFACES
 }
 
+# These are the minimum action majors for the workflows' Node 24 runtime.
+# Check real uses steps so an old or missing step cannot hide behind a comment.
+WORKFLOW_ACTION_FLOORS = {
+    ".github/workflows/repo-consistency.yml": ("actions/checkout@v6", "actions/setup-python@v6"),
+    ".github/workflows/pages.yml": (
+        "actions/checkout@v6", "actions/configure-pages@v6",
+        "actions/upload-pages-artifact@v5", "actions/deploy-pages@v5",
+    ),
+}
+
+# Trigger paths, full history and the release base keep required CI checks
+# from passing on the wrong inputs. Step names may change.
 REPO_CONSISTENCY_WORKFLOW_PHRASES = {
     ".github/workflows/repo-consistency.yml": [
         '"api-break-approvals.json"',
@@ -441,14 +439,12 @@ REPO_CONSISTENCY_WORKFLOW_PHRASES = {
         '"scripts/**"',
         "fetch-depth: 0",
         "Unreleased",
-        "Development commits verify Unreleased",
+        'VERIFY_VERSION="Unreleased"',
         "scripts/release_checklist.py",
         "read_frontmatter_version",
         'BASE_REF="$(git describe --tags --abbrev=0 --exclude="v${VERIFY_VERSION}" HEAD^)"',
         'python3 scripts/verify_repo.py --ci --version "$VERIFY_VERSION"',
         "--base-ref",
-        "actions/checkout@v6",
-        "actions/setup-python@v6",
     ],
 }
 
@@ -512,13 +508,14 @@ REPO_CONSISTENCY_WORKFLOW_FORBIDDEN_PHRASES = {
     ],
 }
 
+# Keep the invocation, authorization and evidence requirements in the same
+# order across hosts so a landing request cannot authorize paid work.
 REVIEWED_PR_LANDING_PHRASES = {
     "README.md": [
         "\\land-pr",
         "/land-pr",
     ],
     "SKILL.md": [
-        "## Reviewed PR Landing Command",
         "\\land-pr",
         "/land-pr",
         "gh pr merge --merge",
@@ -535,7 +532,6 @@ REVIEWED_PR_LANDING_PHRASES = {
         "same-day back-merge PR",
     ],
     "references/review-subagent.md": [
-        "### Reviewed PR Landing Command",
         "\\land-pr",
         "/land-pr",
         "gh pr merge --merge",
@@ -602,23 +598,20 @@ REVIEWED_PR_LANDING_FORBIDDEN_PHRASES = {
 
 MEMORY_HYGIENE_PHRASES = {
     "SKILL.md": [
-        "## Strategic Forgetting",
         "chats are for execution",
         "memory and resource hygiene",
     ],
     "references/survival-guide-template.md": [
-        "## Strategic Forgetting",
-        "## Memory and Resource Hygiene",
+        "Durable lessons promoted",
+        "Oversized project logs",
     ],
     "references/autonomy-guide.md": [
-        "## Memory Pressure And Strategic Forgetting",
         "Local app maintenance",
     ],
 }
 
 ELVES_REPORT_PHRASES = {
     "SKILL.md": [
-        "## Elves Report",
         "problems found",
         "lessons learned",
         "/tmp/elves-report-<repo-slug>-<yyyy-mm-dd>.html",
@@ -628,7 +621,6 @@ ELVES_REPORT_PHRASES = {
         "Elves Report path",
     ],
     "references/survival-guide-template.md": [
-        "## Elves Report",
         "problems found",
         "lessons learned",
         "/tmp/elves-report-<repo-slug>-<yyyy-mm-dd>.html",
@@ -723,7 +715,6 @@ OPERATOR_DOC_PHRASES = {
         "Promotion flow: `execution log -> learnings -> .ai-docs`",
     ],
     ".ai-docs/architecture.md": [
-        "## Memory layers",
         "live run control, checkpoint semantics, active compute, next exact batch",
         "Live operator state belongs in the survival guide and should be rewritten in place.",
         "changes almost always cross multiple surfaces",
@@ -764,7 +755,6 @@ OPERATOR_DOC_PHRASES = {
 
 MATH_MODULE_PHRASES = {
     "SKILL.md": [
-        "## Math Research Workflows",
         "Cobbler-managed Elves domain workflow",
         "Discovery Sprint",
         "Native host subagents or direct analysis are the default",
@@ -774,7 +764,6 @@ MATH_MODULE_PHRASES = {
         "Never treat model output",
     ],
     "references/survival-guide-template.md": [
-        "### Math Configuration (optional)",
         "math-coordination: cobbler-managed-domain-workflow",
         "math-provider-policy: native-first-with-optional-external-routes",
         "math-required-env: []",
@@ -784,7 +773,6 @@ MATH_MODULE_PHRASES = {
         "fallback in the model-call ledger",
     ],
     "references/tool-config-examples.md": [
-        "## Math Research Workflow",
         "math-coordination: cobbler-managed-domain-workflow",
         "math-provider-policy: native-first-with-optional-external-routes",
         "math-required-env: []",
@@ -794,15 +782,11 @@ MATH_MODULE_PHRASES = {
     "references/math-workflow.md": [
         "Cobbler-managed Elves domain workflow",
         "Cobbler Harness Mapping",
-        "## The Discovery Sprint",
-        "## Cross-Pollination",
-        "## Claim Lifecycle",
         "math-artifact-ledgers.md",
         "math-alphaevolve.md",
         "Evolutionary example search",
     ],
     "references/math-plan-template.md": [
-        "## Batch 1: Discovery Sprint",
         "algebraic/combinatorial analogs",
         "Every `quick_win` item has a plausible proof path",
         "evolutionary_search: alphaevolve",
@@ -810,7 +794,6 @@ MATH_MODULE_PHRASES = {
     "references/math-provider-config.md": [
         "Cobbler-managed domain-workflow setting",
         "No provider key is required by this template",
-        "## Role Slots",
         "native-first-with-optional-external-routes",
         "OPENROUTER_API_KEY",
         "record-before-switching-provider",
@@ -826,18 +809,14 @@ MATH_MODULE_PHRASES = {
         "deterministic local evaluator",
     ],
     "references/math-review-prompts.md": [
-        "## Subfield Scout",
-        "## Proof Critic",
-        "## Source Auditor",
-        "## Formalization Scout",
-        "## Evolutionary Search (AlphaEvolve / similar)",
+        "[SUBFIELD]",
+        "[PROOF DRAFT]",
+        "[SOURCE MATERIAL]",
+        "[CLAIM / PROOF]",
+        "[STATEMENT]",
     ],
     "references/math-artifact-ledgers.md": [
         "domain evidence ledgers",
-        "## Claim Ledger",
-        "## Source Ledger",
-        "## Model-Call Ledger",
-        "## Human-Verification Ledger",
         "alphaevolve:<task-id>",
     ],
     "config.json.example": [
@@ -854,7 +833,6 @@ MATH_MODULE_PHRASES = {
 
 DOMAIN_WORKFLOW_PHRASES = {
     "SKILL.md": [
-        "## Coordination Architecture",
         "**Elves** is the execution system",
         "**Cobbler** is the default coordinator",
         "**Domain workflows** are specialized Cobbler-managed packs",
@@ -863,7 +841,6 @@ DOMAIN_WORKFLOW_PHRASES = {
         "cobbler.default_for_session",
     ],
     "docs/cobbler.md": [
-        "## The coordination hierarchy",
         "**Elves** handles execution",
         "**Cobbler** handles coordination",
         "**Domain workflows** handle specialized work under Cobbler",
@@ -942,7 +919,6 @@ DOMAIN_WORKFLOW_PHRASES = {
         '"external_route_examples"',
     ],
     ".ai-docs/architecture.md": [
-        "## Coordination hierarchy",
         "Elves executes",
         "Cobbler coordinates",
         "Domain workflows specialize",
@@ -1042,7 +1018,6 @@ PUBLIC_API_SURFACE_SNAPSHOT_PHRASES = {
         ".elves/api-surface/",
     ],
     "references/tool-config-examples.md": [
-        "## Public API Surface Snapshot",
         "enabled: auto",
         "required: false",
         "Use existing structured sources before inventing scanners",
@@ -1134,7 +1109,6 @@ COUNCIL_MODULE_PHRASES = {
         "vendor identity",
     ],
     "references/council-workflow.md": [
-        "# Cobbler Workflow",
         "Cobbler is the default coordination layer",
         "Council is the compatibility path",
         "Claude Code primary: `/cobbler <task>`",
@@ -1162,7 +1136,6 @@ COUNCIL_MODULE_PHRASES = {
         "Do not create a separate PR, branch, survival guide, execution log, or ledger",
     ],
     "references/council-prompts.md": [
-        "# Cobbler Prompt Templates",
         "Cobbler roles are lenses with obligations, not theatrical personas",
         "Do not read or rely on other role reports",
         "Work scope",
@@ -1178,7 +1151,6 @@ COUNCIL_MODULE_PHRASES = {
         "next_move",
     ],
     "references/council-provider-config.md": [
-        "# Cobbler Provider-Backed Council Configuration",
         "Cobbler-first coordination is the default for Elves runs",
         "Normal Cobbler",
         "$elves cobbler: <task>",
@@ -1222,7 +1194,6 @@ COUNCIL_MODULE_PHRASES = {
     ],
     "references/survival-guide-template.md": [
         "Coordination mode",
-        "### Cobbler Coordination Defaults",
         "Cobbler-first coordination is the default for Elves runs",
         "Provider-backed council is optional",
         "cobbler-coordination-default: cobbler-first",
@@ -1590,7 +1561,6 @@ COBBLER_MODE_PHRASES = {
         "Codex slash command",
     ],
     "references/council-workflow.md": [
-        "### Cobbler Mode",
         "not a third Cobbler behavior mode",
         "/cobbler-mode",
         "$elves cobbler-mode",
@@ -1759,7 +1729,6 @@ FULL_RUN_MODEL_ROUTING_PHRASES = {
         "`required: true`",
     ],
     "references/survival-guide-template.md": [
-        "### Full-Run Model Routing (optional)",
         "policy: native-first",
         "fallback: host-native",
         "implement-model: strongest-host-native",
@@ -1772,13 +1741,11 @@ FULL_RUN_MODEL_ROUTING_PHRASES = {
         "Fallback reason",
     ],
     "references/review-subagent.md": [
-        "## Phase Route Context",
         "requested route, actual route, and fallback reason",
         "required: true",
         "Missing optional provider access is not a",
     ],
     "references/tool-config-examples.md": [
-        "## Full-Run Model Routing",
         "model-routing:",
         "native-subagent, host-default",
         "openrouter:<model-id>",
@@ -1794,7 +1761,6 @@ FULL_RUN_MODEL_ROUTING_PHRASES = {
         "not the Quick Cobbler role selector",
     ],
     "references/council-provider-config.md": [
-        "## Full-Run Phase Routes",
         "Provider-backed council slots may satisfy read-only full-run model-routing phases",
         "Do not make implementation provider-backed by default",
         "route, actual route, and fallback reason",
@@ -1848,7 +1814,6 @@ FULL_RUN_MODEL_ROUTING_FORBIDDEN_PATTERNS = {
 # Who implements: host-native default + optional external implementer / host-import writer.
 IMPLEMENTATION_LANES_PHRASES = {
     "SKILL.md": [
-        "### Who implements (native default, optional extras)",
         "Default: host-native only",
         "Vanilla Cobbler uses whatever host is running the skill",
         "same pattern as the math module",
@@ -1858,15 +1823,6 @@ IMPLEMENTATION_LANES_PHRASES = {
         "the default overnight path",
         "cobbler_agents.py worker",
         "Do not invent top-level Codex slash commands",
-    ],
-    "CHANGELOG.md": [
-        "### Optional external batch implementer",
-        "implementation_lane: fast | untrusted",
-        "cobbler_agents.py implement prepare|launch|gate|resume-batch|status",
-        "references/grok-implementer-launch-prompt.md",
-        "not the default overnight path",
-        "### Docs: native-first implement framing",
-        "vanilla Cobbler is host-native",
     ],
     "references/grok-implementer-launch-prompt.md": [
         "This is not the Elves default",
@@ -1888,7 +1844,6 @@ IMPLEMENTATION_LANES_PHRASES = {
 # External-agent setup (v1.20.0 Batch 5).
 SETUP_COBBLER_PHRASES = {
     "SKILL.md": [
-        "### External-agent setup and model onboarding",
         "Supported main drivers are Claude Code, Codex, Grok Build, and Oh My Pi (omp)",
         "bounded live qualification canary",
         "/setup-cobbler",
@@ -1951,7 +1906,6 @@ SETUP_COBBLER_PHRASES = {
 # Coordinator-to-implementer handoff + git-history-as-operator-UI standards (v1.20.0 Batch 1).
 IMPLEMENTER_HANDOFF_PHRASES = {
     "SKILL.md": [
-        "## Coordinator-to-Implementer Handoff Standard",
         "intent / why",
         "Build On targets",
         "owned surfaces",
@@ -2024,7 +1978,6 @@ RISK_TIER_PHRASES = {
 
 PROGRESS_COMMIT_PHRASES = {
     "SKILL.md": [
-        "## Git History as Operator UI",
         "[<branch> · Batch N/total · Contract|Implement|Validate|Review|Close] <concrete outcome>",
         "Forbid vague subjects",
         "audited detached handoff commits",
@@ -2208,14 +2161,12 @@ if isinstance(DOMAIN_WORKFLOW_PHRASES, dict) and 'SKILL.md' in DOMAIN_WORKFLOW_P
 if isinstance(EFFORT_GUARDRAIL_PHRASES, dict) and 'SKILL.md' in EFFORT_GUARDRAIL_PHRASES:
     EFFORT_GUARDRAIL_PHRASES = dict(EFFORT_GUARDRAIL_PHRASES)
     EFFORT_GUARDRAIL_PHRASES['SKILL.md'] = [
-        '## Effort Standard',
-        'Work as hard as you can',
         'plan acceptance and blockers',
         'deferred hygiene',
     ]
 if isinstance(ELVES_REPORT_PHRASES, dict) and 'SKILL.md' in ELVES_REPORT_PHRASES:
     ELVES_REPORT_PHRASES = dict(ELVES_REPORT_PHRASES)
-    ELVES_REPORT_PHRASES['SKILL.md'] = ['## Elves Report', 'problems found', 'lessons learned', '/tmp/elves-report-<repo-slug>-<yyyy-mm-dd>.html', 'references/elves-report-template.html', 'collapsible `<details>` sections', 'committed examples and reusable templates non-identifying', 'Elves Report path']
+    ELVES_REPORT_PHRASES['SKILL.md'] = ['problems found', 'lessons learned', '/tmp/elves-report-<repo-slug>-<yyyy-mm-dd>.html', 'references/elves-report-template.html', 'collapsible `<details>` sections', 'committed examples and reusable templates non-identifying', 'Elves Report path']
 if isinstance(FINAL_READINESS_REVIEW_PHRASES, dict) and 'SKILL.md' in FINAL_READINESS_REVIEW_PHRASES:
     FINAL_READINESS_REVIEW_PHRASES = dict(FINAL_READINESS_REVIEW_PHRASES)
     FINAL_READINESS_REVIEW_PHRASES['SKILL.md'] = ['Final Readiness Review', 'git diff <default-branch>...HEAD', 'review subagent']
@@ -2239,19 +2190,19 @@ if isinstance(MATH_MODULE_PHRASES, dict) and 'SKILL.md' in MATH_MODULE_PHRASES:
     MATH_MODULE_PHRASES['SKILL.md'] = ['Cobbler-managed Elves domain workflow', 'Discovery Sprint', 'Native host subagents or direct analysis are the default', 'useful optional math role preset', 'Google Cloud AlphaEvolve', 'math-alphaevolve.md', 'Never treat model output']
 if isinstance(MEMORY_HYGIENE_PHRASES, dict) and 'SKILL.md' in MEMORY_HYGIENE_PHRASES:
     MEMORY_HYGIENE_PHRASES = dict(MEMORY_HYGIENE_PHRASES)
-    MEMORY_HYGIENE_PHRASES['SKILL.md'] = ['## Strategic Forgetting', 'chats are for execution', 'memory and resource hygiene']
+    MEMORY_HYGIENE_PHRASES['SKILL.md'] = ['chats are for execution', 'memory and resource hygiene']
 if isinstance(NONSTOP_GUARDRAIL_PHRASES, dict) and 'SKILL.md' in NONSTOP_GUARDRAIL_PHRASES:
     NONSTOP_GUARDRAIL_PHRASES = dict(NONSTOP_GUARDRAIL_PHRASES)
     NONSTOP_GUARDRAIL_PHRASES['SKILL.md'] = ['Stop Gate', 'continuation_guard', 'After every host-owned commit and push, re-read the survival guide before doing anything else.', 'Do not wait for user acknowledgment']
 if isinstance(PROGRESS_COMMIT_PHRASES, dict) and 'SKILL.md' in PROGRESS_COMMIT_PHRASES:
     PROGRESS_COMMIT_PHRASES = dict(PROGRESS_COMMIT_PHRASES)
-    PROGRESS_COMMIT_PHRASES['SKILL.md'] = ['## Git History as Operator UI', '[<branch> · Batch N/total · Contract|Implement|Validate|Review|Close] <concrete outcome>', 'Forbid vague subjects', 'audited detached handoff commits', 'never own refs, remotes, push, PRs, or canonical run memory', 'Protected refs, PR operations, and merge never dispatch model inference']
+    PROGRESS_COMMIT_PHRASES['SKILL.md'] = ['[<branch> · Batch N/total · Contract|Implement|Validate|Review|Close] <concrete outcome>', 'Forbid vague subjects', 'audited detached handoff commits', 'never own refs, remotes, push, PRs, or canonical run memory', 'Protected refs, PR operations, and merge never dispatch model inference']
 if isinstance(PUBLIC_API_SURFACE_SNAPSHOT_PHRASES, dict) and 'SKILL.md' in PUBLIC_API_SURFACE_SNAPSHOT_PHRASES:
     PUBLIC_API_SURFACE_SNAPSHOT_PHRASES = dict(PUBLIC_API_SURFACE_SNAPSHOT_PHRASES)
     PUBLIC_API_SURFACE_SNAPSHOT_PHRASES['SKILL.md'] = ['Public API surface snapshots are optional regression evidence.', 'Use existing structured sources before inventing scanners', 'If no credible source exists, record `unavailable` with the reason instead of fabricating', 'A missing snapshot source is not blocking unless `required: true` was explicitly set in the survival guide.', '`required: true` is valid only when explicitly set by the user or project survival guide.', 'Do not infer required mode from project type, provider config, framework choice, or the presence of API files.', 'Snapshot artifacts are run artifacts, not product docs', 'Temporary snapshot artifacts should not remain in final product PR diffs unless the user explicitly', 'Record shapes and field names, not secrets, bearer tokens, cookies, customer payloads, or production sample data.', 'A snapshot proves public surface shape only; it is not a substitute for tests, E2E checks, review, or the human-owned constitution.', 'public API surface delta when configured']
 if isinstance(REVIEWED_PR_LANDING_PHRASES, dict) and 'SKILL.md' in REVIEWED_PR_LANDING_PHRASES:
     REVIEWED_PR_LANDING_PHRASES = dict(REVIEWED_PR_LANDING_PHRASES)
-    REVIEWED_PR_LANDING_PHRASES['SKILL.md'] = ['## Reviewed PR Landing Command', 'gh pr merge --merge', '\\land-pr', '/land-pr', 'default when bots are expected', 'Fugu review of the current PR diff, when needed and authorized', '$elves fugu review', 'Never invent a raw Fugu call', 'A landing request alone does not authorize a paid Fugu call', 'bump the version when the repository versions', '**Can it merge?**', '**Was it tested?**', 'Local tests passed on <head SHA>', 'never count as tested', 'same-day back-merge PR']
+    REVIEWED_PR_LANDING_PHRASES['SKILL.md'] = ['gh pr merge --merge', '\\land-pr', '/land-pr', 'default when bots are expected', 'Fugu review of the current PR diff, when needed and authorized', '$elves fugu review', 'Never invent a raw Fugu call', 'A landing request alone does not authorize a paid Fugu call', 'bump the version when the repository versions', '**Can it merge?**', '**Was it tested?**', 'Local tests passed on <head SHA>', 'never count as tested', 'same-day back-merge PR']
 if isinstance(RISK_TIER_PHRASES, dict) and 'SKILL.md' in RISK_TIER_PHRASES:
     RISK_TIER_PHRASES = dict(RISK_TIER_PHRASES)
     RISK_TIER_PHRASES['SKILL.md'] = ['Thin safety kernel', 'validate once, verify changes, attest final', 'low | standard | high', 'trusted | untrusted', 'touched surfaces', 'risk checkpoints', 'terminal readiness', 'exact HEAD', 'impact-selected']
@@ -2260,22 +2211,18 @@ if isinstance(SETUP_COBBLER_PHRASES, dict) and 'SKILL.md' in SETUP_COBBLER_PHRAS
     SETUP_COBBLER_PHRASES['SKILL.md'] = ['setup-cobbler', 'setup-council', 'model-onboarding.md', 'not a top-level', 'cobbler_agents.py setup', 'references/cobbler-setup-recipes.md', 'Supported main drivers are Claude Code, Codex, Grok Build, and Oh My Pi (omp)', 'bounded live qualification canary', '$elves setup-council']
 if isinstance(SINGLE_KICKOFF_PHRASES, dict) and 'SKILL.md' in SINGLE_KICKOFF_PHRASES:
     SINGLE_KICKOFF_PHRASES = dict(SINGLE_KICKOFF_PHRASES)
-    SINGLE_KICKOFF_PHRASES['SKILL.md'] = ['Default user path: one kickoff', 'Trusted full-run delegation keeps that path', 'chat-to-work', 'chat-to-land', 'Legacy two-call', 'full-run', 'parked']
+    SINGLE_KICKOFF_PHRASES['SKILL.md'] = ['one kickoff', 'Trusted full-run delegation', 'chat-to-work', 'chat-to-land', 'Legacy two-call', 'full-run', 'parked']
 if isinstance(WORKSPACE_ISOLATION_PHRASES, dict) and 'SKILL.md' in WORKSPACE_ISOLATION_PHRASES:
     WORKSPACE_ISOLATION_PHRASES = dict(WORKSPACE_ISOLATION_PHRASES)
     WORKSPACE_ISOLATION_PHRASES['SKILL.md'] = ['One run owns one branch and one checkout', './scripts/preflight.sh --create-worktree <branch> --base origin/main', '--dry-run', 'branch, worktree path, base ref, and collision tripwire', 'does not reuse, delete, or repair existing worktrees']
 
+# Live inventories change. Keep the family, effort, veto, identity and resume
+# contracts here. Routing tests own the mapping for each supported model.
 ADAPTIVE_WORKER_ROUTING_PHRASES = {
     "SKILL.md": [
         "subscription-native worker",
         "authenticated live",
-        "same GPT-6 Astra model at `medium`",
-        "same GPT-5.6 model at `medium`",
-        "same Fable 5.1 model at `low`",
-        "same Opus 5.5 model at `high`",
-        "Native delegation stays inside one model family",
-        "prefer `grok-4.7` at explicit `high`",
-        "Composer 2.5 is retired",
+        "inside one model family",
         "${XDG_CONFIG_HOME:-~/.config}/elves/config.json",
         "approval-bypass authority",
     ],
@@ -2284,50 +2231,23 @@ ADAPTIVE_WORKER_ROUTING_PHRASES = {
         "references/adaptive-worker-routing.md",
     ],
     "README.md": [
-        "Native delegation names both model and effort",
-        "same GPT-6 Astra model at `medium`",
-        "same GPT-5.6 model at `medium`",
-        "same Fable 5.1 model at `low`",
-        "same Opus 5.5 model at `high`",
-        "There is no Fable→Opus route",
-        "`grok-4.7` at explicit `high`",
-        "Composer 2.5",
+        "both model and effort",
+        "inside one model family",
+        "live catalog",
     ],
     "references/adaptive-worker-routing.md": [
         "repository safety veto > explicit run intent > repository defaults > global convenience",
         "authenticated live",
         "exact observed model identity",
-        "same observed `gpt-6-astra` model ID at `medium`",
-        "same observed GPT-5.6 model ID at `medium`",
-        "same observed `claude-fable-5-1` model ID at `low`",
-        "same observed `claude-opus-5-5` model ID at `high`",
-        "Native delegation stays inside one model family",
-        "Elves no longer defines a",
-        "`grok-4.7` at `high` when present in the live catalog",
-        "Composer 2.5 is retired",
+        "inside one model family",
         "codex exec resume <thread-id>",
         "a session ID is not such an object",
     ],
     "guide/index.html": [
-        "Same model, lower effort",
-        "GPT-6 Astra <code>medium</code>",
-        "GPT-5.6 <code>medium</code>",
-        "Fable 5.1 <code>low</code>",
-        "Opus 5.5 <code>high</code>",
-        "stays inside one model family",
-        "<code>grok-4.7</code> at <code>high</code>",
-        "Composer 2.5 is retired",
-    ],
-    "CHANGELOG.md": [
-        "Explicit delegation route identity and Grok highest-effort default",
-        "same GPT-5.6 identity at `medium`",
-        "Remove the Fable→Opus cross-model route",
-        "same observed `claude-opus-5` model at `high`",
-        "authenticated live-catalog default at explicit",
-        "Prefer **`grok-4.5` at `high`**",
-        "Adaptive subscription-native workers",
-        "authenticated live-catalog models",
-        "prompt/KV cache",
+        "exact same model",
+        "only effort lowered",
+        "inside one model family",
+        "live catalog",
     ],
 }
 
@@ -2539,13 +2459,7 @@ PREWALK_PHRASES = {
         "exact_session_experimental",
         "references/prewalk.md",
     ],
-    "CHANGELOG.md": [
-        "Automatic prewalk qualification",
-        "180-second",
-        "exact_session_experimental",
-        "private `.attempt.json`",
-        "Grok single-phase native-worker",
-    ],
+    "CHANGELOG.md": ["exact_session_experimental"],
 }
 
 EXPLICIT_HANDOFF_V1_PHRASES = {
@@ -2576,11 +2490,14 @@ EXPLICIT_HANDOFF_V1_PHRASES = {
         "explicit-v1",
         "never proof of exact-session prewalk continuity",
     ],
-    "CHANGELOG.md": [
-        "Explicit handoff v1 staging contract",
-        "advisory-only",
-        "never proves exact-session prewalk continuity",
-    ],
+    "CHANGELOG.md": ["elves-handoff-v1"],
+}
+
+# A worker must have separate stop, resume and authentication controls.
+# One-packet fallback protects the run when the installed CLI lacks goal support.
+# A flag in narrative text cannot make the recovery command resume the session.
+COMMAND_FLAG_REQUIREMENTS = {
+    ("references/grok-open-source-worker.md", "--resume"): "implement full-run-launch",
 }
 
 GROK_OPEN_SOURCE_WORKER_PHRASES = {
@@ -2590,12 +2507,7 @@ GROK_OPEN_SOURCE_WORKER_PHRASES = {
         "one-packet fallback",
         "Native Claude Code and Codex",
     ],
-    "CHANGELOG.md": [
-        "authenticated live-catalog models",
-        "behaviorally proven headless `/goal`",
-        "one-packet fallback",
-        "Native Codex and Claude Code routes",
-    ],
+    "CHANGELOG.md": ["one-packet"],
     "docs/elves/learnings.md": [
         "authenticated live catalog's parsed default",
         "another exact catalog member",
@@ -2645,9 +2557,10 @@ GROK_OPEN_SOURCE_WORKER_PHRASES = {
         "full-run-await --json",
         "full-run-reconcile --json",
         "--host-tests-pass",
-        "--resume --grant-grok-auth",
+        "full-run-stop --json",
+        "--resume",
+        "--grant-grok-auth",
         "/goal resume",
-        "## Qualified prewalk lane (distinct from trusted full-run)",
         "--permission-mode auto",
         "grok_prewalk_qualification_canary",
         "Required mode automatically runs the bounded live canary",
@@ -2763,7 +2676,6 @@ WORKER_CONFIDENCE_SIGNAL_PHRASES = {
         "calibration observation to note in the report, not a violation",
         "The coordinator **must attach that",
         "block verbatim** to the primary Final Readiness prompt",
-        "### Confidence-Guided Review",
         "Claude Code and Codex follow the same rule and prompt shape",
     ],
     "references/host-parity.md": [
@@ -2801,11 +2713,6 @@ WORKER_CONFIDENCE_SIGNAL_PHRASES = {
     "references/survival-guide-template.md": [
         "The packet also carries the confidence-reporting requirement:",
         "empty list is a valid, complete answer; triage signal only, never authority.",
-    ],
-    "CHANGELOG.md": [
-        "Worker confidence signal (audit B5)",
-        "never a lazy default",
-        "review triage only, never authority",
     ],
 }
 
@@ -2880,10 +2787,6 @@ PARALLELVES_CONTRACT_PHRASES = {
         "plus the runtime fields `branch`, `worktree`, `session_id`, and `status`",
         "A session without\n`lanes` is serial (the default).",
         "Declaring `lanes` launches nothing and grants nothing",
-    ],
-    "CHANGELOG.md": [
-        "Serial remains the default everywhere; there is no runtime lane\n  orchestrator in v1 and no sentence claims one.",
-        "The test is recommend-only; every declined gate records a concrete\n  `parallel_declined:<gate>:<detail>` reason, and nothing auto-launches.",
     ],
     "references/plan-template.md": [
         "Omitting this section means serial (the default).",

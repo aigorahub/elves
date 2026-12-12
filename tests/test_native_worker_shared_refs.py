@@ -5,6 +5,7 @@ import contextlib
 import concurrent.futures
 import os
 import threading
+import hashlib
 import io
 import json
 import subprocess
@@ -68,6 +69,66 @@ class SharedRefsTests(unittest.TestCase):
              mock.patch.object(worker.time, 'sleep', side_effect=publish_identity):
             return worker.launch_native_worker(repo_root=repo_root or repo, run_id=run_id, spec=spec,
                 packet=packet, cli_path=REPO_ROOT / 'scripts/cobbler_agents.py')
+
+    def test_refused_or_cancelled_supervisor_leaves_a_retryable_failure(self):
+        packet = self.root / "packet.md"
+        packet.write_text("input")
+        spec = worker.build_native_worker_spec(host="fixture", worktree=self.repo, effort="low",
+                                               requested_model="fixture", fixture_script=packet)
+        popen = subprocess.Popen
+        for run_id, refusal in (("refused", OSError), ("cancelled", KeyboardInterrupt)):
+            def start(argv, **kwargs):
+                if "_supervise" in argv:
+                    raise refusal()
+                return popen(argv, **kwargs)
+            with mock.patch.object(worker.subprocess, "Popen", side_effect=start):
+                with self.assertRaises(refusal):
+                    worker.launch_native_worker(repo_root=self.repo, run_id=run_id, spec=spec,
+                                                packet=packet, cli_path=REPO_ROOT / "scripts/cobbler_agents.py")
+            failed = json.loads(worker.native_worker_paths(self.repo, run_id)[0].read_text())
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["spawn_stage"], "not_started")
+        self.assertEqual(self.launch(self.repo, "fresh")["status"], "running")
+
+    @mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+    def test_missing_identity_is_terminal_and_distinct_run_binds_source(self):
+        self.git(self.repo, "config", "--unset", "user.email")
+        script = self.root / "local.py"
+        def provider(session):
+            event = json.dumps({"type": "thread.started", "thread_id": session})
+            script.write_text(f"print({event!r})\n")
+        provider("fixture-source")
+        packet = self.root / "packet.md"
+        packet.write_text("input")
+        spec = worker.NativeWorkerSpec(host="codex", profile="codex", effort="high",
+            model_policy="exact", requested_model="fixture", separate_session=True,
+            cwd=str(self.repo), argv=(sys.executable, str(script)), stdin_packet=True,
+            session_id_source="thread.started.thread_id", session_id="fixture-source")
+        def launch(run_id, **kwargs):
+            return worker.launch_native_worker(repo_root=self.repo, run_id=run_id, spec=spec,
+                packet=packet, cli_path=REPO_ROOT / "scripts/cobbler_agents.py", **kwargs)
+        first = launch("first")
+        self.assertEqual(first["failure_reason"], "full_run_git_identity_unavailable")
+        self.assertEqual(first["status"], "failed")
+        self.assertEqual(first["spawn_stage"], "not_started")
+        original = worker.native_worker_paths(self.repo, "first")[0].read_bytes()
+        self.git(self.repo, "config", "user.email", "fixed@example.invalid")
+        second = launch("continued", source_run_id="first")
+        self.assertEqual(second["source_run_id"], "first")
+        self.assertEqual(second["source_session_id"], "fixture-source")
+        self.assertEqual(second["source_state_sha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(second["original_run_id"], "first")
+        self.assertEqual(second["source_branch"], "feature/a")
+        self.assertEqual(second["observed_session_id"], "fixture-source")
+        self.assertEqual(second["run_id"], "continued")
+        self.assertEqual(second["assigned_branch"], "feature/a")
+        self.assertEqual(worker.follow_native_worker(self.repo, "continued", output=io.StringIO(),
+                                                     timeout_seconds=5)["status"], "complete")
+        provider("foreign-session")
+        launch("wrong", source_run_id="first")
+        wrong = worker.follow_native_worker(self.repo, "wrong", output=io.StringIO(), timeout_seconds=5)
+        self.assertEqual(wrong["failure_reason"], "native_worker_session_mismatch")
+        self.assertEqual(original, worker.native_worker_paths(self.repo, "first")[0].read_bytes())
 
     def test_second_launch_from_linked_worktree_is_refused(self):
         linked = self.root / 'linked'

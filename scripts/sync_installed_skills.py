@@ -46,6 +46,7 @@ TOP_LEVEL_RUNTIME_CALLSITE_DEPS = [
 TOP_LEVEL_RUNTIME_SCRIPT_PATHS = [
     "scripts/preflight.sh",
     "scripts/preflight_worktree.py",
+    "scripts/resume_watchdog.py",
     "scripts/notify.sh",
     "scripts/install_doctor.py",
     "scripts/validate_survival_guide.py",

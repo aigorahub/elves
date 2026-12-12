@@ -332,31 +332,30 @@ def find_acceptance_section(
     *,
     base_line: int = 1,
 ) -> AcceptanceSection | None:
-    """Find a style-neutral explicit Acceptance criteria section."""
-
+    """Project every explicit section onto its original line numbers."""
     lines = markdown.splitlines(keepends=True)
+    first = None
+    level = None
+    selected = []
     for index, line in enumerate(lines):
-        heading_level = _acceptance_label_heading_level(line)
-        if heading_level is None:
-            continue
-        end = len(lines)
-        for cursor in range(index + 1, len(lines)):
-            candidate = lines[cursor].rstrip("\r\n")
+        label = _acceptance_label_heading_level(line)
+        if label is not None:
+            level = label
+            if first is None:
+                first = index
+                continue
+        elif level is not None:
+            candidate = line.rstrip("\r\n")
             heading = _MARKDOWN_HEADING_RE.fullmatch(candidate)
-            if heading is not None and (
-                heading_level == 0 or len(heading.group(1)) <= heading_level
-            ):
-                end = cursor
-                break
-            if heading_level == 0 and _BOLD_SECTION_RE.fullmatch(candidate):
-                end = cursor
-                break
-        return AcceptanceSection(
-            text="".join(lines[index + 1 : end]),
-            content_line=base_line + index + 1,
-            label_line=base_line + index,
-        )
-    return None
+            if ((heading and (not level or len(heading.group(1)) <= level))
+                    or (not level and _BOLD_SECTION_RE.fullmatch(candidate))):
+                level = None
+        if first is not None:
+            selected.append(line if level is not None and label is None else "\n")
+    if first is None:
+        return None
+    return AcceptanceSection(text="".join(selected), content_line=base_line + first + 1,
+                             label_line=base_line + first)
 
 
 def parse_plan_acceptance_contract(markdown: str) -> PlanAcceptanceContract:

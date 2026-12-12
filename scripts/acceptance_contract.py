@@ -22,7 +22,9 @@ from cobbler_runtime.acceptance import (
     validate_contract_mapping,
 )
 from cobbler_runtime.landing_authority import EXACT_COMMIT_RE
-from cobbler_runtime.storage import StorageError, atomic_write_json
+from cobbler_runtime.storage import StorageError
+from cobbler_runtime.teams import session_update
+from cobbler_runtime.schema import ValidationIssue
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -92,14 +94,14 @@ def _decode_json_object(text: str, *, label: str) -> dict[str, Any]:
 
 
 def _resolve_inputs(
-    args: argparse.Namespace,
+    args: argparse.Namespace, locked_session=None,
 ) -> tuple[Path, Path, dict[str, Any] | None, Path | None]:
     repo_root = Path(args.repo_root).expanduser().resolve(strict=True)
     session_path: Path | None = None
     session: dict[str, Any] | None = None
     if args.session:
         session_path = _inside_repo(Path(args.session), repo_root, label="session")
-        session = _load_json(session_path)
+        session = locked_session if locked_session is not None else _load_json(session_path)
 
     explicit_plan = (
         _inside_repo(Path(args.plan), repo_root, label="plan")
@@ -1042,8 +1044,20 @@ def _legacy_session_container_issues(
 
 def main(argv: list[str] | None = None) -> int:
     args = _parser().parse_args(argv)
+    if args.action == "sync-session" and args.write and args.session:
+        try:
+            with session_update(args.session, repo_root=Path(args.repo_root)) as transaction:
+                return _run(args, *transaction)
+        except (StorageError, ValidationIssue, OSError, ValueError) as exc:
+            return _emit(ok=False, action=args.action, plan_path=None, session_path=None,
+                         issues=[AcceptanceIssue("acceptance_input_invalid", str(exc))],
+                         as_json=bool(args.json))
+    return _run(args)
+
+
+def _run(args, locked_session=None, save=None):
     try:
-        repo_root, plan_path, session, session_path = _resolve_inputs(args)
+        repo_root, plan_path, session, session_path = _resolve_inputs(args, locked_session)
         plan_text = plan_path.read_text(encoding="utf-8")
     except (OSError, UnicodeError, ValueError) as exc:
         return _emit(
@@ -1157,7 +1171,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     if args.write:
         try:
-            atomic_write_json(session_path, updated, repo_root=repo_root)
+            save(updated)
         except StorageError as exc:
             return _emit(
                 ok=False,

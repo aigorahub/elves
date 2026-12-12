@@ -1179,6 +1179,9 @@ class FullRunReportValidationTests(unittest.TestCase):
                 )
             self.assertEqual(result["next_action"], "driver_wake_safety_tripwire")
             self.assertIn("grok_stream_session_identity_mismatch", result["blocker"])
+            saved = load_state(repo, expected)
+            self.assertEqual((saved.status, saved.next_action, saved.blocker),
+                             ("failed", "driver_wake_safety_tripwire", result["blocker"]))
 
     def _complete(self) -> dict:
         return {
@@ -1400,6 +1403,41 @@ class FullRunReportValidationTests(unittest.TestCase):
                     expected_run_id="run-1",
                 )
                 self.assertIn(expected, errors)
+
+    def test_review_ignores_confidence_from_another_run_or_commit(self):
+        from cobbler_runtime.confidence_sidecar import write_confidence_sidecar
+        with tempfile.TemporaryDirectory() as tmp:
+            for key, sid, head in (("mine", "session-1", "b"), ("alien", "other", "b"),
+                                   ("stale", "session-1", "c")):
+                write_confidence_sidecar(Path(tmp), key=key, payload={
+                    "session_id": sid, "head": head * 40, "confidence": "low",
+                    "unsure_about": [key], "has_unsure_answer": True, "source": "event"})
+            ctx = build_worker_confidence_review_context(
+                session_id="session-1", branch="feat/x", final_head="b" * 40, report=self._complete(),
+                events=[], repo_root=Path(tmp))
+            self.assertIn("mine", ctx["review_prompt_block"])
+            self.assertNotIn("alien", ctx["review_prompt_block"])
+            self.assertNotIn("stale", ctx["review_prompt_block"])
+            write_confidence_sidecar(Path(tmp), key="batch-1", payload={
+                "session_id": "session-1", "head": "b" * 40, "confidence": "low",
+                "unsure_about_count": 3, "has_unsure_answer": True, "source": "event"})
+            ctx = build_worker_confidence_review_context(
+                session_id="session-1", branch="feat/x", final_head="b" * 40,
+                report={"batches": [{"id": "B1"}]}, repo_root=Path(tmp),
+                events=[{"type": "batch_complete", "batch": 1, "head": "c" * 40,
+                         "confidence": "low", "unsure_about": ["unrelated"]}])
+            self.assertNotIn("unrelated", ctx["review_prompt_block"])
+            self.assertIn("3 reservation(s)", ctx["review_prompt_block"])
+            self.assertNotIn("batch-1", ctx["review_prompt_block"])
+            write_confidence_sidecar(Path(tmp), key="batch-1", payload={
+                "session_id": "session-1", "head": "b" * 40,
+                "unsure_about": [], "has_unsure_answer": True, "source": "event"})
+            ctx = build_worker_confidence_review_context(
+                session_id="session-1", branch="feat/x", final_head="b" * 40,
+                report={"batches": [{"id": "B1"}]}, events=[], repo_root=Path(tmp))
+            row = next(row for row in ctx["signals"] if row["batch"] == "B1")
+            self.assertEqual(row["signal_status"], "partial")
+            self.assertEqual(row["attention"], "focused")
 
     def test_review_context_turns_confidence_into_required_attention(self) -> None:
         report = self._complete()
@@ -1729,7 +1767,7 @@ class FullRunReportValidationTests(unittest.TestCase):
                 start_head=start,
                 worktree=str(repo),
                 packet_path=str(repo / "packet.md"),
-                acceptance_criteria={"B1-A1": "verified behavior"},
+                acceptance_criteria={"B1-A1": "verified behavior"}, adapter="fixture",
                 origin_url="https://github.com/example/repo.git",
                 origin_config_digest="origin-digest",
                 exit_code=0,
@@ -1782,11 +1820,51 @@ class FullRunReportValidationTests(unittest.TestCase):
                     return_value=([confidence_event], []),
                 ),
             ):
-                result = reconstruct_missing_report(
-                    repo,
-                    session_id=state.session_id,
-                    host_tests_pass=True,
+                root = full_run_root(repo, state.session_id)
+                root.mkdir(parents=True, exist_ok=True)
+                report_path = root / "report.json"
+                prior = dict(run_id=full_run_module._expected_run_id(state.session_id), attempt=1,
+                             session_id=state.session_id, branch=state.branch, start_head=start,
+                             final_head=tip, status="running", batches=[], commits=[],
+                             acceptance=[dict(id="B1-A1", criterion="verified behavior",
+                                              met=False, evidence="still open")])
+                def attempt():
+                    return reconstruct_missing_report(
+                        repo, session_id=state.session_id, host_tests_pass=True,
+                        available_facts={"acceptance": {"B1-A1": "host saw expected behavior at tip"}},
+                    )
+                report_path.write_bytes(b"{}")
+                self.assertIn("missing report field: run_id", attempt()["refused_reasons"])
+                report_path.write_text(json.dumps(dict(prior, acceptance=None)))
+                self.assertIn("acceptance must be a list", attempt()["refused_reasons"])
+                report_path.write_text(json.dumps(prior))
+                self.assertFalse(attempt()["acceptance"][0]["met"])
+                prior["acceptance"] = []
+                original = json.dumps(prior, indent=3).encode() + b"\r\n"
+                report_path.write_bytes(original)
+                for adapter in ("omp-cli", "devin-cli"):
+                    state.adapter = adapter
+                    self.assertIn("provider_session_id_missing", attempt()["refused_reasons"])
+                    self.assertEqual(original, report_path.read_bytes())
+                state.adapter = "fixture"
+                unproved = reconstruct_missing_report(
+                    repo, session_id=state.session_id, host_tests_pass=True,
                 )
+                self.assertFalse(unproved["ok"])
+                self.assertFalse(unproved["acceptance"][0]["met"])
+                def lose_response(repo, session, value):
+                    report_path.write_text(json.dumps(value))
+                    raise OSError("host stopped before state save")
+                with mock.patch.object(full_run_module, "write_report", side_effect=lose_response):
+                    with self.assertRaisesRegex(OSError, "host stopped"):
+                        attempt()
+                with self.assertRaisesRegex(ValidationIssue, "packet binding"):
+                    attempt()
+                with mock.patch.object(full_run_module, "_revalidate_staged_packet_binding"):
+                    result = attempt()
+                self.assertEqual([p.read_bytes() for p in root.glob("report.worker-*.json")], [original])
+                self.assertIn("host_reconstructed", result["review_context"]["review_prompt_block"])
+                self.assertIn("unknown", result["review_context"]["review_prompt_block"])
 
         self.assertTrue(result["ok"], result)
         self.assertEqual(result["next_action"], "final_readiness")
@@ -2058,6 +2136,8 @@ class FullRunReportValidationTests(unittest.TestCase):
             "type": "heartbeat",
             "summary": "healthy",
         }
+        limit = datetime.now(timezone.utc) + timedelta(seconds=full_run_module.MAX_EVENT_FUTURE_SKEW_SECONDS)
+        self.assertEqual(validate_event(dict(valid, timestamp=limit.replace(microsecond=0).isoformat())), [])
         future = {
             **valid,
             "timestamp": (
@@ -3020,6 +3100,11 @@ class FullRunGrokArgvTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             oversized = root / "large.md"
+            oversized.write_bytes(b"- [B1-A1] At limit.\n".ljust(full_run_module.MAX_PACKET_BYTES))
+            self.assertEqual(full_run_module._staged_acceptance_ids(oversized), ["B1-A1"])
+            report = root / "report.json"
+            report.write_bytes(b"{}".ljust(full_run_module.MAX_REPORT_BYTES))
+            self.assertEqual(full_run_module._read_bounded_json_object(report), {})
             oversized.write_bytes(b"x" * (full_run_module.MAX_PACKET_BYTES + 1))
             with self.assertRaises(ValidationIssue):
                 full_run_module._staged_acceptance_ids(oversized)
@@ -3301,6 +3386,7 @@ class FullRunGrokArgvTests(unittest.TestCase):
             repo.mkdir()
             packet = repo / "packet.md"
             _write_production_packet(packet)
+            packet.write_bytes(packet.read_bytes().ljust(full_run_module.MAX_PACKET_BYTES))
             start_head = _init_feature_repo(repo)
             remote = Path(tmp) / "origin.git"
             subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
@@ -3352,6 +3438,18 @@ class FullRunGrokArgvTests(unittest.TestCase):
             goal_argv = build_full_run_argv(state)
             self.assertEqual(goal_argv[goal_argv.index("--prompt-file") + 1], str(goal_path))
             self.assertTrue(goal_path.read_text(encoding="utf-8").startswith("/goal "))
+            self.assertEqual(goal_path.read_bytes(), b"/goal " + packet.read_bytes())
+            for prompt, identity, digest, command in (
+                (Path(state.staged_packet_path), state.staged_packet_identity, state.packet_sha256, argv),
+                (goal_path, state.goal_prompt_identity, state.goal_prompt_sha256, goal_argv),
+            ):
+                supervisor = full_run_module._provider_supervisor_argv(
+                    root=goal_path.parent, session_id=state.session_id, provider_argv=command,
+                    attempt=state.attempt, supervisor_executable="fixture",
+                    staged_packet_path=str(prompt), staged_packet_identity=identity,
+                    packet_sha256=digest, packet_size=prompt.stat().st_size,
+                )
+                self.assertEqual(int(supervisor[-1]), prompt.stat().st_size)
             self.assertEqual(state.goal_launch_mode, "headless_slash_goal")
             self.assertNotIn("--goal", goal_argv)
             state.create_session = False
@@ -5664,7 +5762,7 @@ class EventSalvageAndDeliveryTests(unittest.TestCase):
                 start_head=start,
                 worktree=str(repo),
                 packet_path=str(repo / "packet.md"),
-                acceptance_criteria={"B1-A1": "verified behavior"},
+                acceptance_criteria={"B1-A1": "verified behavior"}, adapter="fixture",
                 origin_url="https://github.com/example/repo.git",
                 origin_config_digest="origin-digest",
                 exit_code=0,
@@ -5722,11 +5820,19 @@ class EventSalvageAndDeliveryTests(unittest.TestCase):
                     ),
                 ),
             ):
+                unproved = reconstruct_missing_report(
+                    repo, session_id=state.session_id, host_tests_pass=True,
+                )
+                self.assertFalse(unproved["ok"])
+                self.assertFalse(unproved["acceptance"][0]["met"])
                 result = reconstruct_missing_report(
                     repo,
                     session_id=state.session_id,
                     host_tests_pass=True,
+                    available_facts={"acceptance": {"B1-A1": "host saw expected behavior at tip"}},
                 )
+                self.assertIn("host_reconstructed", result["review_context"]["review_prompt_block"])
+                self.assertIn("unknown", result["review_context"]["review_prompt_block"])
 
         self.assertTrue(result["ok"], result)
         review = result["review_context"]
@@ -5802,12 +5908,12 @@ class EventSalvageAndDeliveryTests(unittest.TestCase):
             (
                 "monitor_full_run",
                 ["implement", "full-run-monitor", "--session-id", "s1"],
-                {"state": "complete", "review_context": review_context},
+                {"ok": True, "state": "complete", "review_context": review_context},
             ),
             (
                 "await_full_run",
                 ["implement", "full-run-await", "--session-id", "s1", "--quiet"],
-                {"state": "complete", "review_context": review_context},
+                {"ok": True, "state": "complete", "review_context": review_context},
             ),
             (
                 "reconstruct_missing_report",
@@ -5837,6 +5943,27 @@ class EventSalvageAndDeliveryTests(unittest.TestCase):
                     stdout.getvalue(),
                 )
 
+    def test_driver_ack_key_binds_one_pending_fact_and_attempt(self):
+        state = full_run_module.FullRunState(session_id="s", branch="feature", worktree="/repo",
+                                             start_head="a" * 40, packet_path="packet", packet_sha256="f" * 64)
+        with mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "private-fixture-key"}):
+            state.driver_ack_verifier = full_run_module.driver_ack_verifier(state)
+            with mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "wrong"}):
+                with self.assertRaises(ValidationIssue):
+                    full_run_module.authorize_ack(state, "remote", "a")
+            full_run_module.authorize_ack(state, "remote", "a")
+            with self.assertRaises(ValidationIssue):
+                full_run_module.authorize_ack(state, "remote", "a")
+            full_run_module.authorize_ack(state, "checkpoint", "a")
+            state.session_id = "other"
+            with self.assertRaises(ValidationIssue):
+                full_run_module.authorize_ack(state, "checkpoint", "b")
+            state.session_id = "s"
+            state.attempt += 1
+            with self.assertRaises(ValidationIssue):
+                full_run_module.authorize_ack(state, "checkpoint", "a")
+        self.assertNotIn("private-fixture-key", json.dumps(state.to_dict()))
+
     def test_cli_ack_remote_ref_delta_reaches_monitor_and_await(self) -> None:
         import cobbler_agents as cli_mod
 
@@ -5863,14 +5990,16 @@ class EventSalvageAndDeliveryTests(unittest.TestCase):
                     flag = ["--ack-remote-ref-delta", ack] if ack else []
                     with (
                         mock.patch.object(
-                            cli_mod, target, return_value={"state": "healthy"}
+                            cli_mod, target, return_value={"ok": True, "state": "healthy"}
                         ) as called,
                         mock.patch.object(sys, "stdout", io.StringIO()),
                         mock.patch.object(sys, "stderr", io.StringIO()),
                     ):
-                        code = cli_mod.main([*argv, *flag, "--json"])
+                        stale = ["--stale-after", "0"] if ack else []
+                        code = cli_mod.main([*argv, *flag, *stale, "--json"])
                     self.assertEqual(code, 0)
                     called.assert_called_once()
+                    self.assertEqual(called.call_args.kwargs["stale_after_seconds"], 0 if ack else 300)
                     self.assertEqual(
                         called.call_args.kwargs["acknowledge_remote_ref_delta"], ack
                     )
@@ -5963,6 +6092,8 @@ class WorkerEffortAuthorityTests(unittest.TestCase):
             self.assertEqual(resumed.effort, "low")
             self.assertTrue(resumed.effort_explicit)
             self.assertFalse(resumed.create_session)
+            log = full_run_root(repo, resumed.session_id) / "events.jsonl"
+            self.assertEqual(len(log.read_bytes().splitlines()), 1)
 
     def test_flagless_resume_prepare_over_default_stays_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -6188,6 +6319,73 @@ class FullRunLifecycleTests(unittest.TestCase):
         except Exception:
             pass
         self.tmp.cleanup()
+
+    def test_host_discovery_cannot_refresh_a_stale_checkpoint_or_busy_loop_await(self):
+        state = full_run_module.FullRunState(
+            session_id=self.session, branch=self.branch, worktree=str(self.repo), start_head=self.start_head,
+            adapter="fixture", packet_path=str(self.packet), pid=2147483646, status="healthy",
+            protected_refs=full_run_module.snapshot_protected_refs(self.repo, feature_branch=self.branch),
+            planned_high_risk_checkpoints=["review"], pending_high_risk_checkpoint="review")
+        root = full_run_root(self.repo, self.session)
+        full_run_module.save_state(self.repo, state)
+        event = {"type": "high_risk_checkpoint", "checkpoint_id": "review", "session_id": self.session,
+                 "timestamp": "2020-01-01T00:00:00Z", "head": self.start_head, "branch": self.branch,
+                 "batch": 1, "summary": "check"}
+        capture = {**event, "type": "devin_capture_failed", "timestamp": full_run_module._utc_now()}
+        del capture["checkpoint_id"]
+        (root / "events.jsonl").write_text(json.dumps(event) + "\n" + json.dumps(capture) + "\n")
+        (root / "transcript.log").write_text(
+            json.dumps(dict(type="error", message="HTTP 429")) + "\n" +
+            json.dumps(dict(type="error", session_id="another", message="network error")) + "\n")
+        with mock.patch.object(full_run_module, "_pid_alive", return_value=True):
+            stale = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(stale["state"], "stale", stale)
+            self.assertIn("provider_quota", stale["blocker"])
+            self.assertTrue(stale["check_summary"]["alive"])
+            self.assertFalse(stale["ok"])
+            self.assertEqual(stale["pending_high_risk_checkpoint"], "review")
+            parked = await_full_run(self.repo, session_id=self.session, timeout_seconds=0, quiet=True)
+            self.assertTrue(parked["await_timed_out"])
+            self.assertFalse(parked["material_transition"])
+            event["timestamp"] = full_run_module._utc_now()
+            (root / "events.jsonl").write_text(json.dumps(event) + "\n")
+            live = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(live["state"], "healthy", live)
+            self.assertEqual(live["pending_high_risk_checkpoint"], "review")
+            parked = await_full_run(self.repo, session_id=self.session, timeout_seconds=0, quiet=True)
+            self.assertTrue(parked["await_timed_out"])
+
+    def test_obsolete_remote_delta_does_not_overwrite_a_successor(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        state = full_run_module.FullRunState(
+            session_id=self.session, branch=self.branch, worktree=str(self.repo), start_head=self.start_head,
+            adapter="fixture", packet_path=str(self.packet))
+        full_run_module.save_state(self.repo, state)
+        root = full_run_root(self.repo, self.session)
+        (root / "events.jsonl").touch()
+        entered, release = Event(), Event()
+        def slow(*args, **kwargs):
+            if not entered.is_set():
+                entered.set()
+                if not release.wait(5):
+                    raise RuntimeError("Session lock blocked the other observer")
+                return {"ref": {"before": None, "after": "a" * 40}}
+            return {}
+        with mock.patch.object(full_run_module, "remote_protected_ref_delta", side_effect=slow):
+            with ThreadPoolExecutor(1) as pool:
+                pending = pool.submit(monitor_full_run, self.repo, session_id=self.session, force_full=True)
+                self.assertTrue(entered.wait(5))
+                try:
+                    with full_run_module._full_run_lock(self.repo, self.session):
+                        state.attempt = 2
+                        full_run_module.save_state(self.repo, state)
+                    await_full_run(self.repo, session_id=self.session, quiet=True, timeout_seconds=0)
+                finally:
+                    release.set()
+                self.assertIsNone(pending.result(timeout=5)["remote_ref_delta"])
+        self.assertEqual(load_state(self.repo, self.session).attempt, 2)
 
     def test_fixture_multi_batch_and_bounded_status(self) -> None:
         prepare_full_run(
@@ -6582,6 +6780,66 @@ class FullRunLifecycleTests(unittest.TestCase):
         )
         self.assertTrue(status["material_transition"])
 
+    def test_checkpoints_leave_room_for_host_start_and_launch(self):
+        capacity = full_run_module.MAX_EVENT_LINES - 2
+        for count in (capacity + 2, capacity + 1, capacity):
+            with self.subTest(count=count):
+                self.packet.write_text("# packet\n\n" + "".join(
+                    f"- High-risk checkpoint: c{n}\n" for n in range(count)))
+                session = f"{self.session}-{count}"
+                kwargs = dict(session_id=session, branch=self.branch, start_head=self.start_head,
+                              worktree=self.repo, packet_path=self.packet, adapter="fixture",
+                              fixture_script=self.worker)
+                if count > capacity:
+                    with self.assertRaises(ValidationIssue) as ctx:
+                        prepare_full_run(self.repo, **kwargs)
+                    self.assertEqual(ctx.exception.code, "full_run_high_risk_checkpoints_invalid")
+                    continue
+                prepare_full_run(self.repo, **kwargs)
+                state = load_state(self.repo, session)
+                self.assertEqual(len(state.planned_high_risk_checkpoints), count)
+
+    def test_compact_startup_records_allow_a_full_checkpoint_plan(self):
+        branch = "/".join(["a" * 135] * 2)
+        subprocess.run(["git", "branch", "-m", branch], cwd=self.repo, check=True)
+        self.packet.write_text("# packet\n\n" + "".join(
+            f"- High-risk checkpoint: c{n}\n" for n in range(1998)))
+        prepared = prepare_full_run(
+            self.repo, session_id="session1", branch=branch, start_head=self.start_head,
+            worktree=self.repo, packet_path=self.packet, adapter="fixture", fixture_script=self.worker,
+        )
+        self.assertEqual(len(prepared["state"]["planned_high_risk_checkpoints"]), 1998)
+
+    def test_devin_plan_reserves_failure_and_session_receipt_bytes(self):
+        with self.assertRaises(ValidationIssue) as error:
+            full_run_module._check_checkpoint_capacity(
+                [f"c{n}" for n in range(1969)], "devin-cli", "s" * 36,
+                "a" * 149 + "/" + "b" * 149)
+        self.assertEqual(error.exception.code, "full_run_high_risk_checkpoints_invalid")
+
+    def test_long_branch_cannot_fit_all_checkpoint_rows(self):
+        branch = "/".join(["a" * 180] * 3)
+        subprocess.run(["git", "branch", "-m", branch], cwd=self.repo, check=True)
+        self.packet.write_text("# packet\n\n" + "".join(
+            f"- High-risk checkpoint: c{n}\n" for n in range(full_run_module.MAX_EVENT_LINES - 2)))
+        with self.assertRaises(ValidationIssue) as ctx:
+            prepare_full_run(
+                self.repo, session_id=self.session, branch=branch, start_head=self.start_head,
+                worktree=self.repo, packet_path=self.packet, adapter="fixture", fixture_script=self.worker,
+            )
+        self.assertEqual(ctx.exception.code, "full_run_high_risk_checkpoints_invalid")
+
+    def test_packet_can_stage_more_than_64_unique_checkpoints(self):
+        checkpoints = [f"check-{n}" for n in range(65)]
+        self.packet.write_text("# packet\n\n" + "".join(
+            f"- High-risk checkpoint: {key}\n" for key in checkpoints))
+        prepared = prepare_full_run(
+            self.repo, session_id=self.session, branch=self.branch, start_head=self.start_head,
+            worktree=self.repo, packet_path=self.packet, adapter="fixture", fixture_script=self.worker,
+        )
+        self.assertCountEqual(prepared["state"]["planned_high_risk_checkpoints"], checkpoints)
+
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
     def test_planned_high_risk_checkpoint_wakes_once_then_explicit_ack_reparks(self) -> None:
         self.packet.write_text(
             "# packet\n\n- High-risk checkpoint: security-boundary\n",
@@ -6644,6 +6902,13 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertFalse(repeated["chat_update_recommended"])
         self.assertFalse(repeated["unchanged_healthy_poll_silent"])
 
+        for key in ("", "wrong-principal"):
+            with mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": key}):
+                with self.assertRaises(ValidationIssue) as denied:
+                    monitor_full_run(self.repo, session_id=self.session,
+                                     acknowledge_high_risk_checkpoint="security-boundary")
+                self.assertEqual(denied.exception.code, "full_run_ack_authority_required")
+
         acknowledged = monitor_full_run(
             self.repo,
             session_id=self.session,
@@ -6663,6 +6928,7 @@ class FullRunLifecycleTests(unittest.TestCase):
             )
         self.assertEqual(ctx.exception.code, "full_run_checkpoint_ack_invalid")
 
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
     def test_checkpoint_emitted_before_clean_exit_still_gates_final_readiness(self) -> None:
         self.packet.write_text(
             "# packet\n\n- High-risk checkpoint: security-boundary\n",
@@ -7096,6 +7362,15 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertTrue(any("incomplete" in error for error in errors), errors)
 
         too_many = root / "too-many.jsonl"
+        count = full_run_module.MAX_EVENT_LINES
+        size = full_run_module.MAX_EVENT_FILE_BYTES
+        width, extra = divmod(size, count)
+        too_many.write_bytes(b"".join(
+            encoded.ljust(width - 1 + (i < extra)) + b"\n" for i in range(count)))
+        rows, errors = full_run_module._read_events(
+            too_many, expected_session_id=self.session, expected_branch=self.branch)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(rows), count)
         too_many.write_bytes((encoded + b"\n") * (full_run_module.MAX_EVENT_LINES + 1))
         _rows, errors = full_run_module._read_events(
             too_many,
@@ -7342,6 +7617,200 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertTrue(second_stop["ok"], second_stop)
         self.assertEqual(host_auth.read_bytes(), rotated_bytes)
 
+    def _lost_supervisor(self):
+        m = full_run_module
+        pid = 2147483646
+        state = m.FullRunState(
+            session_id=self.session, branch=self.branch, start_head=self.start_head,
+            worktree=str(self.repo), packet_path=str(self.packet), adapter="fixture",
+            pid=pid, pgid=pid, status="healthy", launched_at=m._utc_now(),
+            launch_start_head=self.start_head,
+            protected_refs=m.snapshot_protected_refs(self.repo, feature_branch=self.branch),
+            fingerprint=dict(pid=pid, pgid=pid, start_time="1", executable=sys.executable,
+                             session_id=self.session))
+        m.save_state(self.repo, state)
+        return state
+
+    def test_stop_does_not_authorize_resume_over_a_final_report_without_exit(self):
+        state = self._lost_supervisor()
+        root = full_run_root(self.repo, self.session)
+        report = full_run_module._running_report(state, final_head=self.start_head)
+        report.update(status="complete", acceptance=[
+            {"id": "B1-A1", "criterion": "done", "met": True, "evidence": self.start_head}],
+            batches=[{"id": "B1", "status": "complete", "evidence": self.start_head}],
+            commits=[self.start_head])
+        (root / "report.json").write_text(json.dumps(report))
+        try:
+            stop_full_run(self.repo, session_id=self.session)
+        except ValidationIssue as issue:
+            self.assertEqual(issue.code, "full_run_resume_prepare_terminal")
+        self.assertIsNone(load_state(self.repo, self.session).interruption_evidence)
+        self.assertEqual(json.loads((root / "report.json").read_text()), report)
+
+    def test_lost_supervisor_cannot_abandon_a_journaled_detached_child(self):
+        state = self._lost_supervisor()
+        root = full_run_root(self.repo, self.session)
+        tracked = str(os.getpid())
+        journal = {"session_id": self.session, "attempt": state.attempt,
+                   "processes": {tracked: full_run_module._process_start_time(os.getpid())}}
+        for name in (".supervised.123.45", "supervised.json"):
+            with self.subTest(name=name):
+                (root / name).write_text(json.dumps(journal))
+                monitor_full_run(self.repo, session_id=self.session)
+                self.assertIn(tracked, load_state(self.repo, self.session).blocker)
+                with self.assertRaisesRegex(ValidationIssue, tracked):
+                    stop_full_run(self.repo, session_id=self.session)
+                self.assertIsNone(load_state(self.repo, self.session).interruption_evidence)
+                (root / name).unlink()
+
+    def test_missing_exit_does_not_hide_a_new_ref_change(self):
+        self._lost_supervisor()
+        monitor_full_run(self.repo, session_id=self.session)
+        subprocess.run(["git", "tag", "other"], cwd=self.repo, check=True)
+        stop_full_run(self.repo, session_id=self.session)
+        state = load_state(self.repo, self.session)
+        self.assertIsNone(state.interruption_evidence)
+        self.assertEqual(state.next_action, "driver_wake_safety_tripwire")
+
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
+    def test_fresh_checkpoint_after_scope_change_survives_poll(self):
+        m = full_run_module
+        state = self._lost_supervisor()
+        state.planned_high_risk_checkpoints = ["previous", "proof"]
+        state.driver_ack_verifier = m.driver_ack_verifier(state)
+        m.save_state(self.repo, state)
+        common = dict(timestamp=m._utc_now(), branch=self.branch, head=self.start_head,
+                      session_id=self.session, batch=1, summary="updated scope")
+        change = dict(common, type="material_scope_or_assumption_change",
+                      change_id="change", change_kind="assumption")
+        proof = dict(common, type="high_risk_checkpoint", checkpoint_id="proof")
+        path = full_run_root(self.repo, self.session) / "events.jsonl"
+        previous = dict(proof, checkpoint_id="previous")
+        path.write_text(json.dumps(previous) + "\n")
+        with mock.patch.object(m, "verify_fingerprint", return_value=(True, "fixture")):
+            monitor_full_run(self.repo, session_id=self.session)
+            with path.open("a") as stream:
+                stream.write(json.dumps(change) + "\n" + json.dumps(proof) + "\n")
+            monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(load_state(self.repo, self.session).pending_high_risk_checkpoint, "proof")
+            monitor_full_run(self.repo, session_id=self.session, acknowledge_high_risk_checkpoint="proof")
+            for force in (False, True):
+                monitor_full_run(self.repo, session_id=self.session, force_full=force)
+                self.assertEqual(load_state(self.repo, self.session).acknowledged_high_risk_checkpoints, ["proof"])
+            with path.open("a") as stream:
+                stream.write(json.dumps(previous) + "\n")
+            monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(load_state(self.repo, self.session).pending_high_risk_checkpoint, "previous")
+
+    def test_lost_supervisor_requires_absent_domain_and_preserves_failed_stop(self):
+        state = self._lost_supervisor()
+        with mock.patch.object(full_run_module, "_supervised_alive", return_value={123}):
+            with self.assertRaisesRegex(ValidationIssue, "123"):
+                stop_full_run(self.repo, session_id=self.session)
+        self.assertEqual(load_state(self.repo, self.session).pid, state.pid)
+        monitor_full_run(self.repo, session_id=self.session)
+        stop_full_run(self.repo, session_id=self.session)
+        stopped = load_state(self.repo, self.session)
+        self.assertIsNone(stopped.pid)
+        self.assertEqual(stopped.interruption_evidence["authority"], "host_stop")
+        stopped.status = "failed"
+        stopped.blocker = "tripwire"
+        stopped.interruption_evidence = None
+        full_run_module.save_state(self.repo, stopped)
+        stop_full_run(self.repo, session_id=self.session)
+        failed = load_state(self.repo, self.session)
+        self.assertEqual(failed.blocker, "tripwire")
+        self.assertIsNone(failed.interruption_evidence)
+        with self.assertRaises(ValidationIssue):
+            full_run_module._prepare_resume_attempt(self.repo, failed)
+
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
+    @mock.patch.object(full_run_module, "_launch_evidence_context", return_value=(True, frozenset()))
+    def test_resume_archive_recovers_after_move_and_keeps_checkpoint(self, _auth):
+        m = full_run_module
+        state = self._lost_supervisor()
+        root = full_run_root(self.repo, self.session)
+        event = dict(type="high_risk_checkpoint", checkpoint_id="proof", head=self.start_head,
+                     timestamp=m._utc_now(), branch=self.branch, batch=1,
+                     session_id=self.session, summary="verified schema")
+        state.planned_high_risk_checkpoints = ["proof"]
+        state.driver_ack_verifier = m.driver_ack_verifier(state)
+        state.grok_auth_strategy = "oauth_shared_file"
+        m.save_state(self.repo, state)
+        (root / "events.jsonl").write_text(json.dumps(event) + "\n")
+        with mock.patch.object(m, "_pid_alive", return_value=True), \
+                mock.patch.object(m, "verify_fingerprint", return_value=(True, "fixture")):
+            monitor_full_run(self.repo, session_id=self.session)
+            monitor_full_run(self.repo, session_id=self.session, acknowledge_high_risk_checkpoint="proof")
+        state = load_state(self.repo, self.session)
+        self.assertEqual(state.acknowledged_high_risk_checkpoints, ["proof"])
+        state.report_provenance = "worker"
+        state.status = "stopped"
+        closed = m._retire_process_identity(state, reason="host_authenticated_interruption",
+                                            evidence={"observed_descendants_absent": True})
+        m._record_interruption(state, closed_identity=closed, reason="stop")
+        m.save_state(self.repo, state)
+        (root / "events.jsonl").write_text(json.dumps(event) + "\n")
+        (root / "report.json").write_text(json.dumps(m._running_report(state, final_head=self.start_head)))
+        move = m.move_repo_regular_file
+        def crash(*args, **kwargs):
+            move(*args, **kwargs)
+            raise InterruptedError
+        with mock.patch.object(m, "move_repo_regular_file", side_effect=crash):
+            with self.assertRaises(InterruptedError):
+                m._prepare_resume_attempt(self.repo, state)
+        state = load_state(self.repo, self.session)
+        wake = await_full_run(self.repo, session_id=self.session, timeout_seconds=0, quiet=True)
+        self.assertEqual(wake["next_action"], "driver_wake_resume_archive")
+        self.assertFalse(wake.get("await_timed_out"))
+        m._prepare_resume_attempt(self.repo, state)
+        self.assertEqual(state.attempt, 2)
+        self.assertEqual(state.acknowledged_high_risk_checkpoints, ["proof"])
+        self.assertIsNone(state.report_provenance)
+        retry = load_state(self.repo, self.session)
+        # A launcher died before saving the PID or releasing the start pipe.
+        staged = root / "supervisor.fingerprint.json"
+        staged.write_text(json.dumps(closed["fingerprint"]))
+        path = root / "events.jsonl"
+        saved_log = path.read_bytes()
+        path.write_bytes(b"{bad}\n")
+        with self.assertRaises(ValidationIssue):
+            m._prepare_resume_attempt(self.repo, retry)
+        self.assertEqual(path.read_bytes(), b"{bad}\n")
+        path.write_bytes(saved_log)
+        with mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "different-driver"}):
+            with self.assertRaises(ValidationIssue) as wrong_key:
+                m._prepare_resume_attempt(self.repo, retry, inspect_only=True)
+            self.assertEqual(wrong_key.exception.code, "full_run_ack_authority_required")
+        launch = dict(json.loads(saved_log), type="heartbeat",
+                      summary="Worker launch staged in background supervisor")
+        path.write_bytes(saved_log + json.dumps(launch).encode() + b"\n")
+        m._prepare_resume_attempt(self.repo, retry, inspect_only=True)
+        m._prepare_resume_attempt(self.repo, retry)
+        self.assertEqual(len(path.read_text().splitlines()), 1)
+        self.assertFalse(staged.exists())
+        self.assertEqual(retry.attempt, 2)
+        self.assertEqual(retry.start_head, self.start_head)
+        self.assertEqual(json.loads((root / "attempts/attempt-0001/events.jsonl").read_text()), event)
+        self.assertFalse((root / "attempts/attempt-0002").exists())
+        (root / "events.jsonl").write_text(json.dumps(event) + "\n")
+        current = monitor_full_run(self.repo, session_id=self.session)
+        self.assertEqual(current["acknowledged_high_risk_checkpoints"], ["proof"])
+        (root / "events.jsonl").write_text(json.dumps(dict(event, summary="different schema")) + "\n")
+        changed = monitor_full_run(self.repo, session_id=self.session)
+        self.assertFalse(changed["acknowledged_high_risk_checkpoints"])
+
+    def test_archive_retains_a_torn_final_event_without_replaying_it(self):
+        m = full_run_module
+        state = self._lost_supervisor()
+        root = full_run_root(self.repo, self.session)
+        (root / "events.jsonl").write_bytes(b'{"type":')
+        stop_full_run(self.repo, session_id=self.session)
+        state = load_state(self.repo, self.session)
+        m._prepare_resume_attempt(self.repo, state)
+        self.assertEqual(state.attempt, 2)
+        self.assertEqual((root / "attempts/attempt-0001/events.jsonl").read_bytes(), b'{"type":')
+
     def test_attempt_archive_fails_closed_without_atomic_noreplace(self) -> None:
         prepare_full_run(
             self.repo,
@@ -7439,6 +7908,50 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertTrue(stopped["ok"])
         self.assertFalse(stopped["signaled"])
 
+    @mock.patch.object(full_run_module, "_process_group_alive", return_value=False)
+    def test_exit_class_survives_monitor_and_await(self, group_alive):
+        m = full_run_module
+        for message, cause in (("quota exceeded", "provider_quota"),
+                               ("connection reset", "provider_transport")):
+            with self.subTest(cause=cause):
+                state = self._lost_supervisor()
+                state.supervision_token = "c" * 48
+                m.save_state(self.repo, state)
+                root = full_run_root(self.repo, self.session)
+                transcript = root / "transcript.log"
+                transcript.write_text(json.dumps(dict(type="error", message=message, detail="private text")) +
+                                      "\n" + json.dumps(dict(type="log", message="quota exceeded")) + "\n" +
+                                      json.dumps(dict(type="error", message="stream disconnected")) + "\n")
+                m.write_exit_record(root, dict(session_id=self.session, attempt=state.attempt,
+                    pid=state.pid, pgid=state.pgid, fingerprint=state.fingerprint, exit_code=7,
+                    supervision_marker=m._descendant_supervision_marker(state), descendants_absent=True,
+                    provider_executable=state.executable), repo_root=self.repo)
+                failed = monitor_full_run(self.repo, session_id=self.session)
+                self.assertEqual(failed["state"], "failed", failed)
+                group_alive.assert_called_with(state.pgid)
+                self.assertEqual(failed["check_summary"]["exit_code"], 7)
+                self.assertIn(cause, failed["blocker"])
+                self.assertNotIn("private text", json.dumps(failed))
+                transcript.write_text("")
+                again = await_full_run(self.repo, session_id=self.session, quiet=True, timeout_seconds=0)
+                self.assertIn(cause, again["blocker"])
+                self.assertIsNone(load_state(self.repo, self.session).interruption_evidence)
+
+    def test_terminal_grok_quota_error_preserves_zero_process_exit(self):
+        m = full_run_module
+        state = self._lost_supervisor()
+        state.adapter = "grok-build"
+        state.status, state.next_action, state.exit_code = "failed", "driver_wake_error", 0
+        state.blocker = "grok_provider_error: Grok provider did not complete the run"
+        m._retire_process_identity(state, reason="validated_provider_exit", evidence={"exit_code": 0})
+        root = full_run_root(self.repo, self.session)
+        (root / "transcript.log").write_text('{"type":"error","errorType":"rate_limit"}\n')
+        m.save_state(self.repo, state)
+        observed = m._driver_visible_blocker(load_state(self.repo, self.session))
+        self.assertIn("provider_quota", observed)
+        self.assertIn("grok_provider_error", observed)
+        self.assertNotIn("nonzero", observed)
+
     def test_nonzero_exit_overrides_complete_worker_report(self) -> None:
         failing = Path(self.tmp.name) / "failing_worker.py"
         failing.write_text(FAKE_WORKER + "\nraise SystemExit(7)\n", encoding="utf-8")
@@ -7519,6 +8032,24 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertEqual(refused["state"], "failed", refused)
         self.assertIsNone(refused["check_summary"]["exit_code"], refused)
         self.assertIn("premature exit record", refused["blocker"], refused)
+
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-driver"})
+    def test_clean_exit_before_report_keeps_checkpoint_available_for_reconciliation(self):
+        self.packet.write_text("# packet\n\n- High-risk checkpoint: proof\n")
+        self.worker.write_text(FAKE_WORKER.split("batches = []")[0] +
+                               'emit("high_risk_checkpoint", 0, "inspect", checkpoint_id="proof")\n')
+        prepare_full_run(self.repo, session_id=self.session, branch=self.branch,
+                         start_head=self.start_head, worktree=self.repo, packet_path=self.packet,
+                         adapter="fixture", fixture_script=self.worker)
+        launch_full_run(self.repo, session_id=self.session)
+        status = self._poll_until(lambda row: row["state"] in {"failed", "blocked"})
+        self.assertEqual(status["next_action"], "driver_wake_reconcile", status)
+        self.assertEqual(status["pending_high_risk_checkpoint"], "proof")
+        acknowledged = monitor_full_run(self.repo, session_id=self.session,
+                                        acknowledge_high_risk_checkpoint="proof")
+        self.assertEqual(acknowledged["acknowledged_high_risk_checkpoints"], ["proof"])
+        self.assertEqual(acknowledged["next_action"], "driver_wake_reconcile")
+        self.assertIsNone(acknowledged["pending_high_risk_checkpoint"])
 
     def test_clean_exit_with_git_progress_but_no_complete_report_fails(self) -> None:
         worker = Path(self.tmp.name) / "progress_only.py"
@@ -7906,7 +8437,9 @@ class FullRunLifecycleTests(unittest.TestCase):
             )
 
             reconstructed = reconstruct_missing_report(
-                self.repo, session_id=self.session, host_tests_pass=True
+                self.repo, session_id=self.session, host_tests_pass=True,
+                available_facts={"acceptance": {"B1-A1": "host verified the fixture commit",
+                                                 "M-A1": "host verified the restored origin and branch"}},
             )
             self.assertTrue(reconstructed["ok"], reconstructed)
             subprocess.run(
@@ -8000,6 +8533,7 @@ class FullRunLifecycleTests(unittest.TestCase):
             )
             self.assertTrue(released["check_summary"]["reconcile_ok"], released)
 
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
     def test_sibling_push_wakes_for_a_rebaseline_only_its_current_digest_clears(self) -> None:
         # Criterion P1: a sibling lane's push to the shared origin failed this run
         # for good. It is now a driver wake that carries the readable delta and its
@@ -8066,6 +8600,11 @@ class FullRunLifecycleTests(unittest.TestCase):
             self.assertNotEqual(current["remote_ref_delta_digest"], first_digest)
             self.assertIn(current["remote_ref_delta_digest"], stale.exception.hint)
 
+            with mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "wrong-principal"}):
+                with self.assertRaises(ValidationIssue) as denied:
+                    monitor_full_run(self.repo, session_id=self.session,
+                                     acknowledge_remote_ref_delta=current["remote_ref_delta_digest"])
+                self.assertEqual(denied.exception.code, "full_run_ack_authority_required")
             cleared = await_full_run(
                 self.repo,
                 session_id=self.session,
@@ -8292,6 +8831,19 @@ class FullRunLifecycleTests(unittest.TestCase):
             unacknowledged.exception.code,
             "full_run_checkpoint_incomplete",
         )
+
+        state = load_state(self.repo, self.session)
+        state.carried_checkpoints = {"security-boundary": "old"}
+        state.acknowledged_high_risk_checkpoints = ["security-boundary"]
+        full_run_module.save_state(self.repo, state)
+        path = full_run_root(self.repo, self.session) / "events.jsonl"
+        change = dict(timestamp=full_run_module._utc_now(), session_id=self.session,
+                      branch=self.branch, head=tip, batch=1, summary="contract changed",
+                      type="material_scope_or_assumption_change", change_id="scope",
+                      change_kind="assumption")
+        path.write_text(json.dumps(change) + "\n")
+        with self.assertRaisesRegex(ValidationIssue, "material"):
+            reconcile_full_run_with_git(self.repo, session_id=self.session)
 
     def test_reconcile_binds_commit_chain_events_and_staged_acceptance_ids(self) -> None:
         remote = Path(self.tmp.name) / "evidence-origin.git"
@@ -9227,10 +9779,10 @@ class FullRunLifecycleTests(unittest.TestCase):
         # Bake the delay into the fixture because production launch correctly
         # does not inherit arbitrary ELVES_FAKE_* environment variables.
         devin.write_text(
-            FAKE_DEVIN.replace(
-                'pause = os.environ.get("ELVES_FAKE_DEVIN_PAUSE")',
-                'pause = "30"',
-            ),
+            # Interrupt after the pushed checkpoint, before the complete report.
+            # Once published, that report must preclude a second attempt.
+            FAKE_DEVIN.replace('emit("gate_result", 1, "devin gates ok", head=new_head)',
+                               'time.sleep(30)'),
             encoding="utf-8",
         )
         devin.chmod(devin.stat().st_mode | stat.S_IXUSR)
@@ -9363,6 +9915,22 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertEqual(outside.read_text(encoding="utf-8"), "leave-me-alone\n")
         self.assertFalse(target.is_symlink())
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_repeated_devin_discovery_preserves_room_for_the_receipt(self):
+        log = full_run_root(self.repo, self.session) / "events.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        event = dict(timestamp=full_run_module._utc_now(), session_id=self.session,
+                     branch=self.branch, head=self.start_head, batch=0,
+                     type="devin_capture_failed", summary="No listing")
+        for _ in range(3):
+            full_run_module._append_event(log, event, repo_root=self.repo)
+        # A restart can rediscover the session after append but before save.
+        for _ in range(2):
+            full_run_module._append_event(
+                log, dict(event, type="devin_session_captured", summary="Found session",
+                          provider_session_id="devin-sess-123", candidate_count=1), repo_root=self.repo)
+        self.assertEqual([json.loads(line)["type"] for line in log.read_bytes().splitlines()],
+                         ["devin_capture_failed", "devin_session_captured"])
 
     def test_devin_host_capture_event_may_follow_worker_terminal_event(self) -> None:
         base = {

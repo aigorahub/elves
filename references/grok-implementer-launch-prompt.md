@@ -39,9 +39,13 @@ Omit `implementation_lane` entirely for host-native runs.
 
 ## Operator CLI
 
-The `python3 scripts/...` forms below are source-checkout shorthand. From an installed Claude Code
-or Codex skill, invoke the helper from the active Elves skill root and keep the target repository as
+The `python3 scripts/...` forms below are source-checkout shorthand. From an installed
+skill, invoke the helper from the active Elves skill root and keep the target repository as
 the working directory; see [`runtime-helper-paths.md`](runtime-helper-paths.md).
+
+Before prepare, set `ELVES_DRIVER_ACK_KEY` on the driver. Keep it outside the
+worker packet and push credentials. Both wake acknowledgements need the same
+key and the pending fact. See [driver authority](landing-authority.md).
 
 Primary trusted full-run (one launch, one persistent session, bounded driver monitoring):
 
@@ -85,6 +89,8 @@ points. Grok never creates, moves, or pushes refs other than its assigned featur
 
 `full-run-stop` explicitly cancels or recovers a live/wedged worker. It is not a normal close step,
 does not prove completion, and must not be used after a successful worker exit.
+Only after verified interruption use `implement full-run-launch --session-id <exact-uuid> --resume`.
+For a missing report after clean exit, use [reconciliation with proof per row](grok-open-source-worker.md).
 
 Choose exactly one noninteractive auth strategy at launch. `--grant-grok-auth` is the explicit
 trusted-Lane-A subscription/OAuth path: Elves keeps private per-run `HOME`/`GROK_HOME` state and
@@ -162,6 +168,13 @@ python3 scripts/cobbler_agents.py implement resume-batch \
 
 python3 scripts/cobbler_agents.py implement status
 ```
+
+The legacy gate records `tests_ok` separately from `report_complete`. A blocked
+or partial report, an open blocker or an unmet row fails the gate even on green
+tests. A missing report still gives the legacy warning. Only a complete report
+with evidence for the tested batch and tip can advance progress after the first
+launch hint. Printing resume arguments or gating an older batch cannot undo it.
+The host still checks acceptance.
 
 To cancel a legacy worker, stop it with the host's own process control, because Elves does not
 track legacy workers. Then gate the batch that the legacy worker was on, and resume that batch in
@@ -432,6 +445,12 @@ On this legacy bounded path only, `implement gate` may read the done report when
 **warn** if missing (dogfood default: missing report is non-fatal). That behavior is not a full-run
 completion fallback: primary full-run readiness requires the validated `status: complete` report
 described above. Host still owns protected refs, merge, and final readiness.
+
+The legacy gate updates `last_batch` only when the tests pass and the report
+proves completion at the tested tip. The first launch can supply an initial
+batch hint. A late gate or a concurrent resume preserves later progress for
+the same session. Gates and resumes read the latest state under the same
+lock after their tests or probes finish.
 
 ## What Grok may do (when selected as implementer / Mode A1)
 

@@ -17,6 +17,13 @@ from pathlib import Path
 from typing import Any
 
 
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+from cobbler_runtime.storage import StorageError
+from cobbler_runtime.teams import session_update
+from cobbler_runtime.schema import ValidationIssue
+
+
 LOCAL_GIT_MUTATIONS = {
     "commit",
     "merge",
@@ -455,31 +462,30 @@ def decision_for(
     return GuardDecision(0, True, [f"allowed: {profile.reason}"])
 
 
-def update_workspace_guard(session_path: Path, updates: dict[str, Any]) -> None:
-    document, _ = load_session_state(session_path)
-    guard = document.setdefault("workspace_guard", {})
-    if not isinstance(guard, dict):
-        raise GuardConfigError("workspace_guard must be a JSON object")
-    guard.update(updates)
-    guard.setdefault("enabled", True)
-    guard.setdefault("mode", "advisory")
-    session_path.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+def update_workspace_guard(session_path: Path, updates: dict[str, Any], *, repo_root=None) -> None:
+    with session_update(session_path, repo_root=repo_root, create=True) as (document, save):
+        guard = document.setdefault("workspace_guard", {})
+        if not isinstance(guard, dict):
+            raise GuardConfigError("workspace_guard must be a JSON object")
+        guard.update(updates)
+        if "allowed_head_tip" in updates and not optional_text(guard.get("start_tip")):
+            guard["start_tip"] = updates["allowed_head_tip"]
+        guard.setdefault("enabled", True)
+        guard.setdefault("mode", "advisory")
+        save()
 
 
-def record_local_head(session_path: Path, snapshot: GitSnapshot) -> list[str]:
+def record_local_head(session_path: Path, snapshot: GitSnapshot, *, repo_root=None) -> list[str]:
     if not snapshot.head:
         raise GitInspectionError("current HEAD is unavailable")
     updates: dict[str, Any] = {"allowed_head_tip": snapshot.head}
     if snapshot.branch:
         updates["branch"] = snapshot.branch
-    _, state = load_session_state(session_path)
-    if not state.start_tip:
-        updates["start_tip"] = snapshot.head
-    update_workspace_guard(session_path, updates)
+    update_workspace_guard(session_path, updates, repo_root=repo_root)
     return [f"recorded allowed_head_tip={snapshot.head}"]
 
 
-def record_pushed_tip(session_path: Path, snapshot: GitSnapshot) -> list[str]:
+def record_pushed_tip(session_path: Path, snapshot: GitSnapshot, *, repo_root=None) -> list[str]:
     if not snapshot.head:
         raise GitInspectionError("current HEAD is unavailable")
     update_workspace_guard(
@@ -488,6 +494,7 @@ def record_pushed_tip(session_path: Path, snapshot: GitSnapshot) -> list[str]:
             "expected_remote_tip": snapshot.head,
             "last_pushed_tip": snapshot.head,
         },
+        repo_root=repo_root,
     )
     return [f"recorded expected_remote_tip={snapshot.head}", f"recorded last_pushed_tip={snapshot.head}"]
 
@@ -523,11 +530,11 @@ def main(argv: list[str] | None = None) -> int:
         state = apply_overrides(state, args)
 
         if args.record_local_head:
-            messages = record_local_head(session_path, inspect_git(repo_root))
+            messages = record_local_head(session_path, inspect_git(repo_root), repo_root=repo_root)
             print("\n".join(messages))
             return 0
         if args.record_pushed_tip:
-            messages = record_pushed_tip(session_path, inspect_git(repo_root))
+            messages = record_pushed_tip(session_path, inspect_git(repo_root), repo_root=repo_root)
             print("\n".join(messages))
             return 0
 
@@ -549,7 +556,7 @@ def main(argv: list[str] | None = None) -> int:
             inspection_error=inspection_error,
             fail_on_error=args.fail_on_error,
         )
-    except (GuardConfigError, GitInspectionError) as exc:
+    except (GuardConfigError, GitInspectionError, StorageError, ValidationIssue, OSError, ValueError) as exc:
         message = f"workspace guard configuration warning: {exc}"
         if args.record_local_head or args.record_pushed_tip or args.mode == "strict" or args.fail_on_error:
             print(message, file=sys.stderr)

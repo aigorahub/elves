@@ -309,30 +309,6 @@ def attest_readiness(
         )
         reasons.append("inputs_changed_without_scope_map")
 
-    ready = not reasons and not (
-        invalidated and any(
-            scope
-            in {
-                "acceptance",
-                "review",
-                "checks",
-                "project_landing",
-                "worktree",
-                "all",
-            }
-            for scope in invalidated
-        )
-        and (
-            not acceptance_complete
-            or not blockers_resolved
-            or not exact_tip_review_clean
-            or not required_checks_green
-            or not project_landing_checks_green
-            or not worktree_clean
-        )
-    )
-    # If scopes were invalidated, require the corresponding booleans still true
-    # after host re-proof. When all booleans are true and no reasons, ready.
     ready = len(reasons) == 0
 
     attestation = ReadinessAttestation(

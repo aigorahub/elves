@@ -55,10 +55,10 @@ the runtime surfaces, and the checks that usually matter before editing.
   consistency, release, Python/shell/JSON, installed-link, test, and final-readiness checks.
 - `scripts/check_repo_consistency.py` plus `consistency_engine.py` / `consistency_policy.py`:
   cross-file drift engine and high-value guardrail policy.
-- `scripts/sync_installed_skills.py`: syncs the installable runtime surface into Claude/Codex skill
-  directories.
-- `scripts/installed_bundle_smoke.py`: verifies both installed host bundles and rejects broken
-  installed-only Markdown links.
+- `scripts/sync_installed_skills.py`: syncs Claude Code, Codex, Grok Build and Oh My Pi.
+  The `all` target updates existing installs only.
+- `scripts/installed_bundle_smoke.py`: runs installed commands for all four hosts and
+  checks helper paths and Markdown links from isolated homes.
 - `scripts/install_doctor.py`: advisory install/update diagnostics for startup and doctor mode.
 - `scripts/release_checklist.py`: read-only release sweep for version alignment, changelog
   promotion, current-version examples, and changed human-facing docs.

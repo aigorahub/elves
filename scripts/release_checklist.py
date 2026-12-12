@@ -82,6 +82,7 @@ REQUIRED_RUNTIME_HELPERS = (
     Path("scripts/workspace_guard.py"),
     Path("scripts/worktree_gc.py"),
     Path("scripts/provider_supervisor.py"),
+    Path("scripts/resume_watchdog.py"),
 )
 
 
@@ -286,9 +287,8 @@ def build_release_checklist(
                             doraise=True,
                         )
                 result.notes.append(
-                    "Alias inventory (11) + required runtime helpers "
-                    "(acceptance_contract.py, openrouter_lens.py, workspace_guard.py, "
-                    "worktree_gc.py, provider_supervisor.py) "
+                    f"Alias inventory ({len(found)}) + required runtime helpers "
+                    f"({', '.join(helper.name for helper in runtime_helpers)}) "
                     "+ recursive compile smoke: OK"
                 )
             except py_compile.PyCompileError as exc:

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
 from typing import Iterable
 
@@ -40,6 +41,31 @@ def verify_order(label: str, text: str, tokens: list[str], errors: list[str]) ->
         cursor = index + len(token)
 
 
+def _has_requirement(label: str, text: str, phrase: str) -> bool:
+    command = COMMAND_FLAG_REQUIREMENTS.get((label, phrase))
+    if command:
+        # Inspect one shell command at a time, including continued arguments.
+        for line in text.replace("\\\n", " ").splitlines():
+            if not line.lstrip().startswith("python3 "):
+                continue
+            try:
+                argv = shlex.split(line, comments=True)
+            except ValueError:
+                continue
+            if argv[2:4] == command.split() and phrase in argv[4:]:
+                return True
+        return False
+    if phrase in text:
+        return True
+    # Prose can wrap and change case. Commands, field names, code examples
+    # and scoped section delimiters have literal readers and stay exact.
+    if not label.endswith((".md", ".html")) or not re.fullmatch(r"[\w ,.-]+", phrase):
+        return False
+    if "_" in phrase or "--" in phrase or " " not in phrase:
+        return False
+    return " ".join(phrase.casefold().split()) in " ".join(text.casefold().split())
+
+
 def find_missing_phrases(
     texts: dict[str, str],
     phrase_map: dict[str, list[str]],
@@ -49,9 +75,27 @@ def find_missing_phrases(
     for label, phrases in phrase_map.items():
         text = texts.get(label, "")
         for phrase in phrases:
-            if phrase not in text:
+            if not _has_requirement(label, text, phrase):
                 errors.append(f"{label}: missing {category} phrase `{phrase}`")
     return errors
+
+
+def workflow_action_errors(label: str, text: str) -> list[str]:
+    """Check every active use against the minimum supported runtime for that action."""
+    errors = []
+    for floor in WORKFLOW_ACTION_FLOORS.get(label, ()):
+        action, major = floor.rsplit("@v", 1)
+        refs = re.findall(
+            rf"""(?m)^\s*(?:-\s*)?uses:\s*["']?{re.escape(action)}@([^\s"'#]+)""", text)
+        if not refs:
+            errors.append(f"{label}: missing required action {action}")
+        for ref in refs:
+            version = re.fullmatch(r"v([0-9]+)(?:\.[0-9]+)*", ref)
+            if not version or int(version[1]) < int(major):
+                errors.append(f"{label}: incompatible {action}@{ref}, requires {floor} or later")
+    return errors
+
+
 def find_forbidden_phrases(
     texts: dict[str, str],
     phrase_map: dict[str, list[str]],
@@ -170,7 +214,7 @@ def find_missing_section_phrases(
             errors.append(f"{label}: missing {category} section `{heading}`")
             continue
         for phrase in phrase_map.get(label, []):
-            if phrase not in section:
+            if not _has_requirement(label, section, phrase):
                 errors.append(f"{label}: missing {category} phrase `{phrase}`")
     return errors
 

@@ -48,13 +48,14 @@ GROK_EFFORT="${ELVES_GROK_EFFORT:-}"
 
 exec python3 - "$PROMPT_CONTENT" "$REPO_ROOT" "$SCRIPT_DIR" "$GROK_MODEL" "$GROK_EFFORT" <<'PY'
 import ast
-import collections
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
+import time
 
 
 prompt = sys.argv[1]
@@ -72,6 +73,7 @@ from cobbler_runtime.isolation import (  # noqa: E402
     wrap_argv_with_sandbox,
 )
 from cobbler_runtime.grok_launch import (  # noqa: E402
+    GROK_PROBE_TIMEOUT_SECONDS, GROK_PROBE_MAX_OUTPUT_BYTES,
     build_grok_argv,
     isolated_grok_config,
     probe_grok_capabilities,
@@ -85,7 +87,14 @@ from cobbler_runtime.review_routes import (  # noqa: E402
     classify_review_route_failure,
     route_unavailable_directive,
 )
+from cobbler_runtime.subprocess_output import (
+    DIAGNOSTIC_TAIL_BYTES, OutputLimitExceeded, ShortcutCancelled, run_bounded, shortcut_signals, shortcut_write,
+)
 from cobbler_runtime.schema import ValidationIssue  # noqa: E402
+
+
+def diagnostic(message):
+    shortcut_write("stderr", (message + "\n").encode("utf-8", "replace"))
 
 
 def _route_unavailable(status: int, text: str = "") -> None:
@@ -93,7 +102,40 @@ def _route_unavailable(status: int, text: str = "") -> None:
     if status == 0:
         return
     reason = classify_review_route_failure(exit_code=status, text=text) or "provider"
-    print(route_unavailable_directive("Grok", reason), file=sys.stderr)
+    diagnostic(route_unavailable_directive("Grok", reason))
+
+
+try:
+    max_wait = int(os.environ.get("ELVES_GROK_MAX_WAIT_SECONDS", "600"))
+    if max_wait < 1:
+        raise ValueError
+except ValueError:
+    raise SystemExit("Error: ELVES_GROK_MAX_WAIT_SECONDS must be a positive integer.")
+
+
+def forward(name, chunk):
+    shortcut_write(name, chunk, deadline=deadline, check_cancel=check_cancel)
+
+
+def probe(flag, env):
+    try:
+        result = run_bounded(
+            [grok, flag], env=env, timeout=GROK_PROBE_TIMEOUT_SECONDS,
+            max_stdout=GROK_PROBE_MAX_OUTPUT_BYTES, max_stderr=GROK_PROBE_MAX_OUTPUT_BYTES,
+            check_cancel=check_cancel,
+        )
+    except ShortcutCancelled:
+        raise
+    except subprocess.TimeoutExpired as exc:
+        raise ValidationIssue("grok_cli_probe_timeout", f"grok {flag} timed out") from exc
+    except OutputLimitExceeded as exc:
+        raise ValidationIssue("grok_cli_probe_oversized", f"grok {flag} exceeded probe budget") from exc
+    except OSError as exc:
+        raise ValidationIssue("grok_cli_probe_failed", f"grok {flag} failed: {exc}") from exc
+    body = result.stdout + b"\n" + result.stderr
+    if len(body) > GROK_PROBE_MAX_OUTPUT_BYTES:
+        raise ValidationIssue("grok_cli_probe_oversized", f"grok {flag} exceeded probe budget")
+    return body.decode("utf-8", "replace")
 
 
 parent = dict(os.environ)
@@ -131,7 +173,12 @@ probe_env = {
     "LANG": parent.get("LANG", "C.UTF-8"),
 }
 try:
-    capabilities = probe_grok_capabilities(grok, env=probe_env)
+    with shortcut_signals() as check_cancel:
+        help_text = probe("--help", probe_env)
+        version = re.search(r"\b(\d+\.\d+\.\d+[A-Za-z0-9.\-]*)", probe("--version", probe_env))
+        capabilities = probe_grok_capabilities(
+            grok, help_text=help_text, version=version.group(1) if version else None,
+        )
     require_supported_grok_cli(capabilities)
     # The inner strict profile is part of the advertised posture. If this platform
     # cannot nest it inside the required outer boundary, say so before paying for a
@@ -142,8 +189,12 @@ try:
         outer_backend=_outer_backend.name if _outer_backend else None,
     )
     effort = resolve_grok_effort(requested_effort)
-    catalog = probe_grok_catalog(grok, env=parent) if requested_model.strip() else None
+    with shortcut_signals() as check_cancel:
+        catalog = probe_grok_catalog(grok, text=probe("models", parent)) if requested_model.strip() else None
     model = resolve_grok_model(requested_model, catalog) if catalog else None
+except ShortcutCancelled as exc:
+    diagnostic(str(exc))
+    raise SystemExit(exc.code)
 except ValidationIssue as exc:
     print(f"Error: Grok launch preflight failed closed [{exc.code}]: {exc}", file=sys.stderr)
     if exc.hint:
@@ -177,7 +228,7 @@ def configured_model_default() -> str:
 
 
 try:
-    with isolated_lane(
+    with shortcut_signals() as check_cancel, isolated_lane(
         IsolationSpec(
             repo_root=repo_root,
             lane_id=f"grok-shortcut-{os.getpid()}",
@@ -188,7 +239,7 @@ try:
         )
     ) as lane:
         for line in context_bundle_report(lane, label="Grok"):
-            print(line, file=sys.stderr)
+            diagnostic(line)
         home = lane.home
         grok_home = home / ".grok"
         grok_home.mkdir(mode=0o700)
@@ -260,44 +311,30 @@ try:
             model=model,
             auth_route=catalog.auth_route if catalog else None,
         )
-        print(
+        diagnostic(
             f"Grok launch: cli={plan.capabilities.version or 'unknown'} "
             f"effort={plan.effort} model={plan.model or 'authenticated-default'} "
             f"auth={plan.auth_route or 'unreported'} "
             f"omitted_flags={','.join(plan.omitted_flags) or 'none'}.",
-            file=sys.stderr,
         )
         command = wrap_argv_with_sandbox(
             list(plan.argv),
             lane,
             mount_proc=False,
         )
-        # stdout streams live. stderr is passed through byte for byte while a
-        # bounded tail is kept, so a quota or auth message classifies correctly
-        # instead of collapsing to a generic provider failure. The retained text
-        # is used only to pick a reason code; it is never re-printed.
-        process = subprocess.Popen(
-            command,
-            cwd=lane.snapshot,
-            env=lane.env,
-            stderr=subprocess.PIPE,
+        deadline = time.monotonic() + max_wait
+        result = run_bounded(
+            command, cwd=str(lane.snapshot), env=lane.env, darwin_profile=lane.sandbox_profile_path, timeout=max_wait,
+            check_cancel=check_cancel, stream=forward,
+            max_stdout=DIAGNOSTIC_TAIL_BYTES, max_stderr=DIAGNOSTIC_TAIL_BYTES,
         )
-        tail = collections.deque(maxlen=8 * 1024)
-        assert process.stderr is not None
-        with process.stderr:
-            while True:
-                chunk = process.stderr.read(4096)
-                if not chunk:
-                    break
-                sys.stderr.buffer.write(chunk)
-                sys.stderr.buffer.flush()
-                tail.extend(chunk)
-        returncode = process.wait()
-        _route_unavailable(
-            returncode,
-            bytes(tail).decode("utf-8", "replace"),
-        )
-        raise SystemExit(returncode)
+        _route_unavailable(result.returncode, result.stderr.decode("utf-8", "replace"))
+        raise SystemExit(result.returncode)
+except (ShortcutCancelled, subprocess.TimeoutExpired) as exc:
+    code = exc.code if isinstance(exc, ShortcutCancelled) else 124
+    diagnostic(str(exc) if code != 124 else f"Grok shortcut timed out after {max_wait}s")
+    _route_unavailable(code, exc.stderr.decode("utf-8", "replace"))
+    raise SystemExit(code)
 except ValidationIssue as exc:
     print(f"Error: Grok isolation failed closed: {exc}", file=sys.stderr)
     _route_unavailable(2, f"{exc.code}: {exc.message}")

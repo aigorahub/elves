@@ -48,6 +48,7 @@ CLAUDE_ALIAS_MARKER = "<!-- elves-managed-alias: claude-skill-alias v1 -->"
 REQUIRED_TOP_LEVEL_RUNTIME_PATHS = (
     "scripts/preflight.sh",
     "scripts/preflight_worktree.py",
+    "scripts/resume_watchdog.py",
     "scripts/notify.sh",
     "scripts/install_doctor.py",
     "scripts/validate_survival_guide.py",
@@ -84,9 +85,12 @@ REPO_ONLY_HELPER_PATHS = (
     "scripts/installed_bundle_smoke.py",
 )
 REPO_ONLY_COMMAND_RE = re.compile(
-    r"python3\s+(?:\./)?scripts/(?:"
+    r"""python3\s+["']?(?:\./|\$(?:ELVES_SKILL_ROOT|\{ELVES_SKILL_ROOT\})"?/)?scripts/(?:"""
     + "|".join(re.escape(Path(path).name) for path in REPO_ONLY_HELPER_PATHS)
     + r")\b"
+)
+INSTALLED_HELPER_RE = re.compile(
+    r"\$(?:ELVES_SKILL_ROOT|\{ELVES_SKILL_ROOT\})\"?/(scripts/[\w.-]+\.(?:py|sh))\b"
 )
 INSTALLED_PATH_CONTRACT_PHRASES = (
     "source-checkout shorthand",
@@ -146,6 +150,7 @@ RUNTIME_HELP_COMMANDS = (
         ["check", "--json"],
     ),
     ("openrouter-help", "scripts/openrouter_lens.py", ["--help"]),
+    ("resume-watchdog-help", "scripts/resume_watchdog.py", ["--help"]),
     ("workspace-guard-help", "scripts/workspace_guard.py", ["--help"]),
 )
 
@@ -363,6 +368,9 @@ def _validate_installed_document_contract(bundle_root: Path) -> tuple[list[str],
                 f"{markdown.relative_to(bundle_root)}: executable repo-only helper "
                 f"command `{match.group(0)}`"
             )
+        for helper in set(INSTALLED_HELPER_RE.findall(text)):
+            if not (bundle_root / helper).is_file() and not (match and helper in match.group(0)):
+                failures.append(f"{markdown.relative_to(bundle_root)}: missing installed helper {helper}")
     return failures, checked
 
 
@@ -582,6 +590,7 @@ def smoke_host(
                 "scripts/elves_landing_check.py": landing_check,
                 "scripts/landing_profile.py": landing_profile,
                 "scripts/openrouter_lens.py": openrouter,
+                "scripts/resume_watchdog.py": bundle_root / "scripts" / "resume_watchdog.py",
                 "scripts/workspace_guard.py": workspace_guard,
             }
             for label, relative, args in RUNTIME_HELP_COMMANDS:

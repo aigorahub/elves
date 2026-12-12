@@ -816,6 +816,11 @@ def _run_git(
             "LC_ALL": "C",
         }
     )
+    if args[:1] == ("ls-remote",):
+        # A local profile check must never start a network transport or expand
+        # the caller's protocol permissions to discover a missing origin/HEAD.
+        allowed = env.get("GIT_ALLOW_PROTOCOL", "file").split(":")
+        env["GIT_ALLOW_PROTOCOL"] = "file" if "file" in allowed else ""
     try:
         process = subprocess.Popen(
             ["git", "-c", "credential.helper=", *args],
@@ -875,8 +880,25 @@ def _run_git(
     )
 
 
-def _resolve_commit(repo_root: Path, ref: str) -> str | None:
-    result = _run_git(repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+def _resolve_commit(repo_root: Path, ref: str | None) -> str | None:
+    if ref is None:
+        default = _run_git(repo_root, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
+        configured = _run_git(repo_root, "remote", "get-url", "origin")
+        if default.returncode == 1 or configured.returncode == 0:
+            # Local file remotes can prove the default without writing a tracking
+            # ref. A branch called main may be unrelated to the actual default.
+            remote = _run_git(repo_root, "ls-remote", "--symref", "--", "origin", "HEAD")
+            if remote.returncode or remote.output_truncated:
+                return None
+            targets = re.findall(rb"^ref: refs/heads/([^\s]+)\tHEAD$", remote.output, re.M)
+            if len(targets) != 1:
+                return None
+            ref = "refs/remotes/origin/" + os.fsdecode(targets[0])
+        elif default.returncode or not default.output.startswith(b"refs/remotes/origin/"):
+            return None
+        else:
+            ref = "refs/remotes/origin/HEAD"
+    result = _run_git(repo_root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
     if result.returncode != 0 or result.output_truncated:
         return None
     resolved = result.output.decode("ascii", errors="ignore").strip().lower()
@@ -920,7 +942,7 @@ def _result_digest(**kwargs: Any) -> str:
 def evaluate_landing_profile(
     repo_root: Path,
     *,
-    base_ref: str = "origin/main",
+    base_ref: str | None = None,
     expected_head: str | None = None,
 ) -> ProjectLandingResult:
     """Evaluate the tracked profile at the exact current HEAD.
@@ -932,6 +954,14 @@ def evaluate_landing_profile(
     root = Path(repo_root).resolve()
     loaded = load_landing_profile(root)
     if loaded.status == "missing":
+        if (root / ".git").exists():
+            listing = _run_git(root, "ls-tree", "-z", "HEAD", "--", PROFILE_RELATIVE_PATH.as_posix())
+            if listing.returncode or listing.output_truncated or listing.output:
+                return ProjectLandingResult(
+                    "invalid", False, True, diagnostics=_schema_diagnostic(
+                        "profile_missing_locally", "Cannot verify absence of the tracked profile at HEAD.",
+                    ),
+                )
         return ProjectLandingResult("missing", True, False)
     if loaded.status == "invalid":
         return ProjectLandingResult(
@@ -985,7 +1015,7 @@ def evaluate_landing_profile(
             profile_content_sha256=loaded.content_sha256,
             diagnostics=_schema_diagnostic(
                 "profile_base_unresolved",
-                "Landing profile base must resolve to an exact commit.",
+                "Landing profile base must resolve to an exact commit. Verify the remote default and tracking ref or supply an explicit base.",
             ),
         )
 

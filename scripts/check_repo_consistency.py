@@ -9,6 +9,7 @@ behavior.
 
 from __future__ import annotations
 
+import shlex
 import sys
 from pathlib import Path
 
@@ -29,6 +30,7 @@ from consistency_engine import (  # noqa: E402
     read_latest_changelog_version,
     read_text,
     validate_config_domain_workflow,
+    workflow_action_errors,
     verify_order,
 )
 from consistency_policy import *  # noqa: F403, E402
@@ -80,12 +82,11 @@ def main() -> int:
         if not path.exists():
             errors.append(f"missing durable doc: {path.relative_to(REPO_ROOT)}")
 
-    for label, phrases in NONSTOP_GUARDRAIL_PHRASES.items():
-        path = REPO_ROOT / label
-        text = read_text(path)
-        for phrase in phrases:
-            if phrase not in text:
-                errors.append(f"{label}: missing non-stop guardrail phrase `{phrase}`")
+    errors.extend(find_missing_phrases(
+        {label: read_text(REPO_ROOT / label) for label in NONSTOP_GUARDRAIL_PHRASES},
+        NONSTOP_GUARDRAIL_PHRASES,
+        "non-stop guardrail",
+    ))
 
     for label, phrases in FUTILE_REDRIVE_GUARD_PHRASES.items():
         path = REPO_ROOT / label
@@ -122,12 +123,11 @@ def main() -> int:
             if phrase not in text:
                 errors.append(f"{label}: missing current-state-audit phrase `{phrase}`")
 
-    for label, phrases in CONTINUITY_WATCHDOG_PHRASES.items():
-        path = REPO_ROOT / label
-        text = read_text(path)
-        for phrase in phrases:
-            if phrase not in text:
-                errors.append(f"{label}: missing continuity-watchdog phrase `{phrase}`")
+    errors.extend(find_missing_phrases(
+        {label: read_text(REPO_ROOT / label) for label in CONTINUITY_WATCHDOG_PHRASES},
+        CONTINUITY_WATCHDOG_PHRASES,
+        "continuity-watchdog",
+    ))
 
     for label, phrases in EFFORT_GUARDRAIL_PHRASES.items():
         path = REPO_ROOT / label
@@ -432,11 +432,31 @@ def main() -> int:
         )
     )
 
+    for label in WORKFLOW_ACTION_FLOORS:
+        errors.extend(workflow_action_errors(label, read_text(REPO_ROOT / label)))
     for label, phrases in REPO_CONSISTENCY_WORKFLOW_PHRASES.items():
-        path = REPO_ROOT / label
-        text = read_text(path)
+        # YAML and shell comments cannot supply a trigger, assignment or CI command.
+        lines = [line.strip() for line in read_text(REPO_ROOT / label).splitlines()
+                 if not line.lstrip().startswith("#")]
         for phrase in phrases:
-            if phrase not in text:
+            if phrase == "--base-ref":
+                # A flag in a shell comment cannot select the comparison base.
+                present = False
+                for line in lines:
+                    if not line.startswith("python3 scripts/verify_repo.py "):
+                        continue
+                    try:
+                        tokens = shlex.split(line, comments=True)
+                    except ValueError:
+                        continue
+                    if any(pair == ("--base-ref", "$BASE_REF") for pair in zip(tokens, tokens[1:])):
+                        present = True
+                        break
+            elif phrase.startswith(("VERIFY_VERSION=", "BASE_REF=", "python3 ")):
+                present = any(line == phrase or line.startswith(phrase + " ") for line in lines)
+            else:
+                present = any(phrase in line for line in lines)
+            if not present:
                 errors.append(f"{label}: missing repo-consistency workflow phrase `{phrase}`")
     errors.extend(
         find_forbidden_phrases(

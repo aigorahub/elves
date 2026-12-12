@@ -292,6 +292,9 @@ class ReconstructionAndGateCacheTests(unittest.TestCase):
         self.assertEqual(miss.reason, "input_digest_mismatch")
 
     def test_docs_metadata_paths_and_cleanup_only(self) -> None:
+        self.assertTrue(path_is_docs_or_run_metadata(".elves-session.json"))
+        self.assertFalse(path_is_docs_or_run_metadata(".elves-session.json.py"))
+        self.assertFalse(path_is_docs_or_run_metadata(".elves/landing-profile.json"))
         self.assertTrue(path_is_docs_or_run_metadata("README.md"))
         self.assertTrue(path_is_docs_or_run_metadata("docs/elves/x.md"))
         self.assertFalse(path_is_docs_or_run_metadata("requirements.txt"))

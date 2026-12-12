@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import stat
@@ -161,6 +162,237 @@ class WorkerCliLifecycleTests(unittest.TestCase):
         _git(worker, "add", "--", "src/app.py")
         _git(worker, "commit", "-m", "[worker · Implement] update app", "--", "src/app.py")
 
+    def test_prepare_from_another_store_cannot_strand_the_host_lease(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host, worker, head, qualification = self._checkout(Path(tmp))
+            peer = Path(tmp) / "peer"
+            _git(host, "worktree", "add", "--detach", str(peer), head)
+            result, body = self._cli(
+                peer, "worker", "prepare", "--repo-root", str(peer), "--json",
+                "--lease-id", "peer", "--host-checkout", str(host),
+                "--worker-checkout", str(worker), "--session-id", GROK_TEST_SESSION_ID,
+                "--base-head", head, "--adapter", "grok-build", "--profile", "grok-build-write",
+                "--sandbox-profile", "devbox", "--grok-version", "0.2.93", "--allowed-path", "src/",
+                "--qualification-file", str(qualification),
+            )
+            self.assertNotEqual(result.returncode, 0, body)
+            self.assertEqual(body["issues"][0]["code"], "lease_host_mismatch")
+            for checkout in (peer, host):
+                with self.assertRaises(ValidationIssue) as caught:
+                    LeaseStore(checkout).get("peer")
+                self.assertEqual(caught.exception.code, "lease_not_found")
+
+    def test_abandon_prepared_requires_inactive_owner_and_exact_host_decision(self):
+        for live in (False, True):
+            with self.subTest(live=live), tempfile.TemporaryDirectory() as tmp:
+                host, worker, head, qualification = self._checkout(Path(tmp))
+                store = LeaseStore(host)
+                kwargs = dict(lease_id="stranded", host_checkout=str(host),
+                              worker_checkout=str(worker), session_id=GROK_TEST_SESSION_ID,
+                              base_head=head, adapter="grok-build", profile="grok-build-write",
+                              allowed_paths=["src/"], qualification_evidence=json.loads(qualification.read_text()))
+                if live:
+                    store.prepare(**kwargs)
+                else:
+                    # Stop the actual publisher before activation and reap its PID.
+                    subprocess.run([
+                        sys.executable, "-c",
+                        "import json, os, sys; sys.path.insert(0, sys.argv[1]); "
+                        "from cobbler_runtime.leases import LeaseStore; "
+                        "from pathlib import Path; LeaseStore(Path.cwd()).prepare(**json.loads(sys.argv[2])); "
+                        "os._exit(0)", str(SCRIPTS), json.dumps(kwargs),
+                    ], cwd=host, check=True, timeout=15)
+                original = store.get("stranded")
+                args = ("worker", "abandon-prepared", "--repo-root", str(host), "--json",
+                        "--lease-id", "stranded", "--session-id", GROK_TEST_SESSION_ID,
+                        "--expected-revision", str(original.revision))
+                denied = _run(host, sys.executable, str(CLI), *args, check=False)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertEqual(store.get("stranded"), original)
+                reason = ("--reason", "Host verified the prepare process exited before launch")
+                if live:
+                    denied = _run(host, sys.executable, str(CLI), *args, *reason, check=False)
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertEqual(store.get("stranded"), original)
+                    continue
+                stale, _ = self._cli(host, *args[:-1], str(original.revision + 1), *reason)
+                self.assertNotEqual(stale.returncode, 0)
+                self.assertEqual(store.get("stranded"), original)
+                result, payload = self._cli(host, *args, *reason)
+                self.assertEqual(result.returncode, 0, payload)
+                self.assertEqual(store.get("stranded").state, LeaseState.REJECTED)
+                self._prepare(host, worker, head, qualification, lease_id="successor")
+                active = store.get("successor")
+                wrong = tuple("successor" if arg == "stranded" else arg for arg in args[:-1])
+                refused, _ = self._cli(host, *wrong, str(active.revision), *reason)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(store.get("successor"), active)
+
+    def test_audit_replay_preserves_the_verified_receipt_and_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host, worker, head, qualification = self._checkout(Path(tmp))
+            self._prepare(host, worker, head, qualification, lease_id="reply")
+            self._worker_commit(worker)
+            args = ("--repo-root", str(host), "--json", "--lease-id", "reply")
+            first, saved = self._cli(host, "worker", "audit", *args)
+            self.assertEqual(first.returncode, 0, saved)
+            store = LeaseStore(host)
+            accepted = store.get("reply")
+            retry, payload = self._cli(host, "worker", "audit", *args)
+            self.assertEqual(store.get("reply"), accepted)
+            self.assertEqual(retry.returncode, 0, payload)
+            self.assertEqual(payload["audit"], saved["audit"])
+            exported, payload = self._cli(host, "worker", "export", *args,
+                                          "--output-dir", str(Path(tmp) / "patches"))
+            self.assertEqual(exported.returncode, 0, payload)
+            self.assertEqual(payload["audit"]["evidence_digest"], accepted.audit_evidence_digest)
+
+    def test_same_command_receipt_replays_but_changed_observation_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host, worker, head, qualification = self._checkout(Path(tmp))
+            self._prepare(host, worker, head, qualification, lease_id="observed")
+            self._worker_commit(worker)
+            args = ("worker", "audit", "--repo-root", str(host), "--json",
+                    "--lease-id", "observed", "--observed-command")
+            result, body = self._cli(host, *args, "git status")
+            self.assertEqual(result.returncode, 0, body)
+            store = LeaseStore(host)
+            accepted = store.get("observed")
+            changed, _ = self._cli(host, *args, "git log")
+            self.assertNotEqual(changed.returncode, 0)
+            retry, saved = self._cli(host, *args, "git status")
+            self.assertEqual(retry.returncode, 0, saved)
+            self.assertEqual(saved["audit"], body["audit"])
+            self.assertEqual(store.get("observed"), accepted)
+            receipt = store.snapshot_dir("observed") / "audit_evidence.json"
+            self.assertNotIn("git status", receipt.read_text())
+
+    def test_old_audit_without_samples_reports_process_check_unavailable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host, worker, head, qualification = self._checkout(Path(tmp))
+            self._prepare(host, worker, head, qualification, lease_id="legacy")
+            self._worker_commit(worker)
+            args = ("worker", "audit", "--repo-root", str(host), "--json", "--lease-id", "legacy")
+            result, body = self._cli(host, *args)
+            self.assertEqual(result.returncode, 0, body)
+            store = LeaseStore(host)
+            receipt = store.snapshot_dir("legacy") / "audit_evidence.json"
+            record = json.loads(receipt.read_text())
+            record.pop("process_check")
+            record.pop("observed_commands_digest", None)
+            record["warnings"] = []
+            record["evidence_digest"] = store._canonical_evidence_digest(record)
+            receipt.write_text(json.dumps(record))
+            lease = store.get("legacy")
+            lease.audit_evidence_digest = record["evidence_digest"]
+            store.save(lease)
+            before = receipt.read_bytes()
+            retry, body = self._cli(host, *args)
+            self.assertEqual(retry.returncode, 0, body)
+            self.assertEqual(body["audit"].get("process_check"), "unavailable")
+            self.assertEqual(receipt.read_bytes(), before)
+
+    def test_delayed_audit_failure_cannot_reject_a_later_revision(self):
+        import cobbler_agents
+
+        with tempfile.TemporaryDirectory() as tmp:
+            host, worker, head, qualification = self._checkout(Path(tmp))
+            self._prepare(host, worker, head, qualification, lease_id="stale")
+            self._worker_commit(worker)
+            args = ("worker", "audit", "--repo-root", str(host), "--json", "--lease-id", "stale")
+
+            def lose_reply(*_args, **_kwargs):
+                result, payload = self._cli(host, *args)
+                self.assertEqual(result.returncode, 0, payload)
+                raise OSError("older audit lost the storage response")
+
+            with mock.patch.object(cobbler_agents, "build_audit_evidence", side_effect=lose_reply):
+                with self.assertRaises(OSError):
+                    cobbler_agents.main(list(args))
+            self.assertEqual(LeaseStore(host).get("stale").state, LeaseState.AUDITED_PASS)
+
+    def test_checked_retry_uses_the_same_bundle_and_allows_one_clean_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host, worker, head, qualification = self._checkout(Path(tmp))
+            self._prepare(host, worker, head, qualification, lease_id="123")
+            self._worker_commit(worker)
+            args = ("--repo-root", str(host), "--json", "--lease-id", "123")
+            result, body = self._cli(host, "worker", "audit", *args)
+            self.assertEqual(result.returncode, 0, body)
+            out = Path(tmp) / "patches"
+            export = ("worker", "export", *args, "--output-dir", str(out))
+            result, body = self._cli(host, *export)
+            self.assertEqual(result.returncode, 0, body)
+            self.assertEqual(LeaseStore(host).get("123").state, LeaseState.EXPORTED)
+            denied, _ = self._cli(host, "worker", "import", *args)
+            self.assertNotEqual(denied.returncode, 0)
+            other = Path(tmp) / "different-output"
+            denied, _ = self._cli(host, *export[:-1], str(other))
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertFalse(other.exists())
+            patch = Path(body["patches"][0])
+            original = patch.read_bytes()
+            patch.write_bytes(original + b"changed")
+            denied, _ = self._cli(host, *export, "--host-apply-check")
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertEqual(patch.read_bytes(), original + b"changed")
+            patch.write_bytes(original)
+            manifest = out / "chain.json"
+            saved = manifest.read_bytes()
+            altered = json.loads(saved)
+            altered["lease_id"] = 123
+            del altered["manifest_digest"]
+            canonical = json.dumps(altered, sort_keys=True, separators=(",", ":"))
+            altered["manifest_digest"] = hashlib.sha256(canonical.encode()).hexdigest()
+            manifest.write_text(json.dumps(altered, indent=2, sort_keys=True) + "\n")
+            rejected, _ = self._cli(host, *export, "--host-apply-check")
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(LeaseStore(host).get("123").state, LeaseState.EXPORTED)
+            manifest.write_bytes(saved)
+            before = {p: (p.stat().st_ino, p.read_bytes()) for p in out.iterdir()}
+            retry, body = self._cli(host, *export, "--host-apply-check")
+            self.assertEqual(retry.returncode, 0, body)
+            self.assertEqual(LeaseStore(host).get("123").state, LeaseState.APPLY_CHECKED)
+            again, _ = self._cli(host, *export, "--host-apply-check")
+            self.assertEqual(again.returncode, 0)
+            self.assertEqual(before, {p: (p.stat().st_ino, p.read_bytes()) for p in out.iterdir()})
+            imported, body = self._cli(host, "worker", "import", *args)
+            self.assertEqual(imported.returncode, 0, body)
+            self.assertEqual(_git(host, "write-tree"), _git(worker, "rev-parse", "HEAD^{tree}"))
+            duplicate, _ = self._cli(host, "worker", "import", *args)
+            self.assertNotEqual(duplicate.returncode, 0)
+
+    def test_export_interruption_before_receipt_preserves_path_and_patch_bytes(self):
+        import cobbler_agents
+
+        with tempfile.TemporaryDirectory() as tmp:
+            host, worker, head, qualification = self._checkout(Path(tmp))
+            self._prepare(host, worker, head, qualification, lease_id="interrupted")
+            self._worker_commit(worker)
+            args = ("--repo-root", str(host), "--json", "--lease-id", "interrupted")
+            result, body = self._cli(host, "worker", "audit", *args)
+            self.assertEqual(result.returncode, 0, body)
+            out = Path(tmp) / "patches"
+            export = ("worker", "export", *args, "--output-dir")
+            with mock.patch.object(LeaseStore, "mark_exported", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    cobbler_agents.main([*export, str(out)])
+            identity = (out / "chain.json").stat().st_ino
+            other = Path(tmp) / "other"
+            denied, _ = self._cli(host, *export, str(other))
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertFalse(other.exists())
+            with mock.patch.object(LeaseStore, "mark_apply_checked", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    cobbler_agents.main([*export, str(out), "--host-apply-check"])
+            self.assertEqual(LeaseStore(host).get("interrupted").state, LeaseState.EXPORTED)
+            done, body = self._cli(host, *export, str(out), "--host-apply-check")
+            self.assertEqual(done.returncode, 0, body)
+            self.assertEqual((out / "chain.json").stat().st_ino, identity)
+            denied, _ = self._cli(host, *export, str(other))
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertFalse(other.exists())
+
     def test_prepare_audit_export_apply_check_integrate_refresh(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -180,6 +412,7 @@ class WorkerCliLifecycleTests(unittest.TestCase):
                 lease_id,
             )
             self.assertEqual(result.returncode, 0, payload)
+            self.assertEqual(payload["audit"]["process_check"], "unavailable")
             self.assertTrue(payload["audit"]["ok"])
 
             patch_dir = root / "patches"

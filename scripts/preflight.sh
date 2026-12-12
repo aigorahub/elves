@@ -6,6 +6,7 @@
 # Usage:
 #   ./scripts/preflight.sh
 #   ./scripts/preflight.sh --create-worktree <branch> [--dry-run] [--base <ref>] [--worktree-dir <path>]
+#   ./scripts/preflight.sh --gc-worktrees --release <full-tip> (from the owning linked checkout)
 #   ./scripts/preflight.sh --gc-worktrees [--apply] [--base <ref>] [--path <worktree-dir>]
 #
 # Exit codes:
@@ -75,7 +76,7 @@ if [ "$#" -gt 0 ]; then
       echo "error: ${SCRIPT_DIR}/worktree_gc.py is missing" >&2
       exit 1
     fi
-    exec python3 "${SCRIPT_DIR}/worktree_gc.py" "$@"
+    exec python3 -B "${SCRIPT_DIR}/worktree_gc.py" "$@"
   fi
   if [ ! -f "${SCRIPT_DIR}/preflight_worktree.py" ]; then
     echo "error: ${SCRIPT_DIR}/preflight_worktree.py is missing" >&2
@@ -494,28 +495,27 @@ fi
 # ---------------------------------------------------------------------------
 header "Branch Staleness"
 
-DEFAULT_BRANCH=""
-for B in main master; do
-  if git show-ref --verify --quiet "refs/remotes/origin/${B}" 2>/dev/null; then
-    DEFAULT_BRANCH="$B"
-    break
-  fi
-done
-
-if [ -z "$DEFAULT_BRANCH" ]; then
-  warn "Could not detect default branch (main/master not found in origin)"
+# A cached origin/HEAD can name a deleted branch. Query the remote before
+# fetching and never interpret a failed observation as a zero revision count.
+DEFAULT_BRANCH=$(git ls-remote --symref -- origin HEAD 2>/dev/null |
+  awk '$1 == "ref:" && $2 ~ /^refs\/heads\// && $3 == "HEAD" {print substr($2, 12)}') || DEFAULT_BRANCH=""
+BASE_REF="refs/remotes/origin/$DEFAULT_BRANCH"
+if [ -z "$DEFAULT_BRANCH" ] || ! git check-ref-format "$BASE_REF" 2>/dev/null; then
+  DEFAULT_BRANCH=""
+  warn "Could not identify the default branch of origin. Branch lag is unknown."
+elif ! git fetch --quiet origin "refs/heads/$DEFAULT_BRANCH:$BASE_REF" 2>/dev/null; then
+  warn "Could not fetch origin/$DEFAULT_BRANCH. Branch lag is unknown."
+elif ! BEHIND=$(git rev-list "HEAD..$BASE_REF" --count 2>/dev/null) ||
+     ! AHEAD=$(git rev-list "$BASE_REF..HEAD" --count 2>/dev/null) ||
+     ! [[ "$BEHIND" =~ ^[0-9]+$ && "$AHEAD" =~ ^[0-9]+$ ]]; then
+  warn "Could not count commits against origin/$DEFAULT_BRANCH. Branch lag is unknown."
 else
-  git fetch origin "$DEFAULT_BRANCH" --quiet 2>/dev/null || true
-  BEHIND=$(git rev-list "HEAD..origin/${DEFAULT_BRANCH}" --count 2>/dev/null || echo "0")
-  AHEAD=$(git rev-list "origin/${DEFAULT_BRANCH}..HEAD" --count 2>/dev/null || echo "0")
   if [ "$BEHIND" -eq 0 ]; then
     pass "Branch is up to date with origin/${DEFAULT_BRANCH}"
-  elif [ "$BEHIND" -le 10 ]; then
+  else
+    # Commit count alone proves neither a conflict nor an unsafe starting point.
     warn "Branch is ${BEHIND} commit(s) behind origin/${DEFAULT_BRANCH} — note in survival guide"
     info "Consider: merge origin/${DEFAULT_BRANCH} into this branch before starting, or cut a fresh branch from the updated default branch"
-  else
-    fail "Branch is ${BEHIND} commits behind origin/${DEFAULT_BRANCH} — significant drift"
-    info "Fix before starting: git merge origin/${DEFAULT_BRANCH}"
   fi
   [ "$AHEAD" -gt 0 ] && info "Branch has ${AHEAD} commit(s) not in origin/${DEFAULT_BRANCH} (expected on feature/PR branches)"
 fi
