@@ -49,13 +49,15 @@ def run_git(
         cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL,
-        text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         timeout=timeout,
-        errors='surrogateescape',
         check=False,
     )
+    # Universal newline conversion changes valid Git paths, including
+    # names in NUL-delimited output and a final CR before Git's newline.
+    result.stdout = os.fsdecode(result.stdout)
+    result.stderr = os.fsdecode(result.stderr)
     if check and result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise WorktreeError(detail or f"git {' '.join(args)} failed")
@@ -118,7 +120,7 @@ def parse_worktrees(root: Path) -> list[Worktree]:
 
 def checkout_link(admin: Path) -> Path:
     # With worktree.useRelativePaths Git anchors the backlink at the admin directory.
-    return (admin / (admin / "gitdir").read_text().removesuffix("\n")).resolve()
+    return (admin / os.fsdecode((admin / "gitdir").read_bytes()).removesuffix("\n")).resolve()
 
 
 def owner_record(worktree: Worktree) -> tuple[Path, dict]:
@@ -461,6 +463,13 @@ def apply_removals(root: Path, base_label: str, candidates: list[Worktree], *,
                 or refusal_reasons(worktree, Path.cwd().resolve(), root, base_label,
                                    current_base, remote_verified=verified)):
             print(f"kept {worktree.path}: checkout or removal evidence changed")
+            failures += 1
+            continue
+        # The branch can switch between symbolic-ref and rev-parse at the
+        # same tip. Check one Git registration with both fields together.
+        final = [item for item in parse_worktrees(root) if item.path == worktree.path]
+        if final != [worktree] or ownership_refusal(worktree):
+            print(f"kept {worktree.path}: checkout changed after inspection")
             failures += 1
             continue
         result = run_git(["worktree", "remove", str(worktree.path)], cwd=root)

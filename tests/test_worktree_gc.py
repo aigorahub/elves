@@ -240,6 +240,17 @@ class WorktreeGcTests(unittest.TestCase):
                 self.assertTrue(tree.exists(), result.stdout)
                 self.assertEqual((tree / "README.md").read_bytes(), b"only copy")
 
+    def test_skip_worktree_with_carriage_return_keeps_its_hidden_edit(self):
+        repo = self.create_repo()
+        name = "notes\rfile.txt"
+        self.commit_in(repo, name, "base")
+        tree = self.make_merged_worktree(repo, "peer", "codex/hidden")
+        self.run_git(tree, "update-index", "--skip-worktree", "--", name)
+        (tree / name).write_text("private")
+        result = self.run_helper(repo, "--apply")
+        self.assertTrue((tree / name).exists(), result.stdout)
+        self.assertEqual((tree / name).read_text(), "private")
+
     def test_offline_peer_keeps_unpublished_detached_tip_index_and_log(self):
         repo = self.create_repo()
         candidate = self.make_merged_worktree(repo, "repo-owned", "codex/owned")
@@ -289,6 +300,30 @@ class WorktreeGcTests(unittest.TestCase):
         with patch.dict(os.environ, self.env(), clear=True):
             selected = [item for item in gc.parse_worktrees(repo) if item.path == tree]
             with patch.object(subprocess, "run", switch_after_status):
+                gc.apply_removals(repo, "origin/main", selected)
+        self.assertTrue(tree.is_dir())
+        self.assertEqual(self.run_git(tree, "branch", "--show-current").stdout.strip(), "codex/peer")
+
+    def test_branch_switch_after_symbolic_ref_keeps_the_new_peer(self):
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(HELPER_SCRIPT.parent), *sys.path]):
+            import worktree_gc as gc
+        repo = self.create_repo()
+        tree = self.make_merged_worktree(repo, "peer", "codex/original")
+        run = subprocess.run
+        changed = False
+
+        def switch(command, **kwargs):
+            nonlocal changed
+            result = run(command, **kwargs)
+            if not changed and "symbolic-ref" in command and kwargs.get("cwd") == tree:
+                run(["git", "switch", "-q", "-c", "codex/peer"], cwd=tree, check=True)
+                changed = True
+            return result
+
+        with patch.dict(os.environ, self.env(), clear=True):
+            selected = [item for item in gc.parse_worktrees(repo) if item.path == tree]
+            with patch.object(subprocess, "run", switch):
                 gc.apply_removals(repo, "origin/main", selected)
         self.assertTrue(tree.is_dir())
         self.assertEqual(self.run_git(tree, "branch", "--show-current").stdout.strip(), "codex/peer")

@@ -39,11 +39,14 @@ def run_git(
         cwd=cwd,
         env=env,
         stdin=subprocess.DEVNULL,
-        text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         check=False,
     )
+    # Universal newline conversion changes valid Git paths, including
+    # names in NUL-delimited output and a final CR before Git's newline.
+    result.stdout = os.fsdecode(result.stdout)
+    result.stderr = os.fsdecode(result.stderr)
     if check and result.returncode != 0:
         detail = (result.stderr or result.stdout).strip()
         raise WorktreeError(detail or f"git {' '.join(args)} failed")
@@ -114,10 +117,10 @@ def remote_branches_matching(root: Path, pattern: str) -> set[str]:
 
 
 def parse_worktrees(root: Path) -> tuple[set[Path], set[str]]:
-    result = run_git(["worktree", "list", "--porcelain"], cwd=root, check=True)
+    result = run_git(["worktree", "list", "--porcelain", "-z"], cwd=root, check=True)
     paths: set[Path] = set()
     branches: set[str] = set()
-    for line in result.stdout.splitlines():
+    for line in result.stdout.split("\0"):
         if line.startswith("worktree "):
             paths.add(Path(line[len("worktree ") :]).resolve())
         elif line.startswith("branch refs/heads/"):
