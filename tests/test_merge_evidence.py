@@ -450,6 +450,7 @@ class FetchTests(unittest.TestCase):
     def test_reject_checks_for_another_commit_even_if_pr_head_returns(self):
         gh = FakeGh({"pr view": (0, view(), ""),
                      "repo view acme/app": (0, json.dumps({"defaultBranchRef": {"name": "main"}}), ""),
+                     "pr checks 7": (0, json.dumps(RELEASE_JOBS), ""),
                      "api graphql": check_page(RELEASE_JOBS, required=True, head=OTHER)})
         snapshot, error = fetch_pr_snapshot(Path("."), run=gh)
         self.assertIsNone(error)
