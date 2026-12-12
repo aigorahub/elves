@@ -240,9 +240,9 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B12-A1] Recover an abandoned prepared lease through a host decision with evidence of inactivity. Never displace a live writer. Feed real baseline and observed process evidence into the audit or report the check unavailable.
-- [ ] [B12-A2] Retrying an accepted audit preserves the result and export rights. A genuine failure of the active audit still rejects it. A stale failure cannot reject a later revision.
-- [ ] [B12-A3] Default export followed by a checked retry verifies the same bundle in place and can advance to import. Recover a stop between export and apply proof. Refuse changed bytes or paths. Preserve the host import and refresh guards.
+- [x] [B12-A1] Recover an abandoned prepared lease through a host decision with evidence of inactivity. Never displace a live writer. Feed real baseline and observed process evidence into the audit or report the check unavailable.
+- [x] [B12-A2] Retrying an accepted audit preserves the result and export rights. A genuine failure of the active audit still rejects it. A stale failure cannot reject a later revision.
+- [x] [B12-A3] Default export followed by a checked retry verifies the same bundle in place and can advance to import. Recover a stop between export and apply proof. Refuse changed bytes or paths. Preserve the host import and refresh guards.
 
 ### Batch 13 [B13]: Driver decisions survive lost receipts and interrupted integration.
 
