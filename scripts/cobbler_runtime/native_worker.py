@@ -1224,11 +1224,13 @@ def provider_failure_class(text: str) -> str | None:
 _PROVIDER_ERROR_EVENT_TYPES = frozenset({"error", "turn.failed", "thread.error", "stream_error"})
 
 
-def provider_error_class(event: dict[str, Any]) -> str | None:
+def provider_error_class(event: dict[str, Any], session_id: str | None = None) -> str | None:
     if not _is_provider_error_event(event):
         return None
+    if any(event.get(key) not in (None, session_id) for key in ("session_id", "sessionId", "thread_id")):
+        return None
     # Session IDs, tool requests and echoed task text are not error messages.
-    details = [event.get(key) for key in ("code", "message", "status", "error", "reason", "error_type")]
+    details = [event.get(key) for key in ("code", "message", "status", "error", "reason", "error_type", "errorType", "data")]
     return provider_failure_class(" ".join(str(value) for value in details if value is not None))
 
 
@@ -2518,7 +2520,8 @@ def _run_worker_phase(
                         redacted = redact_text(line.rstrip("\n"))
                         event = _parse_provider_event(line) if stream_name == "stdout" else None
                         cause = (provider_failure_class(redacted.text) if stream_name == "stderr"
-                                 else provider_error_class(event) if event is not None else None)
+                                 else provider_error_class(event, expected_session_id or state.get("session_id"))
+                                 if event is not None else None)
                         # Quota requires host recovery even if the stream later disconnects.
                         if cause and provider_failure not in {cause, "provider_quota"}:
                             provider_failure = cause
@@ -3012,7 +3015,8 @@ def _build_resumed_spec(
 
 
 def _clean_fallback_allowed(state: dict[str, Any], worktree: Path) -> bool:
-    if state.get("requested_prewalk_mode") != "auto":
+    if (state.get("requested_prewalk_mode") != "auto"
+            or not resolve_host_profile(state["host"]).launch_ready):
         return False
     try:
         if not _worktree_clean(worktree):

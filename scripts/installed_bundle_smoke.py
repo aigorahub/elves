@@ -85,12 +85,12 @@ REPO_ONLY_HELPER_PATHS = (
     "scripts/installed_bundle_smoke.py",
 )
 REPO_ONLY_COMMAND_RE = re.compile(
-    r"""python3\s+["']?(?:\./|\$(?:ELVES_SKILL_ROOT|\{ELVES_SKILL_ROOT\})/)?scripts/(?:"""
+    r"""python3\s+["']?(?:\./|\$(?:ELVES_SKILL_ROOT|\{ELVES_SKILL_ROOT\})"?/)?scripts/(?:"""
     + "|".join(re.escape(Path(path).name) for path in REPO_ONLY_HELPER_PATHS)
     + r")\b"
 )
 INSTALLED_HELPER_RE = re.compile(
-    r"\$(?:ELVES_SKILL_ROOT|\{ELVES_SKILL_ROOT\})/(scripts/[\w.-]+\.(?:py|sh))\b"
+    r"\$(?:ELVES_SKILL_ROOT|\{ELVES_SKILL_ROOT\})\"?/(scripts/[\w.-]+\.(?:py|sh))\b"
 )
 INSTALLED_PATH_CONTRACT_PHRASES = (
     "source-checkout shorthand",

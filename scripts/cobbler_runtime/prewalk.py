@@ -1019,7 +1019,7 @@ def _qualification_phase_routes(
         # installed catalog does not offer for that model.
         supported_efforts = supported_efforts_for_route(host, model)
         effort = route.get("effort")
-        if effort not in supported_efforts:
+        if not isinstance(effort, str) or effort not in supported_efforts:
             choices = ", ".join(sorted(supported_efforts))
             raise ValidationIssue(
                 "prewalk_route_change_unqualified",
@@ -1077,7 +1077,7 @@ def _validate_route_evidence(
             "No supported host publishes an observed reasoning level",
             path="observed_execution_route.effort",
         )
-    if evidence not in _ROUTE_EVIDENCE_TIERS:
+    if not isinstance(evidence, str) or evidence not in _ROUTE_EVIDENCE_TIERS:
         raise ValidationIssue(
             code, "Unknown route evidence tier", path="route_change_evidence"
         )
@@ -1192,7 +1192,7 @@ def load_prewalk_capability_evidence(
         allow_observed=True,
     )
     fidelity = data.get("instruction_fidelity")
-    if fidelity not in PREWALK_INSTRUCTION_FIDELITIES or fidelity == "unsupported":
+    if not isinstance(fidelity, str) or fidelity not in PREWALK_INSTRUCTION_FIDELITIES or fidelity == "unsupported":
         raise ValidationIssue("prewalk_instruction_pruning_unqualified", "Qualification must report usable instruction fidelity")
     session_id = data.get("session_id")
     if not isinstance(session_id, str) or not session_id.strip() or session_id.startswith("-"):
@@ -1210,6 +1210,10 @@ def load_prewalk_capability_evidence(
             path="continuation_sha256",
         )
     routes = _qualification_phase_routes(data, host=host)
+    if (data.get("route_change_evidence") == "observed_effective_model"
+            and data["observed_execution_route"]["model"] != routes["execution"][0]):
+        raise ValidationIssue("prewalk_route_change_unqualified",
+                              "Observed model does not match the qualified execution route")
     model_calls_made = data.get("model_calls_made")
     if model_calls_made is not True:
         raise ValidationIssue(
@@ -1441,7 +1445,7 @@ def load_grok_prewalk_qualification(
             path="session_id",
         )
     fidelity = data.get("instruction_fidelity")
-    if fidelity not in PREWALK_INSTRUCTION_FIDELITIES or fidelity == "unsupported":
+    if not isinstance(fidelity, str) or fidelity not in PREWALK_INSTRUCTION_FIDELITIES or fidelity == "unsupported":
         raise ValidationIssue(
             "prewalk_instruction_pruning_unqualified",
             "Grok prewalk qualification must report an observed instruction fidelity",

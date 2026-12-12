@@ -6488,7 +6488,9 @@ def _save_provider_diagnostic(repo: Path, root: Path, state: FullRunState) -> No
     """
     closed = state.closed_process_identity or {}
     failed = (state.status == "failed" and state.next_action == "driver_wake_error"
-              and state.exit_code and state.blocker == f"provider nonzero exit: {state.exit_code}"
+              and ((state.exit_code and state.blocker == f"provider nonzero exit: {state.exit_code}")
+                   or (state.exit_code == 0 and state.adapter == "grok-build"
+                       and state.blocker == "grok_provider_error: Grok provider did not complete the run"))
               and closed.get("attempt") == state.attempt and closed.get("reason") == "validated_provider_exit")
     stale = state.status == "stale" and state.next_action == "driver_wake_stale_heartbeat"
     saved = state.monitor_cache.get("provider_diagnostic")
@@ -6511,15 +6513,14 @@ def _save_provider_diagnostic(repo: Path, root: Path, state: FullRunState) -> No
             if not isinstance(event, dict) or not isinstance(event.get("type"), str):
                 continue
             expected = state.provider_session_id or state.session_id
-            if any(event.get(key) not in (None, expected) for key in ("session_id", "sessionId", "thread_id")):
-                continue
-            cause = provider_error_class(event)
+            cause = provider_error_class(event, expected)
             if cause:
                 state.monitor_cache["provider_diagnostic"] = {
                     "failure_class": cause, "attempt": state.attempt,
                     "closed_identity": closed.get("identity_digest") if failed else None,
                 }
-                return
+                if cause == "provider_quota":
+                    return
     except (OSError, StorageError, UnicodeError):
         # Missing diagnostics cannot discard authenticated exit evidence.
         return
