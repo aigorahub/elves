@@ -117,7 +117,9 @@ guide effort, and covers no other execution route. An upgrade, or a change of ex
 execution level, triggers a new canary under `required`; `auto` falls back instead of spending.
 An obsolete implicit record counts as a cache miss. A required launch runs
 one replacement canary. Auto mode spends no call on qualification. An explicit
-invalid proof blocks both modes.
+invalid proof blocks both modes. A missing provider prevents verification of
+explicit proof. The supervisor checks the session ID on a clean fallback
+before it reports completion.
 Guide-phase quality is never assumed from a canary: the transition kernel checks the guide's TODO,
 checkpoint, meaningful edit, session identity, and worktree binding on every run.
 

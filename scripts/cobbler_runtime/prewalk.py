@@ -870,6 +870,11 @@ def probe_installed_prewalk_capabilities(
         raise ValidationIssue("prewalk_capability_unavailable", f"Unsupported prewalk host `{host}`")
     located = shutil.which(profile.executable)
     if not located:
+        if behavioral_evidence is not None:
+            raise ValidationIssue(
+                "prewalk_capability_unavailable",
+                "Cannot verify explicit prewalk proof without the installed provider",
+            )
         return PrewalkCapabilities(
             host=profile.capability_host,
             transport=profile.transport,

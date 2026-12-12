@@ -2948,6 +2948,11 @@ def _supervise_single_phase(
         positional_input=bool(state.get("positional_input")),
         input_file_prefix=state.get("input_file_prefix"),
     )
+    return _finish_single_phase(state_path, state, result)
+
+
+def _finish_single_phase(state_path: Path, state: dict[str, Any], result: _PhaseResult) -> int:
+    """The same identity check applies to direct launches and clean fallbacks."""
     failure = None
     if result.session_mismatch:
         failure = "native_worker_session_mismatch"
@@ -3065,12 +3070,7 @@ def _run_clean_single_phase_fallback(
         positional_input=fresh.positional_input,
         input_file_prefix=fresh.input_file_prefix,
     )
-    return _terminalize_native_worker(
-        state_path=state_path,
-        state=state,
-        worktree=worktree,
-        exit_code=result.exit_code,
-    )
+    return _finish_single_phase(state_path, state, result)
 
 
 def _run_execution_with_transient_retries(
