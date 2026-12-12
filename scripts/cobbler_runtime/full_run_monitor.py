@@ -236,9 +236,10 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
             and event_signature == cache.get("event_signature")
             and isinstance(cached_event_summary, Mapping)
         )
+    partial_tail = []
     def _load_events() -> tuple[list[dict[str, Any]], list[str]]:
         return _read_events(
-            events_path,
+            events_path, partial_tail=partial_tail,
             expected_session_id=session_id,
             expected_branch=state.branch,
             expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
@@ -559,6 +560,7 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
 
     if not event_errors and not events_reused and event_signature is not None:
         cache["event_signature"] = event_signature
+        cache["event_evidence_partial"] = bool(partial_tail)
         cache["event_summary"] = {
             "count": len(events),
             "last_type": last_type,
@@ -1002,7 +1004,7 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
     ):
         try:
             reconcile_payload = observe(reconcile_full_run_with_git,
-                repo_root, session_id=session_id
+                repo_root, session_id=session_id, _observed_exit=exit_record
             )
         except ValidationIssue as issue:
             reconcile_payload = {"ok": False, "error": issue.message}
@@ -1156,6 +1158,7 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
         "check_summary": {
             "events": event_count,
             "events_reused": events_reused,
+            "event_evidence_partial": bool(cache.get("event_evidence_partial") if events_reused else partial_tail),
             "last_event_type": last_type,
             "alive": alive,
             "group_alive": group_alive,

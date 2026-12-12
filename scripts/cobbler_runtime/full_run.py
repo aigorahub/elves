@@ -1652,7 +1652,7 @@ def validate_run_report(
             if not isinstance(subject, str) or not subject.strip():
                 errors.append(f"commits[{i}].subject must be a nonempty string")
     acceptance = report.get("acceptance")
-    if acceptance is not None and not isinstance(acceptance, list):
+    if "acceptance" in report and not isinstance(acceptance, list):
         errors.append("acceptance must be a list")
     elif isinstance(acceptance, list):
         if status == "complete" and not acceptance:
@@ -5480,6 +5480,7 @@ def _read_events(
     credential_grant_state: FullRunState | None = None,
     shared_oauth_safe_projection: bool = False,
     allow_partial_final: bool = False,
+    partial_tail: list[bool] | None = None,
     repo_root: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     if repo_root is not None:
@@ -5507,6 +5508,8 @@ def _read_events(
     complete_final = not raw or raw.endswith(b"\n")
     raw_lines = raw.splitlines()
     if not complete_final and raw_lines:
+        if partial_tail is not None:
+            partial_tail.append(True)
         if allow_partial_final:
             raw_lines = raw_lines[:-1]
         else:
@@ -6694,9 +6697,10 @@ def logs_full_run(
     root = full_run_root(repo_root, session_id)
     state = load_state(repo_root, session_id)
     launch_grants_verified, exact_secret_values = _launch_evidence_context(state)
+    partial_tail = []
     if launch_grants_verified:
         events, errors = _read_events(
-            root / "events.jsonl",
+            root / "events.jsonl", partial_tail=partial_tail,
             expected_session_id=session_id,
             expected_branch=state.branch,
             expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
@@ -6720,6 +6724,7 @@ def logs_full_run(
         "ok": not errors,
         "session_id": session_id,
         "events_tail": visible_events,
+        "event_evidence_partial": bool(partial_tail),
         "event_errors": errors[-20:],
         "transcript_included": False,
         "merge_authority": False,
@@ -6928,6 +6933,10 @@ def reconstruct_missing_report(
                                            label="worker report", repo_root=Path(repo_root))
 
     original = original_bytes()
+    def report_digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    replay = False
     contested = set()
     if original is not None:
         try:
@@ -6943,7 +6952,9 @@ def reconstruct_missing_report(
         )
         if errors:
             return refuse(*errors)
-        if prior["status"] != "running" or prior.get("blockers") or prior.get("remaining_risks"):
+        replay = (prior["status"] == "complete" and prior.get("provenance") == "host_reconstructed"
+                  and (state.monitor_cache or {}).get("pending_reconstruction") == report_digest(prior))
+        if (prior["status"] != "running" and not replay) or prior.get("blockers") or prior.get("remaining_risks"):
             return refuse("worker_report_requires_review")
         for row in prior["acceptance"]:
             if state.acceptance_criteria.get(row["id"]) != row["criterion"]:
@@ -7059,9 +7070,14 @@ def reconstruct_missing_report(
     emitted = set(state.carried_checkpoints) | {e.get("checkpoint_id") for e in review_events if e["type"] == "high_risk_checkpoint"}
     if state.pending_high_risk_checkpoint or set(state.planned_high_risk_checkpoints) - emitted:
         return refuse("checkpoints_not_satisfied")
+    binding_errors = _validate_git_bound_evidence(state, report, review_events, tip)
+    if binding_errors:
+        return refuse(*binding_errors)
     if original_bytes() != original or _git_head(worktree) != tip:
         return refuse("worker_evidence_changed")
-    if original is not None:
+    if replay and report_digest(report) != report_digest(prior):
+        return refuse("reconstruction_proof_changed")
+    if original is not None and not replay:
         archive = root / f"report.worker-{state.attempt}-{hashlib.sha256(original).hexdigest()}.json"
         if not repo_regular_file_exists(Path(repo_root), archive):
             temp = root / f".original-{secrets.token_hex(12)}"
@@ -7073,7 +7089,13 @@ def reconstruct_missing_report(
         if _read_bounded_regular_bytes(archive, max_bytes=MAX_REPORT_BYTES, label="original",
                                        repo_root=Path(repo_root)) != original:
             return refuse("worker_archive_conflict")
-    write_report(repo_root, session_id, report)
+    if not replay:
+        # A restart can adopt only the exact report the host was about to
+        # publish. Its digest covers the attempt, tip and all criterion proofs.
+        state.monitor_cache = {**(state.monitor_cache or {}), "pending_reconstruction": report_digest(report)}
+        save_state(repo_root, state)
+        write_report(repo_root, session_id, report)
+    state.monitor_cache.pop("pending_reconstruction", None)
     review_context = build_worker_confidence_review_context(
         repo_root=Path(repo_root), session_id=session_id,
         branch=state.branch,
@@ -7140,6 +7162,7 @@ def reconcile_full_run_with_git(
     repo_root: Path,
     *,
     session_id: str,
+    _observed_exit: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify feature-branch advance and report heads at the supervisor boundary."""
 
@@ -7230,8 +7253,13 @@ def reconcile_full_run_with_git(
             "full_run_report_head_mismatch",
             "Complete report final_head does not equal the local feature tip",
         )
+    partial_tail = []
+    # The monitor has validated the exit but cannot publish a completed
+    # state until this Git check succeeds. Bind that exit to the loaded attempt.
+    observed_clean = bool(_observed_exit and _observed_exit.get("exit_code") == 0
+                          and not _validate_exit_record(_observed_exit, state))
     events, event_errors = _read_events(
-        full_run_root(repo_root, session_id) / "events.jsonl",
+        full_run_root(repo_root, session_id) / "events.jsonl", partial_tail=partial_tail,
         expected_session_id=session_id,
         expected_branch=state.branch,
         expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
@@ -7240,7 +7268,7 @@ def reconcile_full_run_with_git(
         shared_oauth_safe_projection=(
             state.grok_auth_strategy == "oauth_shared_file"
         ),
-        allow_partial_final=state.exit_code == 0,
+        allow_partial_final=state.exit_code == 0 or observed_clean,
         repo_root=Path(repo_root),
     )
     observed_high_risk_checkpoints = set(state.carried_checkpoints) | {
@@ -7278,6 +7306,7 @@ def reconcile_full_run_with_git(
         report=report,
         events=events,
         shared_oauth=state.grok_auth_strategy == "oauth_shared_file",
+        event_evidence_partial=bool(partial_tail),
     )
 
     host_state = {
