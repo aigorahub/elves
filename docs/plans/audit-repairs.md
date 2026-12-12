@@ -98,9 +98,9 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B3-A1] Sync, staging and landing include every explicit acceptance section per batch. A second open row blocks. Two proved sections pass. Duplicate IDs fail. A profile present at HEAD requires its live result and matching host receipt even if the local file or landing block is absent.
-- [ ] [B3-A2] Pin GitHub results to the same repository, PR and commit from start to finish. Discard mixed A and B results. Keep ordinary, Dependabot and release proofs separate. Bind a delegated local test record to the driver login and a time after verified worker exit. Preserve the ordinary path without a worker.
-- [ ] [B3-A3] Both remote ref and checkpoint acknowledgements require independently verified driver authority for the run, attempt and pending fact. Reject replay, a wrong identity or missing authority. Test the accepted driver path. State the actual same-user limits and keep push credentials separate from proof authority.
+- [x] [B3-A1] Sync, staging and landing include every explicit acceptance section per batch. A second open row blocks. Two proved sections pass. Duplicate IDs fail. A profile present at HEAD requires its live result and matching host receipt even if the local file or landing block is absent.
+- [x] [B3-A2] Pin GitHub results to the same repository, PR and commit from start to finish. Discard mixed A and B results. Keep ordinary, Dependabot and release proofs separate. Bind a delegated local test record to the driver login and a time after verified worker exit. Preserve the ordinary path without a worker.
+- [x] [B3-A3] Both remote ref and checkpoint acknowledgements require independently verified driver authority for the run, attempt and pending fact. Reject replay, a wrong identity or missing authority. Test the accepted driver path. State the actual same-user limits and keep push credentials separate from proof authority.
 
 ### Batch 4 [B4]: The monitor reports the same state after a restart.
 
