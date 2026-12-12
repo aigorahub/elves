@@ -318,9 +318,9 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B17-A1] For a merge_evidence change the ordinary verifier runs its actual test module. Distinct selected modules run once each even past eight labels. A failing selected module blocks. Strict CI still runs broad discovery. Preserve positional argument order in API comparison while ignoring harmless named option order.
-- [ ] [B17-A2] Keep policy checks for required behavior with a reason. Wording edits, historical headings, supported model updates and compatible workflow action revisions do not require unrelated pin churn. Removal of a required contract still fails.
-- [ ] [B17-A3] Both documented batch validation labels work. Surface blocked, partial and unmet legacy reports independently of test success. Failed or older gates cannot regress the recorded completed batch.
+- [x] [B17-A1] For a merge_evidence change the ordinary verifier runs its actual test module. Distinct selected modules run once each even past eight labels. A failing selected module blocks. Strict CI still runs broad discovery. Preserve positional argument order in API comparison while ignoring harmless named option order.
+- [x] [B17-A2] Keep policy checks for required behavior with a reason. Wording edits, historical headings, supported model updates and compatible workflow action revisions do not require unrelated pin churn. Removal of a required contract still fails.
+- [x] [B17-A3] Both documented batch validation labels work. Surface blocked, partial and unmet legacy reports independently of test success. Failed or older gates cannot regress the recorded completed batch.
 
 ### Batch 18 [B18]: The installed skill and source checkout agree on the repaired workflows.
 
