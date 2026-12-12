@@ -194,6 +194,9 @@ class WorkerCliLifecycleTests(unittest.TestCase):
                     self.assertNotEqual(denied.returncode, 0)
                     self.assertEqual(store.get("stranded"), original)
                     continue
+                stale, _ = self._cli(host, *args[:-1], str(original.revision + 1), *reason)
+                self.assertNotEqual(stale.returncode, 0)
+                self.assertEqual(store.get("stranded"), original)
                 result, payload = self._cli(host, *args, *reason)
                 self.assertEqual(result.returncode, 0, payload)
                 self.assertEqual(store.get("stranded").state, LeaseState.REJECTED)

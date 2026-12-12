@@ -8,7 +8,7 @@ Commands:
   lightweight-review [--json]
                              Single bounded utility review (not a council vote)
   session list|probe|resume  Exact persistent session registry helpers
-  worker prepare|audit|export|refresh
+  worker prepare|abandon-prepared|audit|export|refresh
                              Single external writer lease lifecycle (host-owned)
   implement full-run-prepare|full-run-launch|full-run-monitor|full-run-await|full-run-reconcile|full-run-logs|full-run-stop
                              Trusted persistent external full-run supervisor
@@ -1980,6 +1980,16 @@ def cmd_worker(args: argparse.Namespace) -> int:
             print(f"worker prepare: {lease.lease_id} ACTIVE")
             return 0
 
+        if action == "abandon-prepared":
+            lease = store.abandon_prepared(
+                args.lease_id, session_id=args.session_id, expected_revision=args.expected_revision,
+                reason=redact_text(args.reason, exact_values=collect_secret_env_values()).text,
+            )
+            if args.json:
+                return _emit_json({"ok": True, "lease": lease.to_dict(), "mutated_repo": False}, exit_code=0)
+            print(f"worker abandon-prepared: {lease.lease_id} REJECTED")
+            return 0
+
         if action == "audit":
             lease = store.get(args.lease_id)
             # Capture once so the same exact grant set protects the live audit,
@@ -2074,6 +2084,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
                     exact_secret_values=exact_secret_values,
                 )
             print(f"worker audit: {'OK' if result.ok else 'FAILED'}")
+            print(f"Process check: {result.process_check}")
             if result.reasons:
                 # Never send free-form worker/Git material to a terminal logging
                 # sink. The JSON mode above applies the exact-value redactor and
@@ -3566,6 +3577,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="Host-owned qualification registry id under store-owned snapshot path",
     )
     w_prepare.set_defaults(func=cmd_worker)
+
+    w_abandon = worker_sub.add_parser(
+        "abandon-prepared", help="Retire a host reservation after verifying the prepare process exited"
+    )
+    _add_common_flags(w_abandon)
+    w_abandon.add_argument("--lease-id", required=True)
+    w_abandon.add_argument("--session-id", required=True)
+    w_abandon.add_argument("--expected-revision", required=True, type=int)
+    w_abandon.add_argument("--reason", required=True)
+    w_abandon.set_defaults(func=cmd_worker)
 
     w_audit = worker_sub.add_parser("audit", help="Post-turn audit of worker checkout")
     _add_common_flags(w_audit)

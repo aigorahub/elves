@@ -159,6 +159,8 @@ Codex uses the `$elves` or natural-language forms above, not invented top-level 
 `/grok`, `/devin`, or `/omp` commands. Explicit invocation authorizes the provider call and any associated
 provider usage, but not merge, protected-ref, secret, or approval-bypass authority.
 
+The host verifies detached writer inactivity. See [prepared lease recovery](references/cobbler-setup-recipes.md#recipe-advanced-untrusted-grok-writer-lease).
+
 ## Workflow pointers (SKILL.md owns every contract)
 
 See [host receipt commands](references/landing-authority.md) for independent

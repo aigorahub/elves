@@ -1105,6 +1105,7 @@ class AuditResult:
     symlink_escapes: list[str] = field(default_factory=list)
     out_of_scope_paths: list[str] = field(default_factory=list)
     forbidden_actions_seen: list[str] = field(default_factory=list)
+    process_check: str = "unavailable"
     process_leaks: list[str] = field(default_factory=list)
     patch_paths: list[str] = field(default_factory=list)
     audited_git_surfaces: dict[str, Any] = field(default_factory=dict)
@@ -1132,6 +1133,7 @@ class AuditResult:
             "symlink_escapes": list(self.symlink_escapes),
             "out_of_scope_paths": list(self.out_of_scope_paths),
             "forbidden_actions_seen": list(self.forbidden_actions_seen),
+            "process_check": self.process_check,
             "process_leaks": list(self.process_leaks),
             "patch_paths": list(self.patch_paths),
             "audited_git_surfaces": dict(self.audited_git_surfaces),
@@ -2926,10 +2928,15 @@ def audit_lease_turn(
             "forbidden actions observed: " + "; ".join(result.forbidden_actions_seen[:10])
         )
 
-    # Process leak: any observed pid/command not in baseline
-    baseline = set(process_baseline or [])
-    observed = list(process_observed or [])
-    leaks = [item for item in observed if item not in baseline]
+    # The host-import CLI does not supervise the worker process domain.
+    # A missing sample cannot establish an empty process set.
+    leaks = []
+    if process_baseline is None or process_observed is None:
+        result.warnings.append("Process check unavailable without both host process samples")
+    else:
+        baseline = set(process_baseline)
+        leaks = [item for item in process_observed if item not in baseline]
+        result.process_check = "leaked" if leaks else "checked"
     result.process_leaks = [
         "process:sha256=" + hashlib.sha256(item.encode("utf-8")).hexdigest()
         for item in leaks

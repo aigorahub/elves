@@ -1964,6 +1964,7 @@ class AuditAndPatchTests(unittest.TestCase):
             )
             self.assertFalse(audit.ok)
             self.assertTrue(any("forbidden" in r for r in audit.reasons))
+            self.assertEqual(audit.process_check, "leaked")
             self.assertTrue(any("process leak" in r for r in audit.reasons))
 
     def test_dirty_index_fails(self) -> None:

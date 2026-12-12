@@ -104,6 +104,21 @@ review uses an external high model.
 - Never use headless `--worktree --resume` as isolation on Grok Build `0.2.93`
 - Sandbox: prefer `devbox` for detached commit handoff; `workspace` is not assumed commit-capable
 
+If the host exits after `prepare` publishes a `prepared` lease, check that
+the host never started a writer. From the original host checkout run
+`python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" worker abandon-prepared --lease-id ID --session-id SESSION --expected-revision REV --reason "host evidence"`.
+Use the exact session and revision from the reservation. The command records
+a rejection only after the prepare PID is absent on that host and the registered
+worker remains clean at base. An active lease, a reused PID or missing owner
+evidence blocks recovery. Older records remain readable. The host must
+reconcile older reservations without process evidence separately. Use a fresh
+lease ID after rejection.
+
+The detached writer runs outside the lease CLI. Its audit reports
+`process_check` as `unavailable` without both host process samples. The host
+must check for remaining processes separately. The library compares supplied
+samples and rejects new processes.
+
 ## Recipe: Sakana / codex-fugu only (experimental)
 
 - planning/review: `codex-fugu` or `codex-fugu-planning`

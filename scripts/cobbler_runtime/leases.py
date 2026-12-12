@@ -359,6 +359,8 @@ class WriterLease:
     worker_tip: str | None = None
     integrated_tip: str | None = None
     exported_patch_dir: str | None = None
+    preparer_pid: int | None = None
+    preparer_host: str | None = None
     # Negative fixture: workspace sandbox cannot be assumed commit-capable.
     workspace_sandbox_commit_capable: bool = False
 
@@ -399,6 +401,7 @@ class WriterLease:
             "rejection_reason",
             "worker_tip",
             "integrated_tip",
+            "preparer_host",
             "exported_patch_dir",
         )
         for field_name in optional_strings:
@@ -437,6 +440,9 @@ class WriterLease:
             or revision_raw < 0
         ):
             raise TypeError("revision must be a non-negative integer")
+        preparer_pid = data.get("preparer_pid")
+        if preparer_pid is not None and (type(preparer_pid) is not int or preparer_pid <= 0):
+            raise TypeError("preparer_pid must be a positive pid")
         state_raw = data.get("state", LeaseState.PREPARED.value)
         if not isinstance(state_raw, str) or not state_raw:
             raise TypeError("state must be a non-empty string")
@@ -478,6 +484,8 @@ class WriterLease:
             rejection_reason=data.get("rejection_reason"),
             worker_tip=data.get("worker_tip"),
             integrated_tip=data.get("integrated_tip"),
+            preparer_pid=preparer_pid,
+            preparer_host=data.get("preparer_host"),
             exported_patch_dir=data.get("exported_patch_dir"),
             workspace_sandbox_commit_capable=bool(
                 data.get("workspace_sandbox_commit_capable", False)
@@ -1329,6 +1337,8 @@ class LeaseStore:
                 allowed_paths=paths,
                 detached_commits_permitted=detached_commits_permitted and workspace_capable,
                 require_detached=require_detached,
+                preparer_pid=os.getpid(),
+                preparer_host=hashlib.sha256(os.fsencode(os.uname().nodename)).hexdigest(),
                 state=LeaseState.PREPARED,
                 pre_status=pre["status_porcelain"],
                 pre_refs_digest=digest,
@@ -1368,6 +1378,36 @@ class LeaseStore:
                 repo_root=self.repo_root,
             )
             return lease
+
+    def abandon_prepared(
+        self, lease_id: str, *, session_id: str, expected_revision: int, reason: str
+    ) -> WriterLease:
+        """The preparing host can retire a reservation before it grants write access."""
+        lease = self.get(lease_id)
+        if (lease.state != LeaseState.PREPARED or lease.revision != expected_revision
+                or lease.session_id != session_id or Path(lease.host_checkout) != self.repo_root
+                or not reason.strip()):
+            raise ValidationIssue("lease_abandon_mismatch", "Expected the exact prepared lease and host decision")
+        if (lease.preparer_pid is None
+                or lease.preparer_host != hashlib.sha256(os.fsencode(os.uname().nodename)).hexdigest()):
+            raise ValidationIssue("lease_preparer_unknown", "Cannot verify the original prepare process on this host")
+        # Only ESRCH proves absence. A recycled PID or a permission error
+        # cannot release a writer or authorize a competing activation.
+        try:
+            os.kill(lease.preparer_pid, 0)
+        except ProcessLookupError:
+            pass
+        except (OSError, OverflowError) as exc:
+            raise ValidationIssue("lease_preparer_unknown", "Cannot verify prepare process exit") from exc
+        else:
+            raise ValidationIssue("lease_preparer_live", "The prepare PID is still in use")
+        preflight_worker_checkout(
+            worker_checkout=Path(lease.worker_checkout), base_head=lease.base_head,
+            require_detached=lease.require_detached, registration_cwd=self.repo_root,
+        )
+        lease.state = transition_lease_state(lease.state, LeaseState.REJECTED)
+        lease.rejection_reason = "Host confirmed prepare PID absent before activation. " + redact_text(reason).text
+        return self.save(lease, expected_revision=expected_revision)
 
     def activate(self, lease_id: str) -> WriterLease:
         lease = self.get(lease_id)
