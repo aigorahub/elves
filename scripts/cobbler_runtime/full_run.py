@@ -4464,6 +4464,14 @@ def _running_report(state: FullRunState, *, final_head: str) -> dict[str, Any]:
     }
 
 
+def _checkpoint_proof_matches(state, bindings):
+    return all(
+        (key in bindings and bindings[key] == state.checkpoint_approvals.get(key, state.carried_checkpoints.get(key)))
+        or (key not in bindings and key in state.carried_checkpoints)
+        for key in state.planned_high_risk_checkpoints
+    )
+
+
 def _checkpoint_binding(state, event):
     return _identity_digest({"session": state.session_id, "branch": state.branch,
                              "start": state.start_head, "packet": state.packet_sha256,
@@ -4496,14 +4504,17 @@ def _archive_and_reset_resume_attempt(
     archive = root / "attempts" / f"attempt-{state.attempt:04d}"
     names = ("events.jsonl", "report.json", "exit_record.json", "supervisor.fingerprint.json", "supervised.json",
              "worker.fingerprint.json", "worker.pid", "worker.pgid", "transcript.log", STOP_REQUEST_NAME)
+    names += tuple(_pending_journals(root, state))
     conflict = ValidationIssue("full_run_attempt_archive_exists", f"Conflicting attempt archive: {archive}")
     if state.driver_ack_verifier and not hmac.compare_digest(
             driver_ack_verifier(state) or "", state.driver_ack_verifier):
         raise ValidationIssue("full_run_ack_authority_required", "Restore the original driver key")
     # Validate before the first move. A stopped writer can leave only the
     # last record incomplete. Preserve all original bytes in the archive.
+    bindings = {}
     events, errors = _read_events(
-        _resume_file(repo_root, state, "events.jsonl"), expected_session_id=state.session_id,
+        checkpoint_bindings=bindings, credential_grant_state=state,
+        events_path=_resume_file(repo_root, state, "events.jsonl"), expected_session_id=state.session_id,
         expected_branch=state.branch, repo_root=repo_root, allow_partial_final=True,
         expected_high_risk_checkpoints=state.planned_high_risk_checkpoints)
     if errors:
@@ -4546,7 +4557,7 @@ def _archive_and_reset_resume_attempt(
         if event["type"] == "high_risk_checkpoint":
             key = event["checkpoint_id"]
             binding = _checkpoint_binding(state, event)
-            if binding == state.checkpoint_approvals.get(key, proof.get(key)):
+            if key in bindings and bindings[key] == state.checkpoint_approvals.get(key, proof.get(key)):
                 proof[key] = binding
             else:
                 proof.pop(key, None)
@@ -5425,8 +5436,27 @@ def _settle_recorded_supervisor_exit(
         time.sleep(0.01)
 
 
+def _pending_journals(root, state):
+    # A crash can leave the newest observed identities only in the staged file.
+    entries = {p.name for p in root.iterdir()}
+    if state.resume_archive:
+        entries.update(state.resume_archive["files"])
+    return sorted(n for n in entries if re.fullmatch(r"[.]supervised[.][0-9]+[.][0-9]+", n))
+
+
 def _recorded_survivors(repo_root, state):
-    path = full_run_root(repo_root, state.session_id) / "supervised.json"
+    root = full_run_root(repo_root, state.session_id)
+    live = set()
+    for name in ["supervised.json", *_pending_journals(root, state)]:
+        path = _resume_file(repo_root, state, name)
+        try:
+            live.update(_journal_survivors(repo_root, state, path))
+        except (StorageError, ValueError, AttributeError, OSError) as exc:
+            raise ValidationIssue("full_run_supervision_unverified", "Incomplete descendant journal") from exc
+    return live
+
+
+def _journal_survivors(repo_root, state, path):
     if not repo_regular_file_exists(repo_root, path):
         return set()
     data = read_json(path, repo_root=repo_root)
@@ -5550,6 +5580,7 @@ def _read_events(
     errors: list[str] = []
     seen_terminal = False
     seen_high_risk_checkpoints: set[str] = set()
+    scope_digest = None
     try:
         raw = _read_bounded_regular_bytes(
             events_path,
@@ -5658,11 +5689,17 @@ def _read_events(
             continue
         if event.get("type") in TERMINAL_EVENT_TYPES:
             seen_terminal = True
+        if event.get("type") == "material_scope_or_assumption_change" and checkpoint_bindings is not None:
+            scope_digest = _identity_digest({"previous": scope_digest, "change": event})
+            checkpoint_bindings.clear()
         if event.get("type") == "high_risk_checkpoint":
             seen_high_risk_checkpoints.add(str(event.get("checkpoint_id")))
             # Bind the original event before omitting text from the public view.
             if checkpoint_bindings is not None and credential_grant_state is not None:
-                checkpoint_bindings[event["checkpoint_id"]] = _checkpoint_binding(credential_grant_state, event)
+                binding = _checkpoint_binding(credential_grant_state, event)
+                checkpoint_bindings[event["checkpoint_id"]] = (
+                    _identity_digest({"scope": scope_digest, "proof": binding}) if scope_digest else binding
+                )
         rows.append(
             {
                 key: value
@@ -7131,8 +7168,9 @@ def reconstruct_missing_report(
     report["acceptance"] = acceptance_rows
     report["provenance"] = "host_reconstructed"
     report["merge_authority"] = False
+    bindings = {}
     review_events, errors = _read_events(
-        root / "events.jsonl", expected_session_id=session_id, expected_branch=state.branch,
+        root / "events.jsonl", checkpoint_bindings=bindings, expected_session_id=session_id, expected_branch=state.branch,
         expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
         exact_secret_values=exact_secret_values, credential_grant_state=state,
         shared_oauth_safe_projection=state.grok_auth_strategy == "oauth_shared_file",
@@ -7145,7 +7183,8 @@ def reconstruct_missing_report(
            for e in review_events):
         return _reconstruction_refusal(session_id, "worker_handoff_requires_review")
     emitted = set(state.carried_checkpoints) | {e.get("checkpoint_id") for e in review_events if e["type"] == "high_risk_checkpoint"}
-    if state.pending_high_risk_checkpoint or set(state.planned_high_risk_checkpoints) - emitted:
+    if (state.pending_high_risk_checkpoint or set(state.planned_high_risk_checkpoints) - emitted
+            or not _checkpoint_proof_matches(state, bindings)):
         return _reconstruction_refusal(session_id, "checkpoints_not_satisfied")
     binding_errors = _validate_git_bound_evidence(state, report, review_events, tip)
     if binding_errors:
@@ -7338,8 +7377,10 @@ def reconcile_full_run_with_git(
     # state until this Git check succeeds. Bind that exit to the loaded attempt.
     observed_clean = bool(_observed_exit and _observed_exit.get("exit_code") == 0
                           and not _validate_exit_record(_observed_exit, state))
+    bindings = {}
     events, event_errors = _read_events(
         full_run_root(repo_root, session_id) / "events.jsonl", partial_tail=partial_tail,
+        checkpoint_bindings=bindings,
         expected_session_id=session_id,
         expected_branch=state.branch,
         expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
@@ -7364,6 +7405,7 @@ def reconcile_full_run_with_git(
     ) - set(state.acknowledged_high_risk_checkpoints)
     if (
         missing_high_risk_checkpoints
+        or not _checkpoint_proof_matches(state, bindings)
         or unacknowledged_high_risk_checkpoints
         or state.pending_high_risk_checkpoint is not None
     ):

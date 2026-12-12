@@ -369,6 +369,8 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
     if not identity_retired:
         try:
             supervised_pids = _supervised_alive(state)
+            if not alive:
+                supervised_pids.update(_recorded_survivors(repo_root, state))
         except ValidationIssue as issue:
             exit_record_errors = [issue.message]
         else:
@@ -397,7 +399,7 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
             )
             if not pid_still_alive and not group_alive:
                 try:
-                    supervised_pids = _supervised_alive(state)
+                    supervised_pids = _supervised_alive(state) | _recorded_survivors(repo_root, state)
                 except ValidationIssue as issue:
                     exit_record_errors.append(issue.message)
                     supervision_scan_ok = False
@@ -582,13 +584,14 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
             "last_batch_unsure_about_count": last_batch_unsure_about_count,
         }
 
-    if observed_material_change:
-        for key in state.carried_checkpoints:
-            if key in state.acknowledged_high_risk_checkpoints:
-                state.acknowledged_high_risk_checkpoints.remove(key)
+    if observed_material_change and not events_reused:
+        # Only decisions for events after the latest change can survive a reread.
         state.carried_checkpoints.clear()
-        state.checkpoint_approvals.clear()
-        state.acknowledged_high_risk_checkpoints.clear()
+        state.checkpoint_approvals = {
+            key: digest for key, digest in state.checkpoint_approvals.items()
+            if checkpoint_bindings.get(key) == digest
+        }
+        state.acknowledged_high_risk_checkpoints = sorted(state.checkpoint_approvals)
     for key, digest in checkpoint_bindings.items():
         existing = state.checkpoint_approvals.get(key, state.carried_checkpoints.get(key))
         if existing is not None and existing != digest:
@@ -957,7 +960,10 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
     # Terminal states are monotonic across repeated monitor calls. A completed
     # run may still be demoted to failed by newly detected safety corruption,
     # but stopped/failed/blocked never regress to an active state.
-    if initial_status in {"stopped", "failed", "blocked"}:
+    if initial_status in {"stopped", "failed", "blocked"} and not (
+        initial_status == "failed" and initial_blocker == MISSING_SUPERVISOR_EXIT
+        and state.status in {"failed", "blocked"} and state.blocker != initial_blocker
+    ):
         state.status = initial_status
         state.next_action = initial_next_action
         state.blocker = initial_blocker
