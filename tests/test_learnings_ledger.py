@@ -450,6 +450,54 @@ class LedgerRecoveryTests(unittest.TestCase):
             self.assertEqual([row["id"] for row in rows], ["L3", "L4"])
             self.assertEqual(ll.rollback_last(path)["id"], "L4")
 
+    def test_no_phantom_before_install_and_no_duplicate_after_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), SAMPLE)
+            edits = [{"action": "create", "category": "Known Traps", "text": "one", "evidence": "a"}]
+            replace = os.replace
+
+            def stop_before_text(src, dst):
+                if Path(dst) == path:
+                    raise InterruptedError
+                replace(src, dst)
+
+            with mock.patch.object(os, "replace", stop_before_text), self.assertRaises(InterruptedError):
+                ll.apply_edits(path, edits)
+            self.assertEqual(path.read_text(), SAMPLE)
+            self.assertFalse(ll.history_path(path).exists())
+            self.interrupt_after_replace(ll.history_path(path), lambda: ll.apply_edits(path, edits))
+            self.assertTrue(ll.validate_file(path)["recovery_pending"])
+            saved = ll.history_path(path).read_bytes()
+            self.assertEqual(ll.apply_edits(path, edits)["ids"], ["L3"])
+            self.assertEqual(ll.history_path(path).read_bytes(), saved)
+            self.assertFalse(ll.validate_file(path)["recovery_pending"])
+
+    def test_changed_document_keeps_pending_proof_for_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), SAMPLE)
+            edits = [{"action": "retire", "id": "L1", "reason": "old"}]
+            self.interrupt_after_replace(path, lambda: ll.apply_edits(path, edits))
+            installed = path.read_bytes()
+            path.write_bytes(installed + b"new data\n")
+            with self.assertRaises(ll.LedgerError) as error:
+                ll.regenerate_digest_file(path)
+            self.assertEqual(error.exception.code, "learnings_recovery_conflict")
+            self.assertFalse(ll.history_path(path).exists())
+            self.assertEqual(path.read_bytes(), installed + b"new data\n")
+            path.write_bytes(installed)
+            self.assertEqual(ll.rollback_last(path)["id"], "L1")
+            self.assertEqual(ll.validate_file(path)["history_records"], 2)
+
+    def test_legacy_single_line_history_can_still_restore_an_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Rules\n- [L1] new\n")
+            row = {"schema": 1, "action": "update", "record_id": "h1", "id": "L1",
+                   "before": {"line": "- [L1] old", "section": "Rules", "line_index": 1},
+                   "after": {"line": "- [L1] new", "section": "Rules"}}
+            ll.history_path(path).write_text(json.dumps(row) + "\n")
+            self.assertEqual(ll.rollback_last(path)["rolled_back"], "h1")
+            self.assertEqual(path.read_bytes(), b"## Rules\n- [L1] old\n")
+
     def test_retry_interrupted_inverse_keeps_the_earlier_edit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = _write(Path(tmp), SAMPLE)

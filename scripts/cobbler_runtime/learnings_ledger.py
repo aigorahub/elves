@@ -25,10 +25,12 @@ from __future__ import annotations
 
 import datetime as _dt
 import fcntl
+import hashlib
 import itertools
 import json
 import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -69,6 +71,7 @@ class LedgerError(RuntimeError):
 class Entry:
     entry_id: int
     line_index: int
+    end_index: int
     text: str
     section: str
     retired: bool
@@ -102,9 +105,9 @@ def _digest_span(lines: list[str]) -> tuple[int, int] | None:
     begins: list[int] = []
     ends: list[int] = []
     for index, line in enumerate(lines):
-        if line == DIGEST_BEGIN:
+        if line.rstrip("\r\n") == DIGEST_BEGIN:
             begins.append(index)
-        elif line == DIGEST_END:
+        elif line.rstrip("\r\n") == DIGEST_END:
             ends.append(index)
     if not begins and not ends:
         return None
@@ -120,18 +123,50 @@ def _digest_interior(index: int, span: tuple[int, int] | None) -> bool:
     return span is not None and span[0] < index < span[1]
 
 
+def _lines(text: str) -> list[str]:
+    # Keep each original terminator, including mixed CRLF/LF and unterminated EOF.
+    return re.findall(r"[^\r\n]*(?:\r\n?|\n)|[^\r\n]+$", text)
+
+
+def _ending(line: str) -> str:
+    return line[len(line.rstrip("\r\n")):]
+
+
+def _newline(lines: list[str]) -> str:
+    return next((end for line in lines if (end := _ending(line))), "\n")
+
+
+def _entry_end(lines: list[str], start: int) -> int:
+    # Blank lines belong to a bullet only between its indented paragraphs.
+    end = start + 1
+    for index in range(end, len(lines)):
+        line = lines[index]
+        if not line.strip():
+            continue
+        if not line.startswith((" ", "\t")):
+            break
+        end = index + 1
+    return end
+
+
+def _entry_text(value: str, newline: str) -> str:
+    # A pasted heading or bullet must stay within the edited learning.
+    first, *rest = re.split(r"\r\n?|\n", value)
+    return newline.join([first, *(line if not line or line[0] in " \t" else "  " + line
+                                   for line in rest)])
+
+
 def parse_text(text: str) -> ParsedDoc:
-    lines = text.split("\n")
-    trailing_newline = text.endswith("\n")
-    if trailing_newline:
-        lines = lines[:-1]
+    lines = _lines(text)
+    trailing_newline = text.endswith(("\n", "\r"))
     entries: dict[int, Entry] = {}
     sections: list[str] = []
     current_section = ""
     freehand = 0
     span = _digest_span(lines)
-    for index, line in enumerate(lines):
-        if line == DIGEST_BEGIN or line == DIGEST_END:
+    for index, raw in enumerate(lines):
+        line = raw.rstrip("\r\n")
+        if line in (DIGEST_BEGIN, DIGEST_END):
             continue
         if _digest_interior(index, span):
             # Digest lines mirror real entries; they are generated output,
@@ -151,10 +186,12 @@ def parse_text(text: str) -> ParsedDoc:
                     f"duplicate learning id L{entry_id} at lines "
                     f"{entries[entry_id].line_index + 1} and {index + 1}",
                 )
+            end = _entry_end(lines, index)
             entries[entry_id] = Entry(
                 entry_id=entry_id,
                 line_index=index,
-                text=match.group(2),
+                end_index=end,
+                text=(raw[match.start(2):] + "".join(lines[index + 1:end])).rstrip("\r\n"),
                 section=current_section,
                 retired=current_section == RETIRED_HEADING,
             )
@@ -172,7 +209,7 @@ def parse_text(text: str) -> ParsedDoc:
 
 def _read_doc(path: Path) -> tuple[str, ParsedDoc]:
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_bytes().decode("utf-8")
     except OSError as exc:
         raise LedgerError("learnings_unreadable", f"cannot read {path}: {exc}") from exc
     return text, parse_text(text)
@@ -189,6 +226,7 @@ def validate_file(path: Path) -> dict[str, Any]:
         "sections": doc.sections,
         "legacy_mode": not doc.entries,
         "history_path": str(history_path(path)),
+        "recovery_pending": _pending_path(path).exists(),
         "history_records": _history_record_count(path),
     }
 
@@ -227,7 +265,7 @@ def _section_at(lines: list[str], index: int) -> str:
     for position, line in enumerate(lines):
         if position >= index:
             break
-        if line == DIGEST_BEGIN or line == DIGEST_END:
+        if line.rstrip("\r\n") in (DIGEST_BEGIN, DIGEST_END):
             continue
         if _digest_interior(position, span):
             continue
@@ -283,17 +321,70 @@ def _history_capacity_check(path: Path, rows_needed: int) -> None:
         )
 
 
-def _append_history_rows(path: Path, records: list[dict[str, Any]]) -> None:
-    """All-or-nothing append of every row under one lock."""
+def _pending_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.pending.json")
 
-    hist = history_path(path)
-    body = "".join(json.dumps(record, sort_keys=True) + "\n" for record in records)
-    with open(hist, "a", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            handle.write(body)
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+def _hash(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _history_text(path: Path) -> str:
+    try:
+        return history_path(path).read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        return ""
+
+
+def _with_rows(history: str, records: list[dict[str, Any]]) -> str:
+    if history and not history.endswith("\n"):
+        history += "\n"
+    return history + "".join(json.dumps(row, sort_keys=True) + "\n" for row in records)
+
+
+def _append_history_rows(path: Path, records: list[dict[str, Any]]) -> None:
+    # Replace the bounded file under the document lock so an interrupted
+    # multi-edit append cannot leave a partial row or half a batch.
+    _atomic_write(history_path(path), _with_rows(_history_text(path), records))
+
+
+def _commit(path: Path, before: str, after: str, rows: list[dict[str, Any]],
+            request: str, result: dict[str, Any]) -> dict[str, Any]:
+    history = _history_text(path)
+    pending = _pending_path(path)
+    intent = {
+        "before": _hash(before), "after": _hash(after),
+        "history": _hash(history), "appended": _hash(_with_rows(history, rows)),
+        "rows": rows, "request": request, "result": result,
+    }
+    _atomic_write(pending, json.dumps(intent, sort_keys=True))
+    _atomic_write(path, after)
+    _append_history_rows(path, rows)
+    pending.unlink()
+    return result
+
+
+def _recover(path: Path, request: str | None = None) -> dict[str, Any] | None:
+    """Under the document lock, finish exactly the rows for the installed bytes."""
+    pending = _pending_path(path)
+    if not pending.exists():
+        return None
+    intent = json.loads(pending.read_bytes())
+    current = hashlib.sha256(path.read_bytes()).hexdigest()
+    history = _history_text(path)
+    state = (current, _hash(history))
+    if state == (intent["before"], intent["history"]):
+        # No replacement took effect. A retry can start from the original bytes.
+        pending.unlink()
+        return None
+    if (state == (intent["after"], intent["history"])
+            and _hash(_with_rows(history, intent["rows"])) == intent["appended"]):
+        _append_history_rows(path, intent["rows"])
+    elif state != (intent["after"], intent["appended"]):
+        raise LedgerError("learnings_recovery_conflict",
+                          f"Text or history changed. Preserve {pending} for reconciliation.")
+    pending.unlink()
+    return intent["result"] if request == intent["request"] else None
 
 
 def _render_created_line(
@@ -309,15 +400,16 @@ def _render_created_line(
 def _ensure_section_heading(lines: list[str], section: str) -> list[str]:
     """Append ``## section`` at EOF when missing (never reorders existing content)."""
 
-    for line in lines:
-        heading = HEADING_RE.match(line)
-        if heading and heading.group(1) == section:
-            return lines
+    span = _digest_span(lines)
+    for index, line in enumerate(lines):
+        if not _digest_interior(index, span) and (heading := HEADING_RE.match(line)):
+            if heading.group(1) == section:
+                return lines
     result = list(lines)
+    newline = _newline(lines)
     if result and result[-1].strip():
-        result.append("")
-    result.append(f"## {section}")
-    result.append("")
+        result.append(newline)
+    result.extend([f"## {section}" + newline, newline])
     return result
 
 
@@ -338,7 +430,7 @@ def _section_insert_index(doc: ParsedDoc, section: str) -> int:
     last_content = None
     boundary = len(doc.lines)
     for index, line in enumerate(doc.lines):
-        if line == DIGEST_BEGIN or line == DIGEST_END:
+        if line.rstrip("\r\n") in (DIGEST_BEGIN, DIGEST_END):
             if in_section:
                 last_content = index
             continue
@@ -370,16 +462,29 @@ def _section_insert_index(doc: ParsedDoc, section: str) -> int:
 
 
 def _serialize(lines: list[str], trailing_newline: bool) -> str:
-    text = "\n".join(lines)
-    if trailing_newline:
-        text += "\n"
-    return text
+    if not lines:
+        return ""
+    newline = _newline(lines)
+    last = lines[-1]
+    if not trailing_newline:
+        last = last.rstrip("\r\n")
+    elif not _ending(last):
+        last += newline
+    return "".join(line if _ending(line) else line + newline for line in lines[:-1]) + last
 
 
 def _atomic_write(path: Path, text: str) -> None:
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        tmp = Path(handle.name)
+        try:
+            if path.exists():
+                os.fchmod(handle.fileno(), path.stat().st_mode & 0o777)
+            handle.write(text.encode("utf-8"))
+            handle.flush()
+            os.fsync(handle.fileno())
+            os.replace(tmp, path)
+        finally:
+            tmp.unlink(missing_ok=True)
 
 
 def _regenerate_digest(lines: list[str]) -> list[str]:
@@ -393,7 +498,7 @@ def _regenerate_digest(lines: list[str]) -> list[str]:
     active = [e for e in sorted(doc.entries.values(), key=lambda e: e.entry_id) if not e.retired]
     digest_lines = []
     for entry in active[:DIGEST_MAX_ENTRIES]:
-        body = f"- [L{entry.entry_id}] {entry.text}"
+        body = f"- [L{entry.entry_id}] " + " ".join(entry.text.splitlines())
         if len(body) > DIGEST_MAX_LINE_CHARS:
             body = body[: DIGEST_MAX_LINE_CHARS - 1] + "…"
         digest_lines.append(body)
@@ -407,11 +512,11 @@ def _regenerate_digest(lines: list[str]) -> list[str]:
 def ensure_digest_block(lines: list[str]) -> list[str]:
     """Insert an empty digest section after the first `---` if none exists."""
 
-    if DIGEST_BEGIN in lines:
+    if _digest_span(lines) is not None:
         return lines
     try:
-        anchor = lines.index("---") + 1
-    except ValueError:
+        anchor = next(i for i, line in enumerate(lines) if line.rstrip("\r\n") == "---") + 1
+    except StopIteration:
         # aigorahub/elves#249: no separator — place the digest right after the
         # title/intro block (before the first `##` section) instead of at EOF.
         anchor = next(
@@ -480,9 +585,13 @@ def apply_edits(
         raise LedgerError("learnings_edit_invalid", "no edits supplied")
     lock = _lock_path(path)
     lock.parent.mkdir(parents=True, exist_ok=True)
-    with open(lock, "w", encoding="utf-8") as lock_handle:
+    with open(lock, "a", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:
+            request = _hash(json.dumps(["apply", run_id, _rollback_of, edits], sort_keys=True))
+            recovered = _recover(path, request)
+            if recovered is not None:
+                return recovered
             original_text, doc = _read_doc(path)
             if not doc.entries and not _rollback_of:
                 has_managed_target = any(e.get("action") != "create" for e in edits)
@@ -496,6 +605,8 @@ def apply_edits(
             lines = list(doc.lines)
             for edit in edits:
                 doc = parse_text(_serialize(lines, doc.trailing_newline))
+                lines = list(doc.lines)
+                newline = _newline(lines)
                 _validate_edit(edit, doc)
                 action = edit["action"]
                 if action == "create":
@@ -516,7 +627,8 @@ def apply_edits(
                         str(edit.get("expect", "")).strip() or None,
                     )
                     insert_at = _section_insert_index(doc, section)
-                    lines.insert(insert_at, line)
+                    line = _entry_text(line, newline)
+                    lines[insert_at:insert_at] = _lines(line + newline)
                     applied.append(
                         {
                             "action": "create",
@@ -525,51 +637,40 @@ def apply_edits(
                             "after": {"line": line, "section": section},
                         }
                     )
-                elif action == "update":
-                    entry = doc.entries[int(str(edit["id"])[1:])]
-                    before_line = lines[entry.line_index]
-                    before_body = _body_index(lines, entry.line_index)
-                    new_line = f"- [L{entry.entry_id}] {str(edit['text']).strip()}"
-                    lines[entry.line_index] = new_line
-                    applied.append(
-                        {
-                            "action": "update",
-                            "id": f"L{entry.entry_id}",
-                            "before": {
-                                "line": before_line,
-                                "section": entry.section,
-                                "line_index": before_body,
-                            },
-                            "after": {"line": new_line, "section": entry.section},
-                        }
-                    )
-                else:  # retire
-                    entry = doc.entries[int(str(edit["id"])[1:])]
-                    before_line = lines[entry.line_index]
-                    before_body = _body_index(lines, entry.line_index)
-                    retired_line = (
-                        f"- [L{entry.entry_id}] {entry.text} -> retired because "
-                        f"{str(edit['reason']).strip()}"
-                    )
-                    del lines[entry.line_index]
-                    # Hand-rolled files may omit the template's Retired section;
-                    # create it at EOF rather than refuse (mirrors digest ensure).
+                    continue
+
+                entry = doc.entries[int(str(edit["id"])[1:])]
+                start, end = entry.line_index, entry.end_index
+                original = "".join(lines[start:end])
+                before = {
+                    "line": original.rstrip("\r\n"),
+                    "ending": _ending(original),
+                    "section": entry.section,
+                    "line_index": _body_index(lines, start),
+                }
+                after = {"section": entry.section}
+                del lines[start:end]
+                if action == "update":
+                    replacement = f"- [L{entry.entry_id}] {str(edit['text']).strip()}"
+                    after["line"] = _entry_text(replacement, _ending(doc.lines[start]) or newline)
+                    lines[start:start] = _lines(after["line"] + before["ending"])
+                else:
+                    reason = _entry_text(str(edit["reason"]).strip(), newline)
+                    after["line"] = before["line"] + " -> retired because " + reason
+                    after["section"] = RETIRED_HEADING
+                    length = len(lines)
                     lines = _ensure_section_heading(lines, RETIRED_HEADING)
-                    doc_after_delete = parse_text(_serialize(lines, doc.trailing_newline))
-                    insert_at = _section_insert_index(doc_after_delete, RETIRED_HEADING)
-                    lines.insert(insert_at, retired_line)
-                    applied.append(
-                        {
-                            "action": "retire",
-                            "id": f"L{entry.entry_id}",
-                            "before": {
-                                "line": before_line,
-                                "section": entry.section,
-                                "line_index": before_body,
-                            },
-                            "after": {"line": retired_line, "section": RETIRED_HEADING},
-                        }
-                    )
+                    if len(lines) != length:
+                        after["added_section"] = lines[length:]
+                    destination = parse_text(_serialize(lines, True))
+                    insert_at = _section_insert_index(destination, RETIRED_HEADING)
+                    lines[insert_at:insert_at] = _lines(after["line"] + (before["ending"] or newline))
+                applied.append({
+                    "action": action,
+                    "id": f"L{entry.entry_id}",
+                    "before": before,
+                    "after": after,
+                })
             lines = _regenerate_digest(lines)
             new_text = _serialize(lines, doc.trailing_newline)
             _history_capacity_check(path, len(applied))
@@ -590,39 +691,36 @@ def apply_edits(
                         **item,
                     }
                 )
-            _atomic_write(path, new_text)
-            _append_history_rows(path, rows)
-            return {
+            return _commit(path, original_text, new_text, rows, request, {
                 "applied": len(applied),
                 "ids": [item["id"] for item in applied],
-                "original_bytes": len(original_text),
-                "new_bytes": len(new_text),
-            }
+                "original_bytes": len(original_text.encode("utf-8")),
+                "new_bytes": len(new_text.encode("utf-8")),
+            })
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
-def _remove_exact_line(lines: list[str], line: str, code: str) -> None:
-    """Remove the first verbatim occurrence OUTSIDE the digest block."""
+def _remove_entry(doc: ParsedDoc, lines: list[str], target: dict[str, Any]) -> int:
+    after = target["after"]
+    entry = doc.entries.get(int(target["id"][1:]))
+    if entry and entry.section == after["section"]:
+        current = "".join(lines[entry.line_index:entry.end_index]).rstrip("\r\n")
+        if current == after["line"]:
+            del lines[entry.line_index:entry.end_index]
+            # Remove only the unchanged empty heading and blanks added by retire.
+            added = after.get("added_section")
+            if added and entry.line_index == len(lines) and lines[-len(added):] == added:
+                generated = [line.rstrip("\r\n") for line in added]
+                if generated in ([f"## {RETIRED_HEADING}", ""], ["", f"## {RETIRED_HEADING}", ""]):
+                    del lines[-len(added):]
+            return entry.line_index
+    raise LedgerError("learnings_rollback_conflict",
+                      "The entry or its section changed. Resolve the conflict before rollback.")
 
-    span = _digest_span(lines)
-    for index, candidate in enumerate(lines):
-        if candidate == DIGEST_BEGIN or candidate == DIGEST_END:
-            continue
-        if _digest_interior(index, span):
-            continue
-        if candidate == line:
-            del lines[index]
-            return
-    raise LedgerError(
-        code,
-        "the line recorded in history no longer exists verbatim; "
-        "resolve manually instead of forcing a rollback",
-    )
 
-
-def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
-    """Invert the most recent non-rollback history row, with provenance."""
+def _rollback_target(path: Path) -> dict[str, Any]:
+    """Select from the same locked history that will receive the inverse."""
 
     hist = history_path(path)
     if not hist.is_file():
@@ -644,20 +742,32 @@ def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
     if target is None:
         raise LedgerError("learnings_history_empty", "nothing left to roll back")
 
+    return target
+
+
+def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
+    """Invert the most recent non-rollback history row, with provenance."""
+
     lock = _lock_path(path)
-    with open(lock, "w", encoding="utf-8") as lock_handle:
+    with open(lock, "a", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:
+            request = _hash(json.dumps(["rollback", run_id]))
+            recovered = _recover(path, request)
+            if recovered is not None:
+                return recovered
+            target = _rollback_target(path)
             _history_capacity_check(path, 1)
             text, doc = _read_doc(path)
             lines = list(doc.lines)
             after = target.get("after") or {}
             before = target.get("before") or None
-            if after.get("line"):
-                _remove_exact_line(lines, after["line"], "learnings_rollback_conflict")
+            position = _remove_entry(doc, lines, target)
             if before and before.get("line"):
-                insert_at = None
-                if before.get("line_index") is not None:
+                # An update never moves its entry. Keep its current position
+                # even when an intervening edit has shifted the whole section.
+                insert_at = position if target["action"] == "update" else None
+                if insert_at is None and before.get("line_index") is not None:
                     # Digest-invariant positional restore: the entry returns
                     # to its exact original spot, so an apply→rollback pair is
                     # byte-identical even for mid-section entries.
@@ -674,17 +784,21 @@ def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
                         and _section_at(lines, candidate) != before["section"]
                     ):
                         candidate = None
+                    if candidate is not None:
+                        remaining = parse_text(_serialize(lines, doc.trailing_newline))
+                        if any(e.line_index < candidate < e.end_index for e in remaining.entries.values()):
+                            candidate = None
                     insert_at = candidate
                 if insert_at is None:
                     # Section-based fallback (also the legacy-row path):
                     # content-safe, section-end placement.
                     doc_now = parse_text(_serialize(lines, doc.trailing_newline))
                     insert_at = _section_insert_index(doc_now, before["section"])
-                lines.insert(insert_at, before["line"])
+                restored = before["line"] + before.get("ending", _newline(lines))
+                lines[insert_at:insert_at] = _lines(restored)
             lines = _regenerate_digest(lines)
-            _atomic_write(path, _serialize(lines, doc.trailing_newline))
-            _append_history_rows(
-                path,
+            return _commit(
+                path, text, _serialize(lines, doc.trailing_newline),
                 [
                     {
                         "schema": LEDGER_SCHEMA,
@@ -701,17 +815,18 @@ def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
                         "expect": "",
                     }
                 ],
+                request, {"rolled_back": target["record_id"], "id": target.get("id")},
             )
-            return {"rolled_back": target["record_id"], "id": target.get("id")}
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
 def regenerate_digest_file(path: Path) -> dict[str, Any]:
     lock = _lock_path(path)
-    with open(lock, "w", encoding="utf-8") as lock_handle:
+    with open(lock, "a", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:
+            _recover(path)
             _, doc = _read_doc(path)
             lines = ensure_digest_block(list(doc.lines))
             lines = _regenerate_digest(lines)
@@ -726,15 +841,19 @@ def migrate_file(path: Path) -> dict[str, Any]:
     """Assign ids to freehand dated bullets under active category headings."""
 
     lock = _lock_path(path)
-    with open(lock, "w", encoding="utf-8") as lock_handle:
+    with open(lock, "a", encoding="utf-8") as lock_handle:
         fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
         try:
+            _recover(path)
             _, doc = _read_doc(path)
             lines = list(doc.lines)
+            span = _digest_span(lines)
             next_id = max(doc.entries, default=0) + 1
             assigned = 0
             current_section = ""
             for index, line in enumerate(lines):
+                if _digest_interior(index, span):
+                    continue
                 heading = HEADING_RE.match(line)
                 if heading:
                     current_section = heading.group(1)

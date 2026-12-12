@@ -45,6 +45,10 @@ Skill Memory) apply to all four hosts unchanged. Usage is filled only by
 See the guide's "v2.24 run tools" section and `references/e2e-chat-to-land.md`
 for the retry guard and attempt IDs.
 
+For interrupted learning edits, check `learnings validate` and follow the
+[ledger recovery steps](references/learnings-template.md#ledger-ids-history-rollback-digest).
+Keep indented continuation lines with their entry.
+
 The `board` verb uses the same host-neutral CLI for run messages and owner questions.
 See [the run message board contract](references/message-board.md).
 

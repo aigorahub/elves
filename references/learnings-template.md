@@ -62,10 +62,18 @@ Id-tagged entries are managed by the learnings ledger
 - **Rollback is per history row, not per apply batch.** A multi-edit `learnings apply` writes one
   history row per edit; one `learnings rollback` undoes only the most recent non-rolled-back row.
   Repeat rollback to walk further back.
-- **Provenance ordering:** the file is written before its history rows. A process death in that
-  narrow gap can leave an applied edit without a rollback row (refuse-don't-destroy still holds;
-  re-apply or hand-edit if needed). History is never written before the doc so a crash cannot
-  invent phantom applied edits.
+- Indent continuation lines under the bullet. Update and retire include the whole entry,
+  including blank lines between indented paragraphs. Rollback checks the full text and section
+  before restoring the saved entry. It accepts older single-line history. Use the current
+  helper for multiline rows. A change to a continuation requires reconciliation.
+- The ledger selects the rollback row under the same lock as edits. It saves the intended
+  rows in `.learnings.md.pending.json` beside `learnings.md`, replaces the text and then
+  installs the complete history. `learnings validate` reports `recovery_pending` without
+  changing either file. After a stop, retry the same command with the original arguments
+  and run ID. The next writer checks both files. It discards an uninstalled edit, completes
+  missing history or recognizes rows already present. A matching retry returns the saved
+  result. If either file has diverged, keep all three files and reconcile the changes before
+  retrying. Do not commit the pending file.
 - A bounded `## Digest` block (at most 40 one-line entries) is regenerated only between its
   HTML-comment markers. Read the digest first at orient; pull full entries on demand.
 - Freehand dated bullets (`- [YYYY-MM-DD] …`) remain fully valid. Ledger edit verbs refuse on an
