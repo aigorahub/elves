@@ -7075,8 +7075,11 @@ def reconstruct_missing_report(
         return refuse(*binding_errors)
     if original_bytes() != original or _git_head(worktree) != tip:
         return refuse("worker_evidence_changed")
-    if replay and report_digest(report) != report_digest(prior):
-        return refuse("reconstruction_proof_changed")
+    if replay:
+        # Adoption skips write_report, so repeat its live packet validation.
+        _revalidate_staged_packet_binding(Path(repo_root), state)
+        if report_digest(report) != report_digest(prior):
+            return refuse("reconstruction_proof_changed")
     if original is not None and not replay:
         archive = root / f"report.worker-{state.attempt}-{hashlib.sha256(original).hexdigest()}.json"
         if not repo_regular_file_exists(Path(repo_root), archive):
