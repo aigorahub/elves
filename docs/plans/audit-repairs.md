@@ -225,8 +225,8 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B11-A1] After detail returns stopped and message retrieval times out, retry reads the same ID before any repair. A genuine failed item remains repairable. Concurrent resumes of one manifest submit one create per item and retain its ID. An ambiguous create stays blocked.
-- [ ] [B11-A2] A failed, malformed or wrong-ID structured row with assistant prose stays uncovered. Only verified matching rows count. Waiting returns control. Missing coverage prevents synthesis. Valid complete and uncertain results remain usable.
+- [x] [B11-A1] After detail returns stopped and message retrieval times out, retry reads the same ID before any repair. A genuine failed item remains repairable. Concurrent resumes of one manifest submit one create per item and retain its ID. An ambiguous create stays blocked.
+- [x] [B11-A2] A failed, malformed or wrong-ID structured row with assistant prose stays uncovered. Only verified matching rows count. Waiting returns control. Missing coverage prevents synthesis. Valid complete and uncertain results remain usable.
 
 ### Batch 12 [B12]: Worker lease retries preserve a valid handoff.
 
