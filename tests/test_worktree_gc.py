@@ -154,6 +154,59 @@ class WorktreeGcTests(unittest.TestCase):
     # B2-A1: refusal predicate, clause by clause
     # ------------------------------------------------------------------
 
+    def test_ignored_recovery_copy_and_new_peer_at_base_survive_apply(self):
+        repo = self.create_repo()
+        owned = self.make_merged_worktree(repo, "repo-owned", "codex/owned")
+        peer = self.add_worktree(repo, "repo-peer", "codex/peer")
+        self.assertEqual(self.run_git(peer, "rev-parse", "HEAD").stdout,
+                         self.run_git(owned, "rev-parse", "HEAD").stdout)
+        with (repo / ".git/info/exclude").open("a") as exclude:
+            exclude.write("\n.elves-session.json\n")
+        evidence = owned / ".elves-session.json"
+        evidence.write_bytes(b"unique recovery copy")
+        preview = self.run_helper(repo)
+        result = self.run_helper(repo, "--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with self.subTest(reason="ignored"):
+            self.assertTrue(evidence.exists(), result.stdout)
+            self.assertEqual(evidence.read_bytes(), b"unique recovery copy")
+            self.assertIn("ignored", preview.stdout)
+        with self.subTest(reason="peer"):
+            self.assertTrue(peer.exists(), result.stdout)
+            self.assertIn("ownership", preview.stdout)
+
+    def test_local_merge_and_missing_upstream_are_not_remote_proof(self):
+        repo = self.create_repo()
+        path = self.add_worktree(repo, "repo-private", "codex/private")
+        self.commit_in(path, "never-pushed.txt", "local change")
+        self.run_git(repo, "merge", "--ff-only", "codex/private")
+        preview = self.run_helper(repo, "--base", "main")
+        result = self.run_helper(repo, "--base", "main", "--apply", "--path", str(path))
+        self.assertTrue(path.exists(), result.stdout)
+        self.assertIn("remote", preview.stdout)
+        self.assertEqual(self.run_git(path, "rev-parse", "HEAD").stdout,
+                         self.run_git(repo, "rev-parse", "main").stdout)
+
+    def test_apply_rechecks_evidence_and_exact_tip_after_selection(self):
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(HELPER_SCRIPT.parent), *sys.path]):
+            import worktree_gc as gc
+
+        repo = self.create_repo()
+        first = self.make_merged_worktree(repo, "repo-first", "codex/first")
+        second = self.make_merged_worktree(repo, "repo-second", "codex/second")
+        with patch.dict(os.environ, self.env(), clear=True):
+            selected = [tree for tree in gc.parse_worktrees(repo) if tree.path in (first, second)]
+            with (repo / ".git/info/exclude").open("a") as exclude:
+                exclude.write("\nrecovery.bin\n")
+            (first / "recovery.bin").write_bytes(b"keep")
+            self.commit_in(second, "new.txt", "new work after selection")
+            self.run_git(second, "push", "origin", "codex/second", "codex/second:main")
+            self.run_git(repo, "merge", "--ff-only", "origin/main")
+            gc.apply_removals(repo, "origin/main", selected)
+        self.assertTrue(first.is_dir())
+        self.assertTrue(second.is_dir())
+
     def test_refuses_dirty_tracked_worktree(self) -> None:
         repo = self.create_repo()
         worktree = self.make_merged_worktree(repo, "repo-dirty", "codex/dirty")

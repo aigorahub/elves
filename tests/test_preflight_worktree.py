@@ -133,6 +133,12 @@ class PreflightWorktreeTests(unittest.TestCase):
         branch = self.run_git(created, "branch", "--show-current").stdout.strip()
         self.assertEqual(branch, "codex/from-head")
 
+        gc = Path(__file__).resolve().parents[1] / "scripts/worktree_gc.py"
+        report = subprocess.run([sys.executable, str(gc), "--base", "HEAD"],
+                                cwd=repo, env=self.env(), text=True, capture_output=True, check=True)
+        self.assertIn("active ownership", report.stdout)
+        self.assertTrue(created.is_dir())
+
     def test_dirty_checkout_blocks_create_but_not_dry_run(self) -> None:
         repo = self.create_repo()
         (repo / "dirty.txt").write_text("uncommitted\n")
