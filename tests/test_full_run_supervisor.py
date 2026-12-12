@@ -7679,6 +7679,13 @@ class FullRunLifecycleTests(unittest.TestCase):
         # A launcher died before saving the PID or releasing the start pipe.
         staged = root / "supervisor.fingerprint.json"
         staged.write_text(json.dumps(closed["fingerprint"]))
+        path = root / "events.jsonl"
+        saved_log = path.read_bytes()
+        path.write_bytes(b"{bad}\n")
+        with self.assertRaises(ValidationIssue):
+            m._prepare_resume_attempt(self.repo, retry)
+        self.assertEqual(path.read_bytes(), b"{bad}\n")
+        path.write_bytes(saved_log)
         m._prepare_resume_attempt(self.repo, retry)
         self.assertFalse(staged.exists())
         self.assertEqual(retry.attempt, 2)

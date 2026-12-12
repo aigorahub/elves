@@ -161,6 +161,16 @@ class ConfigAndTemplateTests(unittest.TestCase):
             ct.install(repo, _config_for(repo, "other"))
             self.assertEqual(json.loads(legacy.read_bytes()), cfg)
             self.assertEqual(ct.read_config(repo, "original")["session_id"], "original")
+            templates = legacy.parent / "templates"
+            templates.mkdir()
+            (templates / "legacy.plist").write_bytes(plistlib.dumps({
+                "ProgramArguments": [sys.executable, str(repo / "moved/resume_watchdog.py")]}))
+            self.assertIn("watchdog", ct.status(repo, "original")["missing_tools"])
+            legacy.write_text("{")
+            self.assertTrue(ct.status(repo, "other")["installed"])
+            ct.remove(repo, "other")
+            self.assertFalse(ct.status(repo, "other")["installed"])
+            self.assertEqual(legacy.read_text(), "{")
 
     def test_config_roundtrip_and_defaults(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -194,6 +204,8 @@ class ConfigAndTemplateTests(unittest.TestCase):
             self.assertIn("OnUnitActiveSec=900s", units["timer"])
             self.assertIn("resume_watchdog.py", units["service"])
             self.assertIn("never resumes a terminal run", units["service"])
+            self.assertIn("ExitType=cgroup", units["service"])
+            self.assertIn("Type=exec", units["service"])
 
     def test_install_status_remove_idempotent_and_never_activate(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -341,6 +353,10 @@ class WatchdogSafetyTests(unittest.TestCase):
             full_run_module._record_interruption(state, closed_identity=closed, reason="fixture stop")
             full_run_module.save_state(repo, state)
             before = self._state_snapshot(repo, sid)
+            sidecar = full_run_module.full_run_root(repo, sid) / "exit_record.json"
+            sidecar.write_text('{"exit_code":0}')
+            self.assertEqual(resume_watchdog.run_once(repo)["detail"], "full_run_stale_exit_artifact")
+            sidecar.unlink()
             notices = Path(tmp) / "notices"
             with mock.patch.dict(os.environ, {"ELVES_NOTIFY_CMD": f'echo "$BODY" >> "{notices}"'}):
                 outcome = resume_watchdog.run_once(repo)
