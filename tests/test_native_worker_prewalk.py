@@ -2195,6 +2195,15 @@ class StaleQualificationEvidenceTests(unittest.TestCase):
     def test_current_contract_evidence_loads(self) -> None:
         self.assertTrue(self._load(self._payload()).qualified())
 
+    def test_explicit_proof_rejects_another_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "qualification.json"
+            path.write_text(json.dumps(self._payload(installed_build_commit="bbbbbbb")))
+            path.chmod(0o600)
+            with self.assertRaises(ValidationIssue):
+                load_prewalk_capability_evidence(path, host="codex", installed_version="9.9.9",
+                    advertised=replace(self._advertised(), installed_build_commit="aaaaaaa"))
+
     def test_pre_observation_evidence_is_rejected(self) -> None:
         # The cache key carries only the provider build and the requested route, so
         # without a contract version a schema-1 artifact recorded while route_change

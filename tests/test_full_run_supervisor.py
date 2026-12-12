@@ -7795,6 +7795,29 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertTrue(stopped["ok"])
         self.assertFalse(stopped["signaled"])
 
+    def test_exit_class_survives_monitor_and_await(self):
+        m = full_run_module
+        for message, cause in (("quota exceeded", "provider_quota"),
+                               ("connection reset", "provider_transport")):
+            with self.subTest(cause=cause):
+                state = self._lost_supervisor()
+                root = full_run_root(self.repo, self.session)
+                transcript = root / "transcript.log"
+                transcript.write_text(json.dumps(dict(type="error", message=message, detail="private text")) +
+                                      "\n" + json.dumps(dict(type="log", message="quota exceeded")) + "\n")
+                m.write_exit_record(root, dict(session_id=self.session, attempt=state.attempt,
+                    pid=state.pid, pgid=state.pgid, fingerprint=state.fingerprint, exit_code=7,
+                    supervision_marker=m._descendant_supervision_marker(state), descendants_absent=True,
+                    provider_executable=state.executable), repo_root=self.repo)
+                failed = monitor_full_run(self.repo, session_id=self.session)
+                self.assertEqual(failed["state"], "failed", failed)
+                self.assertIn(cause, failed["blocker"])
+                self.assertNotIn("private text", json.dumps(failed))
+                transcript.write_text("")
+                again = await_full_run(self.repo, session_id=self.session, quiet=True, timeout_seconds=0)
+                self.assertIn(cause, again["blocker"])
+                self.assertIsNone(load_state(self.repo, self.session).interruption_evidence)
+
     def test_nonzero_exit_overrides_complete_worker_report(self) -> None:
         failing = Path(self.tmp.name) / "failing_worker.py"
         failing.write_text(FAKE_WORKER + "\nraise SystemExit(7)\n", encoding="utf-8")

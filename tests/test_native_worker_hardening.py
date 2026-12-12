@@ -162,6 +162,29 @@ class TransientFailureScopingTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 7)
         self.assertFalse(result.transient_transport_failure)
 
+    def test_single_phase_retains_provider_stop_and_exact_session(self):
+        for message, cause in [("weekly usage limit reached", "provider_quota"),
+                               ("insufficient_quota", "provider_quota"),
+                               ("connection reset", "provider_transport")]:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as raw:
+                repo = Path(raw)
+                script = repo / "failure.py"
+                script.write_text(
+                    "import json\n"
+                    "print(json.dumps(dict(type='thread.started', thread_id='local-session')))\n"
+                    f"print(json.dumps(dict(type='error', message={message!r})))\n"
+                    "raise SystemExit(7)\n")
+                spec = native_worker.build_native_worker_spec(
+                    host="fixture", worktree=repo, effort="low", requested_model="fixture", fixture_script=script)
+                native_worker.launch_native_worker(repo_root=repo, run_id="once", spec=spec, packet=script,
+                                                   cli_path=SCRIPTS / "cobbler_agents.py")
+                worker = native_worker.follow_native_worker(repo, "once", output=io.StringIO(), timeout_seconds=5)
+                self.assertEqual(worker["status"], "failed")
+                self.assertEqual(worker["failure_class"], cause)
+                self.assertEqual(worker["session_id"], "local-session")
+                self.assertTrue(worker["transient_transport_failure"])
+                self.assertEqual(native_worker.native_worker_status(repo, "once")["failure_class"], cause)
+
     def test_stderr_transport_failure_is_still_transient(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             _state, result = _phase_worker(
