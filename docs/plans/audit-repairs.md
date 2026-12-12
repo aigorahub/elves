@@ -287,8 +287,8 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B15-A1] Update, retire, migrate and undo preserve complete multiline entries, unrelated text, original line endings, headings and digest boundaries. Undo restores the correct full entry.
-- [ ] [B15-A2] Recover a stop between file replacement and history append without a phantom or duplicate edit. Choose the last reversible row under the same lock. Concurrent edit and rollback cannot silently reverse the wrong row.
+- [x] [B15-A1] Update, retire, migrate and undo preserve complete multiline entries, unrelated text, original line endings, headings and digest boundaries. Undo restores the correct full entry.
+- [x] [B15-A2] Recover a stop between file replacement and history append without a phantom or duplicate edit. Choose the last reversible row under the same lock. Concurrent edit and rollback cannot silently reverse the wrong row.
 
 ### Batch 16 [B16]: Runtime rules reflect actual external and resource limits.
 
