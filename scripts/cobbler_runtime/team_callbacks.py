@@ -131,16 +131,18 @@ class CallbackAdapter:
             prior = db.execute('SELECT message,status FROM outbox WHERE id=?', (mid,)).fetchone()
             if prior and prior[0] != encoded:
                 raise fail('team_callback_duplicate', 'Message ID already has different content')
-            if prior and prior[1] == 'stored':
-                return {'message_id': mid, 'status': 'stored', 'duplicate': True}
+            if prior and prior[1] in ('stored', 'resolved'):
+                return {'message_id': mid, 'status': prior[1], 'duplicate': True}
             db.execute('INSERT OR IGNORE INTO outbox VALUES (?,?,?)', (mid, encoded, 'pending'))
         return self.retry(mid)
 
     def retry(self, mid: str) -> dict[str, Any]:
         with self.db() as db:
-            row = db.execute('SELECT message FROM outbox WHERE id=?', (mid,)).fetchone()
+            row = db.execute('SELECT message,status FROM outbox WHERE id=?', (mid,)).fetchone()
         if not row:
             raise fail('team_callback_message_missing', 'No persisted message has this ID')
+        if row[1] in ('stored', 'resolved'):
+            return {'message_id': mid, 'status': row[1], 'duplicate': True}
         self.probe()
         fd, filename = tempfile.mkstemp(prefix='elves-message-', suffix='.json')
         try:
@@ -151,12 +153,33 @@ class CallbackAdapter:
                 raise fail('team_callback_receipt', 'Callback did not return a storage receipt for the expected message')
             delivery = result['status']
             with self.db() as db:
-                db.execute('UPDATE outbox SET status=? WHERE id=?', ('stored' if delivery in ('queued','claimed','stored','consumed') else delivery, mid))
+                db.execute("UPDATE outbox SET status=? WHERE id=? AND status NOT IN ('resolved','stored')", ('stored' if delivery in ('queued','claimed','stored','consumed') else delivery, mid))
             if delivery in ('expired','unresolved','retired'):
                 raise fail('team_callback_delivery_incomplete', 'Message is ' + delivery + '; inspect and resolve it before readiness')
             return result
         finally:
             Path(filename).unlink(missing_ok=True)
+
+    def resolve_delivery(self, mid, decision, *, run_id):
+        # Only driver commands expose local disposition. A remote receipt
+        # remains distinct from a recorded decision to abandon delivery.
+        status = decision.get('status')
+        evidence = decision.get('evidence')
+        if (status not in ('expired', 'retired', 'unresolved') or decision.get('outcome') != 'abandoned'
+                or not isinstance(evidence, str) or not evidence.strip()):
+            raise fail('team_callback_resolution', 'Record the failed status and evidence for abandonment')
+        encoded = json.dumps(decision, sort_keys=True, allow_nan=False)
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT message,status FROM outbox WHERE id=?', (mid,)).fetchone()
+            prior = db.execute('SELECT value FROM metadata WHERE key=?', ('resolution:' + mid,)).fetchone()
+            if (not row or json.loads(row[0])['run_id'] != run_id or
+                    (row[1] != status and not (row[1] == 'resolved' and prior == (encoded,)))):
+                raise fail('team_callback_resolution', 'The run or delivery state does not match this decision')
+            if not prior:
+                db.execute('INSERT INTO metadata VALUES (?,?)', ('resolution:' + mid, encoded))
+                db.execute("UPDATE outbox SET status='resolved' WHERE id=?", (mid,))
+        return {'message_id': mid, 'status': 'resolved', 'delivery_status': status}
 
     def checkpoint(self, name: str, *, parked: bool = False) -> dict[str, Any]:
         if name not in CHECKPOINTS or parked:
@@ -180,33 +203,55 @@ class CallbackAdapter:
                     if stable(original) != stable(message):
                         raise fail('team_callback_duplicate', 'Received message ID has different content')
                     db.execute('UPDATE inbox SET message=? WHERE id=?', (encoded,mid))
-                    if prior[0] == 'consumed':
+                    if prior[0] in ('decided', 'consumed'):
                         acknowledgements.append((mid,message['receipt']))
                 else:
                     db.execute('INSERT INTO inbox VALUES (?,?,?,NULL)', (mid,encoded,'received'))
             unresolved = set(payload.get('unresolved', []))
             ready = [json.loads(row[0]) for row in db.execute("SELECT message FROM inbox WHERE status='received' ORDER BY rowid LIMIT 20") if json.loads(row[0])['message_id'] not in unresolved]
         for mid, receipt in acknowledgements:
-            self.call('ack', '--actor', self.config['actor_credential'], '--message-id', mid, '--receipt', receipt)
+            self._ack(mid, receipt)
         return {'checkpoint': name, 'messages': ready, 'unresolved': payload.get('unresolved', []), 'automatic_actions': False}
 
-    def consume(self, mid: str, result: dict[str, Any]) -> dict[str, Any]:
+    def _ack(self, mid, receipt):
+        reply = self.call('ack', '--actor', self.config['actor_credential'], '--message-id', mid,
+                          '--receipt', receipt)
+        if reply.get('message_id', mid) != mid or reply.get('status') != 'consumed':
+            raise fail('team_callback_receipt', 'Reconcile the acknowledgement for the recorded decision')
         with self.db() as db:
+            db.execute("UPDATE inbox SET status='consumed' WHERE id=? AND status='decided'", (mid,))
+        return reply
+
+    def consume(self, mid: str, result: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(result, dict) or not result:
+            raise fail('team_callback_result', 'Record a decision before acknowledging this message')
+        with self.db() as db:
+            db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT message,status,result FROM inbox WHERE id=?', (mid,)).fetchone()
             if not row:
                 raise fail('team_callback_message_missing', 'Message was not received at a checkpoint')
             encoded = json.dumps(result, sort_keys=True, allow_nan=False)
-            if row[1] == 'consumed' and row[2] != encoded:
+            if row[2] is not None and row[2] != encoded:
                 raise fail('team_callback_duplicate', 'Consumed result cannot change')
-            db.execute('UPDATE inbox SET status=?,result=? WHERE id=?', ('consumed', encoded, mid))
+            if row[1] != 'consumed':
+                db.execute('UPDATE inbox SET status=?,result=? WHERE id=?', ('decided', encoded, mid))
         message = json.loads(row[0])
         # The host result is durable before the remote receipt. On an expired claim,
         # reconciliation is explicit and does not repeat the host action.
-        return self.call('ack', '--actor', self.config['actor_credential'], '--message-id', mid, '--receipt', message['receipt'])
+        return self._ack(mid, message['receipt'])
 
     def status(self):
         with self.db() as db:
-            return {'outbox': [{'message_id': r[0], 'status': r[1]} for r in db.execute('SELECT id,status FROM outbox')],
+            outgoing = []
+            for mid, status in db.execute('SELECT id,status FROM outbox'):
+                item = {'message_id': mid, 'status': status}
+                if status == 'resolved':
+                    row = db.execute('SELECT value FROM metadata WHERE key=?', ('resolution:' + mid,)).fetchone()
+                    if not row:
+                        raise fail('team_callback_resolution', 'Missing local delivery evidence')
+                    item['resolution'] = json.loads(row[0])
+                outgoing.append(item)
+            return {'outbox': outgoing,
                     'inbox': [{'message_id': r[0], 'status': r[1]} for r in db.execute('SELECT id,status FROM inbox')]}
 
 

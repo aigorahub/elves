@@ -207,7 +207,8 @@ review, strict grants and the check after cleanup.
   `Confidence:` trailers; Claude Code/Codex semantics are identical
   (`references/review-subagent.md`; `references/host-parity.md`)
 - **Driver and helper teams:** `team` and `team-lanes` use optional Lantern callbacks,
-  independent proposals, contributor exclusion, and persistent writer gates. Canonical
+  independent proposals, contributor exclusion, and persistent writer gates.
+  Use `team resolve-delivery` for a verified local abandonment. Canonical
   contract: `references/agent-teams.md`; no separate Codex workflow.
 - **Parallel lanes (Parallelves):** serial default; `worker.parallel=auto` is recommend-only and
   nothing auto-launches (`references/parallelves.md`; SKILL.md Parallel lanes)

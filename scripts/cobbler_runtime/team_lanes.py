@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager, nullcontext
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -103,6 +104,51 @@ def _owned(path: str, surfaces: list[str]) -> bool:
     path = path.casefold()
     return any(path == s.casefold().rstrip("/") or
                path.startswith(s.casefold().rstrip("/") + "/") for s in surfaces)
+
+
+def _driver_log(driver):
+    # Commit ancestry alone cannot distinguish a missed merge from a merge
+    # followed by a reset. Bind the entire pre-reservation branch reflog.
+    return _git(driver["worktree"], "reflog", "show", "--format=%H",
+                "refs/heads/" + driver["branch"]).splitlines()
+
+
+def _log_digest(entries):
+    return hashlib.sha256("\n".join(entries).encode("ascii")).hexdigest()
+
+
+def _prove_unapplied(state, lane, head):
+    driver, reservation = state["driver"], lane["integration"]
+    repo, base = driver["worktree"], reservation["driver_head"]
+    log = _driver_log(driver)
+    reason = "Cannot prove an intact driver history without the reserved integration."
+    _require(log and log[0] == head and reservation["lane_head"] == lane["result_head"]
+             and _ancestor(repo, base, head) and not _ancestor(repo, lane["result_head"], head),
+             "reconcile_ambiguous", reason)
+    # Each new reflog entry must be one linear commit. Reject rewrites, merges,
+    # missing log entries and even reverted edits to a reserved path.
+    for index, commit in enumerate(log):
+        if commit == base:
+            _require(_log_digest(log[index:]) == reservation.get("driver_log_sha256"),
+                     "reconcile_ambiguous", reason)
+            break
+        _require(index + 1 < len(log) and _git(repo, "show", "-s", "--format=%P", commit) == log[index+1],
+                 "reconcile_ambiguous", reason)
+        changed = _git(repo, "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", commit)
+        _require(not any(_owned(p, lane["owned_surfaces"]) for p in changed.split("\0") if p),
+                 "reconcile_ambiguous", "A driver commit touched a reserved path.")
+    else:
+        _require(False, "reconcile_ambiguous", reason)
+    LaneStore._dependencies(state, lane, head)
+    _require(_git(repo, "rev-parse", "HEAD") == head, "reconcile_ambiguous", reason)
+
+
+def writer_record(repo, run_id, session_id):
+    # A standalone database may be outside the checkout. Keep its exclusions
+    # with the driver even if that database or the writer disappears.
+    git_dir = Path(_git(repo, "rev-parse", "--absolute-git-dir"))
+    digest = hashlib.sha256(json.dumps([run_id, session_id]).encode()).hexdigest()
+    return git_dir, git_dir / "elves" / "team-writers" / (digest + ".json")
 
 
 def _has_run_table(connection: sqlite3.Connection) -> bool:
@@ -247,6 +293,9 @@ class LaneStore:
     def _contributor(self, state: dict[str, Any], worker: dict[str, str]) -> None:
         session = self._session(state)
         if session is None:
+            from .storage import atomic_write_json
+            git_dir, record = writer_record(state["driver"]["worktree"], state["run_id"], worker["session"])
+            atomic_write_json(record, {"run_id": state["run_id"], "identity": worker}, repo_root=git_dir)
             return
         from .teams import contributor, identity as team_identity
         from .teams import save_session
@@ -353,7 +402,7 @@ class LaneStore:
                      f"Lane {dependency} is {dep['status']} and can never integrate, so lane {lane['id']} "
                      "can never start. Cancel this lane and register a replacement with new dependencies.")
             _require(dep["status"] == "integrated" and
-                     _ancestor(lane["worktree"], dep["integration"]["merged_head"], head),
+                     _ancestor(state["driver"]["worktree"], dep["integration"]["merged_head"], head),
                      "dependency_unmet", f"Lane {dependency} must be integrated in the lane base first.")
 
     def start(self, *, actor: dict[str, str], lane_id: str,
@@ -487,17 +536,28 @@ class LaneStore:
             self._driver(state, actor)
             reservation = {**self._gate(state, lane_id), "id": str(uuid.uuid4())}
             lane = state["lanes"][lane_id]
+            log = _driver_log(state["driver"])
+            if log:
+                _require(log[0] == reservation["driver_head"], "branch_drift", "The driver moved before reservation.")
+                reservation["driver_log_sha256"] = _log_digest(log)
             lane.update(status="integrating", integration=reservation)
             worktree = state["driver"]["worktree"]
             driver = state["driver"]
             self._save(db, state)
         # Persist before touching Git. Failure or process death leaves a visible
         # reservation. Another invocation must reconcile, never retry blindly.
-        current = _checkout(worktree, driver["branch"], driver["common"])
-        _require(current["head"] == reservation["driver_head"],
-                 "branch_drift", "The driver changed after the integration reservation.")
-        self._result(lane, driver["common"])
-        _git(worktree, "merge", "--no-ff", "--no-edit", reservation["lane_head"])
+        # Do not let a concurrent reconciliation release the reservation
+        # between the final check and Git taking ownership of the merge.
+        with self._transaction() as (_, state):
+            self._driver(state, actor)
+            lane = self._lane(state, lane_id)
+            _require(lane["status"] == "integrating" and lane["integration"] == reservation,
+                     "integration_state", "The reservation changed before merge.")
+            current = _checkout(worktree, driver["branch"], driver["common"])
+            _require(current["head"] == reservation["driver_head"],
+                     "branch_drift", "The driver changed after the integration reservation.")
+            self._result(lane, driver["common"])
+            _git(worktree, "merge", "--no-ff", "--no-edit", reservation["lane_head"])
         return self.reconcile(actor=actor, lane_id=lane_id, outcome="integrated")
 
     def reconcile(self, *, actor: dict[str, str], lane_id: str, outcome: str,
@@ -515,8 +575,7 @@ class LaneStore:
             # writer worktree may already be removed, dirty, or switched.
             self._result_history(lane, driver["worktree"], lane["result_head"])
             if outcome == "not-applied":
-                _require(current["head"] == reservation["driver_head"], "reconcile_ambiguous",
-                         "The driver changed. Do not retry this integration.")
+                _prove_unapplied(state, lane, current["head"])
                 lane.update(status="completed", integration=None)
             else:
                 merge = current["head"]

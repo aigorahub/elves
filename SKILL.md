@@ -648,6 +648,8 @@ commands and gates: `references/agent-teams.md`. The `team` and `team-lanes` CLI
 commands work on every supported host. Saved role choices use existing preferences.
 
 Stage exact driver and helper identities. Record all substantive contributors.
+Recover interrupted sessions before review. Use `team resolve-delivery` to
+record evidence of an abandoned outgoing delivery without sending it again.
 The independent landing reviewer must be outside that set. A fresh same family
 reviewer is valid. Use the qualified Agy plan mode harness when selected.
 Review routing and final readiness enforce contributor exclusion and exact commit
