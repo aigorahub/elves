@@ -86,6 +86,9 @@ class MergeEvidence:
     merge_reasons: tuple[str, ...] = ()
     test_reasons: tuple[str, ...] = ()
     failed_checks: tuple[str, ...] = ()
+    repo: str | None = None
+    number: int | None = None
+    base: str | None = None
 
     @property
     def green(self) -> bool:
@@ -336,6 +339,7 @@ def evaluate_merge_evidence(
         merge_reasons=tuple(dict.fromkeys(merge)),
         test_reasons=tuple(dict.fromkeys(tested)),
         failed_checks=failed,
+        repo=snapshot.get("repo"), number=snapshot.get("number"), base=snapshot.get("base"),
     )
 
 

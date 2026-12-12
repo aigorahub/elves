@@ -69,11 +69,7 @@ def repo_root() -> Path:
 
 
 def default_base(root: Path) -> str:
-    target = run_git(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], cwd=root)
-    if target.returncode == 0 and target.stdout.startswith("refs/remotes/origin/"):
-        return target.stdout.strip().removeprefix("refs/remotes/")
-    # A freshly added origin can have many published branches but no local
-    # origin/HEAD. Only the advertised symref identifies the default.
+    # The cached symbolic ref can still point to a published former default.
     try:
         result = run_git(["ls-remote", "--symref", "--", "origin", "HEAD"],
                          cwd=root, timeout=30)
@@ -83,6 +79,10 @@ def default_base(root: Path) -> str:
                 for line in result.stdout.splitlines()
                 if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD")]
     if result.returncode or len(branches) != 1 or not branches[0]:
+        cached = run_git(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], cwd=root)
+        if cached.returncode == 0 and cached.stdout.startswith("refs/remotes/origin/"):
+            # Retain the missing-ref diagnostic without authorizing the cached base.
+            resolve_base(root, cached.stdout.strip().removeprefix("refs/remotes/"), explicit=False)
         raise WorktreeError("Cannot identify the default branch of origin. Pass --base <ref>.")
     return "origin/" + branches[0]
 

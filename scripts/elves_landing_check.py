@@ -1421,6 +1421,14 @@ def _merge_proof(root, head, report, pr, session=None):
     extra = {"worker_exit": exit_time} if exit_time is not None else {}
     evidence = compute_merge_evidence(root, local_head=head, pr=pr, **extra)
     report.merge_evidence = evidence.to_dict()
+    if session and evidence.can_merge:
+        number = session.get("pr") or session.get("pr_number")
+        url = session.get("pr_url")
+        actual_url = f"https://github.com/{evidence.repo}/pull/{evidence.number}"
+        if ((number and str(number) != str(evidence.number))
+                or (url and str(url).casefold() != actual_url.casefold())
+                or (session.get("base_branch") and session["base_branch"] != evidence.base)):
+            report.error("session_pr_mismatch", "The selected pull request differs from the staged target.")
     if evidence.failed_checks:
         report.warn("failed_checks_to_triage", ", ".join(evidence.failed_checks))
     if not evidence.can_merge:
@@ -1434,6 +1442,10 @@ def _check_host_landing_control(session, repo_root, report, *, args, path, curre
     from cobbler_runtime.teams import readiness_check as team_readiness_check
     control, typed = _landing_control_from_session(session, report)
     evidence = _merge_proof(repo_root, current_head, report, args.pr, session)
+    base = args.project_base
+    if base is None and "project_base_ref" not in session and evidence.base and evidence.repo:
+        base = "refs/remotes/origin/" + evidence.base
+    _check_project_landing_profile(session, repo_root, report, base_ref=base)
     if typed and "required_checks_green" in typed and (typed["required_checks_green"] is True) != evidence.green:
         report.warn("typed_required_checks_green_ignored", "GitHub evidence supersedes the typed check result.")
     receipts = Receipts(repo_root, session, path)
@@ -1464,7 +1476,10 @@ def _check_host_landing_control(session, repo_root, report, *, args, path, curre
     review = None
     try:
         if source:
-            review = checked_review(session, source, reviewed, new=bool(args.record_readiness))
+            # Solo sessions need not store a machine-specific checkout path.
+            # Still consult the writer records of the verified checkout.
+            local = dict(session, worktree_path=str(repo_root))
+            review = checked_review(local, source, reviewed, new=bool(args.record_readiness))
             if "team" in session:
                 session = {**session, "team": {**session["team"], "review": review}}
         # Cleanup removes the session linked to the already verified lane ledger.
@@ -1481,6 +1496,9 @@ def _check_host_landing_control(session, repo_root, report, *, args, path, curre
     if record and args.record_readiness and source.get("blockers_resolved") is not True:
         report.error("blockers_unresolved", "The driver must confirm resolution of review findings.")
     checks = report.merge_evidence
+    if parent and any((saved.get("checks") or {}).get(field) != checks.get(field)
+                      for field in ("repo", "number", "base")):
+        report.error("cleanup_pr_mismatch", "The cleanup must target the reviewed pull request.")
     inputs = proof_digest(session, reviewed, review, saved.get("project_landing_checks_digest") if parent else profile,
                           saved.get("checks") if parent else checks)
     if not record and saved and saved.get("inputs_digest") != inputs:
@@ -1710,12 +1728,6 @@ def run_checks(args: argparse.Namespace) -> Report:
             )
 
     if repo_root is not None:
-        _check_project_landing_profile(
-            session,
-            repo_root,
-            report,
-            base_ref=args.project_base,
-        )
         _check_host_landing_control(session, repo_root, report, args=args, path=session_path, current_head=head)
 
     # One-line policy reminder when anything failed

@@ -41,10 +41,25 @@ def _session_locks(target):
     return old
 
 
+def _session_target(path):
+    # Atomic replacement changes the inode. Use the directory entry spelling
+    # for both the lock and the replacement on case-insensitive filesystems.
+    target = Path(path).parent.resolve(strict=True) / Path(path).name
+    if target.is_file() and not target.is_symlink():
+        names = os.listdir(target.parent)
+        if target.name not in names:
+            for name in names:
+                candidate = target.with_name(name)
+                if not candidate.is_symlink() and candidate.is_file() and candidate.samefile(target):
+                    return candidate
+            raise StorageError("session_changed", "Cannot identify the session directory entry")
+    return target
+
+
 @contextmanager
 def session_lock(path):
     """Serialize canonical session changes across processes and nested callers."""
-    target = Path(path).parent.resolve(strict=True) / Path(path).name
+    target = _session_target(path)
     lock_key = str(target)
     held = getattr(_SESSION_LOCKS, 'held', None)
     if held is None:
@@ -79,7 +94,7 @@ def session_lock(path):
 
 
 def save_session(path, document, *, repo_root):
-    target = guard_repo_path(repo_root, path)
+    target = _session_target(guard_repo_path(repo_root, path))
     if str(target) not in getattr(_SESSION_LOCKS, "held", {}):
         raise StorageError("session_unlocked", "Lock the session before loading or saving it")
     atomic_write_json(target, document, repo_root=repo_root)
@@ -100,7 +115,7 @@ def session_update(path, *, repo_root=None, create=False):
     path = Path(path).expanduser()
     if repo_root is None:
         repo_root, path = path.parent, Path(path.name)
-    target = guard_repo_path(repo_root, path)
+    target = _session_target(guard_repo_path(repo_root, path))
     try:
         with session_lock(target):
             if create and not target.exists():

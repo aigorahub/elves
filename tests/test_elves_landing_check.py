@@ -45,6 +45,7 @@ class ElvesLandingCheckTests(unittest.TestCase):
 
         def fake(repo_root, *, local_head, pr=None):
             snapshot = {
+                "repo": "owner/project", "number": int(pr or 21),
                 "head": local_head,
                 "base": "main",
                 "default_branch": "main",
@@ -1429,6 +1430,9 @@ class ElvesLandingCheckTests(unittest.TestCase):
             actor = identity("driver", "codex", "test")
             lanes.initialize(repo=root, run_id="test", driver=actor, session_path=path)
             lanes.abandon(actor=actor, reason="Serial execution")
+            bound = json.loads(path.read_text())
+            bound.update(pr=21, pr_url="https://github.com/owner/project/pull/21")
+            path.write_text(json.dumps(bound))
             git("commit", "-qam", "binding")
             head = git("rev-parse", "HEAD")
             review = self._review(root, head, "driver")
@@ -1438,6 +1442,8 @@ class ElvesLandingCheckTests(unittest.TestCase):
             self.assertEqual(teams.run(args), 0)
             self.assertEqual(git("status", "--porcelain"), "")
             cmd = ["--repo-root", str(root)]
+            other = self.mod.run_checks(self.mod.parse_args([*cmd, "--record-readiness", "--pr", "22"]))
+            self.assertFalse(other.landing["ready"])
             approved = self.mod.run_checks(self.mod.parse_args([*cmd, "--record-readiness"]))
             self.assertEqual(approved.errors, [])
             self.assertTrue(self.mod.run_checks(self.mod.parse_args(cmd)).landing["ready"])
@@ -1534,6 +1540,13 @@ class ElvesLandingCheckTests(unittest.TestCase):
             self.assertFalse(changed.landing["ready"])
             self.assertFalse(Path(changed.landing["receipt"]).exists())
             session_path.write_bytes(original)
+            from cobbler_runtime.team_lanes import writer_record
+            _, writer = writer_record(root, session["run_id"], "prior-lane")
+            writer.parent.mkdir(parents=True, exist_ok=True)
+            writer.write_text(json.dumps({"run_id": session["run_id"], "session_id": "prior-lane"}))
+            self._review(root, head, "prior-lane")
+            self.assertFalse(self.mod.run_checks(recording).landing["ready"])
+            self._review(root, head)
             report = self.mod.run_checks(recording)
             self.assertEqual(report.errors, [])
             self.assertTrue(report.landing["ready"])
@@ -1542,6 +1555,8 @@ class ElvesLandingCheckTests(unittest.TestCase):
             merge_ready = self.mod.run_checks(args)
             self.assertEqual(merge_ready.errors, [])
             self.assertTrue(merge_ready.landing["merge"])
+            sibling = self.mod.run_checks(self.mod.parse_args([*command, "--pr", "22"]))
+            self.assertFalse(sibling.landing["ready"])
             dirty = root / "untracked"
             dirty.write_text("new")
             self.assertFalse(self.mod.run_checks(args).landing["ready"])
@@ -1562,6 +1577,8 @@ class ElvesLandingCheckTests(unittest.TestCase):
             self.assertEqual(cleaned.errors, [])
             self.assertTrue(cleaned.landing["merge"])
             self.assertNotEqual(cleaned.merge_evidence["head"], head)
+            sibling = self.mod.parse_args([*command, "--cleanup-of", head, "--pr", "22"])
+            self.assertFalse(self.mod.run_checks(sibling).landing["merge"])
             self._use_pr_snapshot(record=False)
             self.assertFalse(self.mod.run_checks(cleanup).landing["merge"])
             subprocess.run(["git", "commit", "--allow-empty", "-qm", "move head"], cwd=root, check=True)

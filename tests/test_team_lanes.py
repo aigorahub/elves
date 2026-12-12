@@ -781,7 +781,8 @@ class WriterLanesTests(unittest.TestCase):
 
         def observe():
             started.set()
-            usage_ledger.write_session_block(self.session_path, {"n": 1})
+            alternate = self.session_path.with_name("SESSION.JSON")
+            usage_ledger.write_session_block(alternate if alternate.exists() else self.session_path, {"n": 1})
 
         with ThreadPoolExecutor(1) as pool:
             with teams.session_lock(self.session_path):

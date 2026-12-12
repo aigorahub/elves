@@ -883,7 +883,8 @@ def _run_git(
 def _resolve_commit(repo_root: Path, ref: str | None) -> str | None:
     if ref is None:
         default = _run_git(repo_root, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
-        if default.returncode == 1:
+        configured = _run_git(repo_root, "remote", "get-url", "origin")
+        if default.returncode == 1 or configured.returncode == 0:
             # Local file remotes can prove the default without writing a tracking
             # ref. A branch called main may be unrelated to the actual default.
             remote = _run_git(repo_root, "ls-remote", "--symref", "--", "origin", "HEAD")

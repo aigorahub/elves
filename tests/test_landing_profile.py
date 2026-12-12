@@ -272,6 +272,8 @@ class LandingProfileEvaluationTests(unittest.TestCase):
             self._run(remote, "symbolic-ref", "HEAD", "refs/heads/trunk")
             self._run(root, "remote", "set-head", "origin", "-a")
             self.assertEqual(evaluate_landing_profile(root).base_commit, base)
+            self._run(root, "remote", "set-head", "origin", "main")
+            self.assertEqual(evaluate_landing_profile(root).base_commit, base)
             explicit = evaluate_landing_profile(root, base_ref="origin/main")
             self.assertEqual(explicit.base_commit, self._run(root, "rev-parse", "HEAD"))
 

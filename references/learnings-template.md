@@ -85,7 +85,10 @@ Id-tagged entries are managed by the learnings ledger
   entry, `.learnings.md.recovered.json` retains the result. The matching retry verifies
   the history prefix and collects that result once, even after a later edit or digest.
   If the evidence conflicts, preserve all files and reconcile before retrying. Keep the
-  pending and recovered files local.
+  pending and recovered files local. Use a distinct `--run-id` for each
+  rollback on a document. Repeating that ID returns the same inverse from
+  history, even after a later edit. An unnamed rollback always selects the
+  latest eligible row when there is no pending recovery.
 - A bounded `## Digest` block (at most 40 one-line entries) is regenerated only between its
   HTML-comment markers. Read the digest first at orient; pull full entries on demand.
 - Freehand dated bullets (`- [YYYY-MM-DD] …`) remain fully valid. Ledger edit verbs refuse on an

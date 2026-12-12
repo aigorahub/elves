@@ -507,6 +507,19 @@ class LedgerRecoveryTests(unittest.TestCase):
             ll.rollback_last(path, run_id="B")
             self.assertEqual(path.read_text(), "## Rules\n- [L1] start\n")
 
+    def test_lost_rollback_reply_does_not_undo_a_later_edit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Rules\n- [L1] start\n")
+            edit = {"action": "update", "id": "L1", "text": "first", "reason": "r"}
+            ll.apply_edits(path, [edit], run_id="A")
+            first = ll.rollback_last(path, run_id="undo-A")
+            ll.apply_edits(path, [dict(edit, text="second")], run_id="B")
+            for _ in range(2):
+                self.assertEqual(ll.rollback_last(path, run_id="undo-A"), first)
+                self.assertEqual(path.read_text(), "## Rules\n- [L1] second\n")
+            ll.rollback_last(path, run_id="undo-B")
+            self.assertEqual(path.read_text(), "## Rules\n- [L1] start\n")
+
     def test_alternate_spelling_cannot_overwrite_an_interrupted_create(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "notes.md"

@@ -880,6 +880,16 @@ def rollback_last(
             recovered = _recover(path, request)
             if recovered is not None:
                 return recovered
+            # History survives both the reply and collection of a recovery
+            # receipt. A named inverse must never select a later writer’s row.
+            if run_id and history_path(path).is_file():
+                for line in reversed(_history_text(path).splitlines()):
+                    if not line.strip():
+                        continue
+                    row = json.loads(line)
+                    if (row.get("document") == path.name and row.get("run_id") == run_id
+                            and row.get("rollback_of")):
+                        return {"rolled_back": row["rollback_of"], "id": row.get("id")}
             target = _rollback_target(path)
             text, doc = _read_doc(path)
             lines = list(doc.lines)
