@@ -1167,6 +1167,26 @@ class AuditAndPatchTests(unittest.TestCase):
             self.assertTrue((patch_dir / "chain.json").is_file())
             self.assertEqual(verify_patch_manifest(lease, output_dir=patch_dir), patches)
 
+            # Simulate losing the library result before mark_exported. Keep
+            # the original caller object as well as the durable reservation.
+            from dataclasses import replace
+
+            before = {p: (p.stat().st_ino, p.read_bytes()) for p in patch_dir.iterdir()}
+            with self.subTest(retry="original"):
+                self.assertEqual(export_binary_patches(lease, output_dir=patch_dir), patches)
+                self.assertEqual(before, {p: (p.stat().st_ino, p.read_bytes()) for p in patch_dir.iterdir()})
+            with self.subTest(retry="path"):
+                other = root / "other"
+                with self.assertRaises(ValidationIssue):
+                    export_binary_patches(store.get("lease-ok"), output_dir=other)
+                self.assertFalse(other.exists())
+            with self.subTest(retry="session"):
+                wrong = replace(store.get("lease-ok"), session_id="unrelated")
+                with self.assertRaises(ValidationIssue) as caught:
+                    export_binary_patches(wrong, output_dir=patch_dir)
+                self.assertEqual(caught.exception.code, "export_lease_mismatch")
+            self.assertEqual(Path(store.get("lease-ok").exported_patch_dir or ""), patch_dir.resolve())
+
             # Host still at base; apply-check should pass without committing.
             checked = host_apply_check(
                 host,
