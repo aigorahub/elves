@@ -1697,12 +1697,10 @@ def _check_shared_refs_active_run(
             if (reconciled["status"] in _NATIVE_WORKER_TERMINAL_STATUSES
                     and not reconciled.get("outstanding_child")):
                 continue
-            raise ValidationIssue("native_worker_shared_refs_active_run",
-                                  "Another native worker still owns this repository")
         # A crashed supervisor can leave an active status on disk forever.
         # Missing pid info (for example staged or launching) is not dead.
         # An unrecognized status is not exempt, even when both processes are gone.
-        if status in _NATIVE_WORKER_ACTIVE_STATUSES:
+        if not other.get("launch_id") and status in _NATIVE_WORKER_ACTIVE_STATUSES:
             try:
                 # None (absent pid info) is not dead. Only a positive int is a pid.
                 # Reject bools (an int subclass), floats, numeric strings, negatives,
