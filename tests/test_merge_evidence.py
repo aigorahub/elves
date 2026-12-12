@@ -436,13 +436,36 @@ def view(base="main", labels=()):
     )
 
 
+def check_page(checks=(), *, required=False, head=HEAD):
+    nodes = [{"name": row["name"], "status": "COMPLETED", "conclusion": "SUCCESS",
+              "isRequired": required,
+              "checkSuite": {"workflowRun": {"workflow": {"name": row["workflow"]}}}}
+             for row in checks]
+    rollup = {"contexts": {"nodes": nodes, "pageInfo": {"hasNextPage": False}}}
+    obj = {"oid": head, "statusCheckRollup": rollup}
+    return 0, json.dumps([{"data": {"repository": {"object": obj}}}]), ""
+
+
 class FetchTests(unittest.TestCase):
+    def test_reject_checks_for_another_commit_even_if_pr_head_returns(self):
+        gh = FakeGh({"pr view": (0, view(), ""),
+                     "repo view acme/app": (0, json.dumps({"defaultBranchRef": {"name": "main"}}), ""),
+                     "api graphql": check_page(RELEASE_JOBS, required=True, head=OTHER)})
+        snapshot, error = fetch_pr_snapshot(Path("."), run=gh)
+        self.assertIsNone(error)
+        self.assertIsNone(snapshot["required_checks"])
+        self.assertIsNone(snapshot["checks"])
+        call = next(cmd for cmd in gh.calls if cmd[:2] == ["api", "graphql"])
+        self.assertIn("head=" + HEAD, call)
+        self.assertIn("number=7", call)
+        self.assertFalse(evaluate_merge_evidence(snapshot, local_head=HEAD).green)
+
     def test_pull_request_head_moves_during_checks(self):
         gh = FakeGh({"pr view": (0, view(), ""),
                      "repo view acme/app": (0, json.dumps({"defaultBranchRef": {"name": "main"}}), ""),
-                     "pr checks": (0, "[]", "")})
+                     "api graphql": check_page()})
         def move(args, cwd):
-            if args[:2] == ["pr", "checks"]:
+            if args[:2] == ["api", "graphql"]:
                 gh.responses["pr view"] = (0, view().replace(HEAD, OTHER), "")
             return gh(args, cwd)
         snapshot, error = fetch_pr_snapshot(Path("."), run=move)
@@ -462,12 +485,7 @@ class FetchTests(unittest.TestCase):
             {
                 "pr view": (0, view(), ""),
                 "repo view acme/app": (0, json.dumps({"defaultBranchRef": {"name": "main"}}), ""),
-                "pr checks 7 --repo acme/app --required": (
-                    1,
-                    "",
-                    "no required checks reported on the 'feature' branch\n",
-                ),
-                "pr checks 7 --repo acme/app --json": (0, json.dumps(SOCKET), ""),
+                "api graphql": check_page(SOCKET),
                 "api --paginate --slurp repos/acme/app/issues/7/comments": (
                     0,
                     json.dumps(
@@ -496,14 +514,14 @@ class FetchTests(unittest.TestCase):
             {
                 "pr view": (0, view(labels=["release"]), ""),
                 "repo view acme/app": (0, json.dumps({"defaultBranchRef": {"name": "dev"}}), ""),
-                "pr checks 7 --repo acme/app --required": (0, json.dumps(checks), ""),
-                "pr checks 7 --repo acme/app --json": (0, json.dumps(checks), ""),
+                "api graphql": check_page(checks, required=True),
                 "api --paginate --slurp repos/acme/app/issues/7/comments": (0, "[[]]", ""),
                 f"api repos/acme/app/compare/main...{HEAD}": (0, "0\n", ""),
             }
         )
         snapshot, error = fetch_pr_snapshot(Path("."), pr="7", run=gh)
         self.assertIsNone(error)
+        self.assertEqual(snapshot["required_checks"], checks)
         self.assertEqual(snapshot["behind_by"], 0)
         self.assertEqual(gh.calls[0][:3], ["pr", "view", "7"])
         self.assertTrue(evaluate_merge_evidence(snapshot, local_head=HEAD).green)
@@ -513,16 +531,7 @@ class FetchTests(unittest.TestCase):
             {
                 "pr view": (0, view(), ""),
                 "repo view acme/app": (0, json.dumps({"defaultBranchRef": {"name": "main"}}), ""),
-                "pr checks 7 --repo acme/app --required": (
-                    1,
-                    "",
-                    "no checks reported on the 'feature' branch\n",
-                ),
-                "pr checks 7 --repo acme/app --json": (
-                    1,
-                    "",
-                    "no checks reported on the 'feature' branch\n",
-                ),
+                "api graphql": check_page(),
                 "api --paginate --slurp repos/acme/app/issues/7/comments": (
                     0,
                     json.dumps([[record(association="MEMBER")]]),
@@ -542,7 +551,7 @@ class FetchTests(unittest.TestCase):
         responses = {
             "pr view": (0, view(base="dev"), ""),
             "repo view acme/app": (0, json.dumps({"defaultBranchRef": {"name": "dev"}}), ""),
-            "pr checks 7": (1, "", "no checks reported on the 'feature' branch\n"),
+            "api graphql": check_page(),
             "api --paginate --slurp repos/acme/app/issues/7/comments": (0, "[[]]", ""),
             "api repos/acme/app/contents/.github/ci-suite.json?ref=dev": (0, wrapped + "\n", ""),
         }
@@ -564,7 +573,7 @@ class FetchTests(unittest.TestCase):
             {
                 "pr view": (0, view(), ""),
                 "repo view acme/app": (0, json.dumps({"defaultBranchRef": {"name": "main"}}), ""),
-                "pr checks 7": (1, "", "HTTP 502\n"),
+                "api graphql": (1, "", "HTTP 502\n"),
                 "api --paginate --slurp repos/acme/app/issues/7/comments": (1, "", "HTTP 502\n"),
             }
         )
@@ -588,7 +597,7 @@ class FetchTests(unittest.TestCase):
         )
         self.assertFalse(evidence.green)
         self.assertEqual(evidence.merge_reasons, ("pull_request_repository_mismatch",))
-        self.assertFalse(any(call[:2] == ["pr", "checks"] for call in gh.calls))
+        self.assertFalse(any(call[:2] == ["api", "graphql"] for call in gh.calls))
 
     def test_no_pull_request_is_unavailable(self) -> None:
         gh = FakeGh({"pr view": (1, "", "no pull requests found")})
