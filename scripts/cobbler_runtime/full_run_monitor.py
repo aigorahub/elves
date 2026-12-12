@@ -515,6 +515,7 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
             observed_high_risk_checkpoints.append(str(ev.get("checkpoint_id")))
         if ev.get("type") == "material_scope_or_assumption_change":
             observed_material_change = True
+            observed_high_risk_checkpoints.clear()
         if ev.get("type") == "batch_complete":
             # Optional worker confidence signal: bounded review-triage metadata
             # only, never authority. Reset from every batch_complete so
@@ -592,6 +593,8 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
             if checkpoint_bindings.get(key) == digest
         }
         state.acknowledged_high_risk_checkpoints = sorted(state.checkpoint_approvals)
+        if state.pending_high_risk_checkpoint not in checkpoint_bindings:
+            state.pending_high_risk_checkpoint = None
     for key, digest in checkpoint_bindings.items():
         existing = state.checkpoint_approvals.get(key, state.carried_checkpoints.get(key))
         if existing is not None and existing != digest:

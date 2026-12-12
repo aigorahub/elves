@@ -5689,9 +5689,11 @@ def _read_events(
             continue
         if event.get("type") in TERMINAL_EVENT_TYPES:
             seen_terminal = True
-        if event.get("type") == "material_scope_or_assumption_change" and checkpoint_bindings is not None:
-            scope_digest = _identity_digest({"previous": scope_digest, "change": event})
-            checkpoint_bindings.clear()
+        if event.get("type") == "material_scope_or_assumption_change":
+            seen_high_risk_checkpoints.clear()
+            if checkpoint_bindings is not None:
+                scope_digest = _identity_digest({"previous": scope_digest, "change": event})
+                checkpoint_bindings.clear()
         if event.get("type") == "high_risk_checkpoint":
             seen_high_risk_checkpoints.add(str(event.get("checkpoint_id")))
             # Bind the original event before omitting text from the public view.
@@ -7392,6 +7394,8 @@ def reconcile_full_run_with_git(
         allow_partial_final=state.exit_code == 0 or observed_clean,
         repo_root=Path(repo_root),
     )
+    if any(event["type"] == "material_scope_or_assumption_change" for event in events):
+        raise ValidationIssue("full_run_material_change", "A material change requires driver review")
     observed_high_risk_checkpoints = set(state.carried_checkpoints) | {
         str(event.get("checkpoint_id"))
         for event in events
