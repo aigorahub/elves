@@ -375,6 +375,18 @@ MID_SECTION = """# Project Learnings
 
 
 class LedgerEntryBoundaryTests(unittest.TestCase):
+    def test_retiring_a_fenced_update_preserves_the_next_retired_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Rules\n- [L1] one\n- [L2] two\n")
+            ll.apply_edits(path, [{"action": "update", "id": "L1", "reason": "r",
+                                   "text": "lesson\n~~~sh\necho ok\n~~~"}])
+            updated = path.read_bytes()
+            for item in ("L1", "L2"):
+                ll.apply_edits(path, [{"action": "retire", "id": item, "reason": "old"}])
+            self.assertEqual(ll.rollback_last(path)["id"], "L2")
+            self.assertEqual(ll.rollback_last(path)["id"], "L1")
+            self.assertEqual(path.read_bytes(), updated)
+
     def test_undo_keeps_nested_fences_and_precedes_standalone_examples(self):
         for action in ("update", "retire"):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:

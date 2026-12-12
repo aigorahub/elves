@@ -480,6 +480,14 @@ def _recover(path: Path, request: str | None = None) -> dict[str, Any] | None:
     return receipt["result"]
 
 
+def _with_annotation(text: str, suffix: str, newline: str) -> str:
+    # Markdown permits only whitespace after a closing fence. Appending
+    # metadata there would hide subsequent entries inside the example.
+    if re.fullmatch(r"[ \t]*(?:~{3,}|`{3,})[ \t]*", re.split(r"\r\n?|\n", text)[-1]):
+        return text + newline + "  " + suffix.lstrip()
+    return text + suffix
+
+
 def _render_created_line(
     entry_id: int, text: str, evidence: str, expect: str | None
 ) -> str:
@@ -487,7 +495,7 @@ def _render_created_line(
     suffix = f" (evidence: {evidence})"
     if expect:
         suffix += f" (expect: {expect})"
-    return f"- [L{entry_id}] [{today}] {text}{suffix}"
+    return f"- [L{entry_id}] [{today}] " + _with_annotation(text, suffix, "\n")
 
 
 def _ensure_section_heading(lines: list[str], section: str) -> list[str]:
@@ -761,7 +769,7 @@ def apply_edits(
                     lines[start:start] = _lines(after["line"] + before["ending"])
                 else:
                     reason = _entry_text(str(edit["reason"]).strip(), newline)
-                    after["line"] = before["line"] + " -> retired because " + reason
+                    after["line"] = _with_annotation(before["line"], " -> retired because " + reason, newline)
                     after["section"] = RETIRED_HEADING
                     length = len(lines)
                     lines = _ensure_section_heading(lines, RETIRED_HEADING)
