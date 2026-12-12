@@ -1080,6 +1080,11 @@ class LeaseStore:
         )
         host_path = Path(host_checkout).resolve()
         worker_path = Path(worker_checkout).resolve()
+        if host_path != self.repo_root:
+            raise ValidationIssue(
+                "lease_host_mismatch",
+                "Prepare the lease in the host checkout that owns its recovery",
+            )
         if host_path == worker_path:
             raise ValidationIssue(
                 "worker_checkout_not_isolated",
@@ -1496,12 +1501,12 @@ class LeaseStore:
                 "audit_evidence_not_ok",
                 "Cannot trust audit evidence when evidence.ok is not exactly true",
             )
-        if str(evidence.get("lease_id") or "") != lease.lease_id:
+        if evidence.get("lease_id") != lease.lease_id:
             raise ValidationIssue(
                 "audit_evidence_lease_mismatch",
                 "Audit evidence lease_id does not match store lease",
             )
-        if str(evidence.get("base_head") or "") != lease.base_head:
+        if evidence.get("base_head") != lease.base_head:
             raise ValidationIssue(
                 "audit_evidence_base_mismatch",
                 "Audit evidence base_head does not match store lease",
@@ -1758,6 +1763,8 @@ class LeaseStore:
         current = self.get(lease.lease_id)
         if current.state != LeaseState.AUDITED_PASS or current.exported_patch_dir is not None:
             raise ValidationIssue("export_path_immutable", "A patch directory is already reserved")
+        if lease != current or Path(current.host_checkout) != self.repo_root:
+            raise ValidationIssue("export_lease_mismatch", "Export reservation requires the current host lease")
         current.exported_patch_dir = str(directory)
         return self.save(current, expected_revision=lease.revision)
 

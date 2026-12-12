@@ -102,6 +102,7 @@ from cobbler_runtime.audit import (  # noqa: E402
     export_binary_patches,
     host_apply_check,
     host_import_patches,
+    observed_commands_digest,
     normalize_worker_credential_grant_names,
     validate_worker_pre_snapshot,
     verify_patch_manifest,
@@ -2034,13 +2035,16 @@ def cmd_worker(args: argparse.Namespace) -> int:
                 set(collect_secret_env_values()) | set(verified_grant_values)
             )
             if accepted:
-                if args.observed_command:
+                receipt = store._read_verified_audit_evidence(lease)
+                if (args.observed_command and receipt.get("observed_commands_digest")
+                        != observed_commands_digest(args.observed_command)):
                     raise ValidationIssue(
                         "audit_replay_new_observations",
                         "An accepted audit cannot incorporate further command observations",
                     )
-                receipt = store._read_verified_audit_evidence(lease)
                 audit = {k: v for k, v in receipt.items() if k not in {"evidence_digest", "pre_snapshots"}}
+                # Old receipts recorded an empty list even without samples.
+                audit.setdefault("process_check", "unavailable")
                 if args.json:
                     return _emit_json(
                         {"ok": True, "audit": audit, "mutated_repo": False},

@@ -21,7 +21,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -1085,6 +1085,12 @@ class VerifiedPatchBundle:
         return [self.output_dir / name for name, _data in self.patches]
 
 
+def observed_commands_digest(commands: Sequence[str]) -> str:
+    # Bind the exact sequence without persisting command lines or credentials.
+    data = json.dumps(list(commands), separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
 @dataclass
 class AuditResult:
     ok: bool
@@ -1110,6 +1116,7 @@ class AuditResult:
     patch_paths: list[str] = field(default_factory=list)
     audited_git_surfaces: dict[str, Any] = field(default_factory=dict)
     patch_transport_digests: list[dict[str, str]] = field(default_factory=list)
+    observed_commands_digest: str | None = None
     _proof_digest: str | None = field(default=None, init=False, repr=False, compare=False)
     _proof_token: object | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -1133,6 +1140,7 @@ class AuditResult:
             "symlink_escapes": list(self.symlink_escapes),
             "out_of_scope_paths": list(self.out_of_scope_paths),
             "forbidden_actions_seen": list(self.forbidden_actions_seen),
+            "observed_commands_digest": self.observed_commands_digest,
             "process_check": self.process_check,
             "process_leaks": list(self.process_leaks),
             "patch_paths": list(self.patch_paths),
@@ -2910,7 +2918,10 @@ def audit_lease_turn(
     # violations: persisting the raw command would turn the audit log, lease
     # rejection reason, and CLI JSON into an exfiltration channel for URL
     # credentials or other command-line secrets.
-    for command in observed_commands or []:
+    commands = list(observed_commands or [])
+    if commands:
+        result.observed_commands_digest = observed_commands_digest(commands)
+    for command in commands:
         profile = classify_worker_command(command)
         # Extract subcommand roughly
         parts = command.split()
@@ -3004,12 +3015,21 @@ def export_binary_patches(
             f"Export refused from lease state `{lease.state.value}`",
             path=f"leases.{lease.lease_id}.state",
         )
+    if require_audited_pass:
+        lease_store = lease_store or LeaseStore(Path(lease.host_checkout))
+        current = lease_store.get(lease.lease_id)
+        # A library caller can still hold the object that made the reservation.
+        # Accept only that single update, never a different session or grant.
+        if (lease.state.value == "audited_pass" and lease.exported_patch_dir is None
+                and current.exported_patch_dir is not None):
+            lease = replace(lease, exported_patch_dir=current.exported_patch_dir,
+                            updated_at=current.updated_at, revision=lease.revision + 1)
+        if lease != current or Path(lease.host_checkout) != lease_store.repo_root:
+            raise ValidationIssue("export_lease_mismatch", "Export requires the matching host lease")
     _check_export_path(lease, output_dir)
     persisted_evidence: dict[str, Any] | None = None
     if require_audited_pass:
-        persisted_evidence = LeaseStore(
-            Path(lease.host_checkout)
-        )._read_verified_audit_evidence(lease)
+        persisted_evidence = lease_store._read_verified_audit_evidence(lease)
     if audit_evidence is not None:
         if not audit_evidence.get("ok"):
             raise ValidationIssue(
@@ -3225,9 +3245,10 @@ def _read_verified_patch_bundle(
 ) -> VerifiedPatchBundle:
     """Verify and retain one immutable ordered export from descriptor reads."""
     _check_export_path(lease, output_dir)
-    persisted_evidence = LeaseStore(
-        Path(lease.host_checkout)
-    )._read_verified_audit_evidence(lease)
+    store = LeaseStore(Path(lease.host_checkout))
+    # Older reader objects can predate the destination reservation.
+    _check_export_path(store.get(lease.lease_id), output_dir)
+    persisted_evidence = store._read_verified_audit_evidence(lease)
     live_surfaces = assert_audited_git_surfaces(
         Path(lease.worker_checkout),
         persisted_evidence,
@@ -3257,7 +3278,7 @@ def _read_verified_patch_bundle(
             "patch_manifest_fields_mismatch",
             "chain.json fields do not match the canonical manifest schema",
         )
-    supplied_manifest_digest = str(manifest.get("manifest_digest") or "")
+    supplied_manifest_digest = manifest.get("manifest_digest")
     canonical = {k: v for k, v in manifest.items() if k != "manifest_digest"}
     expected_manifest_digest = hashlib.sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -3267,15 +3288,13 @@ def _read_verified_patch_bundle(
             "patch_manifest_digest_mismatch",
             "chain.json digest does not match its canonical payload",
         )
-    if str(manifest.get("lease_id") or "") != lease.lease_id:
+    if manifest.get("lease_id") != lease.lease_id:
         raise ValidationIssue("patch_manifest_lease_mismatch", "Manifest lease id mismatch")
-    if str(manifest.get("base_head") or "") != lease.base_head:
+    if manifest.get("base_head") != lease.base_head:
         raise ValidationIssue("patch_manifest_base_mismatch", "Manifest base head mismatch")
-    if str(manifest.get("worker_tip") or "") != str(lease.worker_tip or ""):
+    if manifest.get("worker_tip") != lease.worker_tip:
         raise ValidationIssue("patch_manifest_tip_mismatch", "Manifest audited tip mismatch")
-    if str(manifest.get("audit_evidence_digest") or "") != str(
-        lease.audit_evidence_digest or ""
-    ):
+    if manifest.get("audit_evidence_digest") != lease.audit_evidence_digest:
         raise ValidationIssue(
             "patch_manifest_audit_digest_mismatch",
             "Manifest is not bound to the lease's immutable audit evidence",
@@ -3335,7 +3354,7 @@ def _read_verified_patch_bundle(
             )
         path = out / name
         digest = hashlib.sha256(data).hexdigest()
-        if str(digests.get(name) or "") != digest:
+        if digests.get(name) != digest:
             raise ValidationIssue(
                 "patch_manifest_patch_digest_mismatch",
                 "Patch bytes do not match chain.json",
