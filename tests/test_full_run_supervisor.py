@@ -7556,10 +7556,45 @@ class FullRunLifecycleTests(unittest.TestCase):
         tracked = str(os.getpid())
         journal = {"session_id": self.session, "attempt": state.attempt,
                    "processes": {tracked: full_run_module._process_start_time(os.getpid())}}
-        (root / "supervised.json").write_text(json.dumps(journal))
-        with self.assertRaisesRegex(ValidationIssue, tracked):
-            stop_full_run(self.repo, session_id=self.session)
-        self.assertIsNone(load_state(self.repo, self.session).interruption_evidence)
+        for name in (".supervised.123.45", "supervised.json"):
+            with self.subTest(name=name):
+                (root / name).write_text(json.dumps(journal))
+                monitor_full_run(self.repo, session_id=self.session)
+                self.assertIn(tracked, load_state(self.repo, self.session).blocker)
+                with self.assertRaisesRegex(ValidationIssue, tracked):
+                    stop_full_run(self.repo, session_id=self.session)
+                self.assertIsNone(load_state(self.repo, self.session).interruption_evidence)
+                (root / name).unlink()
+
+    def test_missing_exit_does_not_hide_a_new_ref_change(self):
+        self._lost_supervisor()
+        monitor_full_run(self.repo, session_id=self.session)
+        subprocess.run(["git", "tag", "other"], cwd=self.repo, check=True)
+        stop_full_run(self.repo, session_id=self.session)
+        state = load_state(self.repo, self.session)
+        self.assertIsNone(state.interruption_evidence)
+        self.assertEqual(state.next_action, "driver_wake_safety_tripwire")
+
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
+    def test_fresh_checkpoint_after_scope_change_survives_poll(self):
+        m = full_run_module
+        state = self._lost_supervisor()
+        state.planned_high_risk_checkpoints = ["proof"]
+        state.driver_ack_verifier = m.driver_ack_verifier(state)
+        m.save_state(self.repo, state)
+        common = dict(timestamp=m._utc_now(), branch=self.branch, head=self.start_head,
+                      session_id=self.session, batch=1, summary="updated scope")
+        change = dict(common, type="material_scope_or_assumption_change",
+                      change_id="change", change_kind="assumption")
+        proof = dict(common, type="high_risk_checkpoint", checkpoint_id="proof")
+        path = full_run_root(self.repo, self.session) / "events.jsonl"
+        path.write_text(json.dumps(change) + "\n" + json.dumps(proof) + "\n")
+        with mock.patch.object(m, "verify_fingerprint", return_value=(True, "fixture")):
+            monitor_full_run(self.repo, session_id=self.session)
+            monitor_full_run(self.repo, session_id=self.session, acknowledge_high_risk_checkpoint="proof")
+            for force in (False, True):
+                monitor_full_run(self.repo, session_id=self.session, force_full=force)
+                self.assertEqual(load_state(self.repo, self.session).acknowledged_high_risk_checkpoints, ["proof"])
 
     def test_lost_supervisor_requires_absent_domain_and_preserves_failed_stop(self):
         state = self._lost_supervisor()
