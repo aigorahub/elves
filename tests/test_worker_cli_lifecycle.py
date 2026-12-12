@@ -161,6 +161,146 @@ class WorkerCliLifecycleTests(unittest.TestCase):
         _git(worker, "add", "--", "src/app.py")
         _git(worker, "commit", "-m", "[worker · Implement] update app", "--", "src/app.py")
 
+    def test_abandon_prepared_requires_inactive_owner_and_exact_host_decision(self):
+        for live in (False, True):
+            with self.subTest(live=live), tempfile.TemporaryDirectory() as tmp:
+                host, worker, head, qualification = self._checkout(Path(tmp))
+                store = LeaseStore(host)
+                kwargs = dict(lease_id="stranded", host_checkout=str(host),
+                              worker_checkout=str(worker), session_id=GROK_TEST_SESSION_ID,
+                              base_head=head, adapter="grok-build", profile="grok-build-write",
+                              allowed_paths=["src/"], qualification_evidence=json.loads(qualification.read_text()))
+                if live:
+                    store.prepare(**kwargs)
+                else:
+                    # Stop the actual publisher before activation and reap its PID.
+                    subprocess.run([
+                        sys.executable, "-c",
+                        "import json, os, sys; sys.path.insert(0, sys.argv[1]); "
+                        "from cobbler_runtime.leases import LeaseStore; "
+                        "from pathlib import Path; LeaseStore(Path.cwd()).prepare(**json.loads(sys.argv[2])); "
+                        "os._exit(0)", str(SCRIPTS), json.dumps(kwargs),
+                    ], cwd=host, check=True, timeout=15)
+                original = store.get("stranded")
+                args = ("worker", "abandon-prepared", "--repo-root", str(host), "--json",
+                        "--lease-id", "stranded", "--session-id", GROK_TEST_SESSION_ID,
+                        "--expected-revision", str(original.revision))
+                denied = _run(host, sys.executable, str(CLI), *args, check=False)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertEqual(store.get("stranded"), original)
+                reason = ("--reason", "Host verified the prepare process exited before launch")
+                if live:
+                    denied = _run(host, sys.executable, str(CLI), *args, *reason, check=False)
+                    self.assertNotEqual(denied.returncode, 0)
+                    self.assertEqual(store.get("stranded"), original)
+                    continue
+                result, payload = self._cli(host, *args, *reason)
+                self.assertEqual(result.returncode, 0, payload)
+                self.assertEqual(store.get("stranded").state, LeaseState.REJECTED)
+                self._prepare(host, worker, head, qualification, lease_id="successor")
+                active = store.get("successor")
+                wrong = tuple("successor" if arg == "stranded" else arg for arg in args[:-1])
+                refused, _ = self._cli(host, *wrong, str(active.revision), *reason)
+                self.assertNotEqual(refused.returncode, 0)
+                self.assertEqual(store.get("successor"), active)
+
+    def test_audit_replay_preserves_the_verified_receipt_and_export(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host, worker, head, qualification = self._checkout(Path(tmp))
+            self._prepare(host, worker, head, qualification, lease_id="reply")
+            self._worker_commit(worker)
+            args = ("--repo-root", str(host), "--json", "--lease-id", "reply")
+            first, saved = self._cli(host, "worker", "audit", *args)
+            self.assertEqual(first.returncode, 0, saved)
+            store = LeaseStore(host)
+            accepted = store.get("reply")
+            retry, payload = self._cli(host, "worker", "audit", *args)
+            self.assertEqual(store.get("reply"), accepted)
+            self.assertEqual(retry.returncode, 0, payload)
+            self.assertEqual(payload["audit"], saved["audit"])
+            exported, payload = self._cli(host, "worker", "export", *args,
+                                          "--output-dir", str(Path(tmp) / "patches"))
+            self.assertEqual(exported.returncode, 0, payload)
+            self.assertEqual(payload["audit"]["evidence_digest"], accepted.audit_evidence_digest)
+
+    def test_delayed_audit_failure_cannot_reject_a_later_revision(self):
+        import cobbler_agents
+
+        with tempfile.TemporaryDirectory() as tmp:
+            host, worker, head, qualification = self._checkout(Path(tmp))
+            self._prepare(host, worker, head, qualification, lease_id="stale")
+            self._worker_commit(worker)
+            args = ("worker", "audit", "--repo-root", str(host), "--json", "--lease-id", "stale")
+
+            def lose_reply(*_args, **_kwargs):
+                result, payload = self._cli(host, *args)
+                self.assertEqual(result.returncode, 0, payload)
+                raise OSError("older audit lost the storage response")
+
+            with mock.patch.object(cobbler_agents, "build_audit_evidence", side_effect=lose_reply):
+                with self.assertRaises(OSError):
+                    cobbler_agents.main(list(args))
+            self.assertEqual(LeaseStore(host).get("stale").state, LeaseState.AUDITED_PASS)
+
+    def test_checked_retry_uses_the_same_bundle_and_allows_one_clean_import(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            host, worker, head, qualification = self._checkout(Path(tmp))
+            self._prepare(host, worker, head, qualification, lease_id="repeat")
+            self._worker_commit(worker)
+            args = ("--repo-root", str(host), "--json", "--lease-id", "repeat")
+            result, body = self._cli(host, "worker", "audit", *args)
+            self.assertEqual(result.returncode, 0, body)
+            out = Path(tmp) / "patches"
+            export = ("worker", "export", *args, "--output-dir", str(out))
+            result, body = self._cli(host, *export)
+            self.assertEqual(result.returncode, 0, body)
+            self.assertEqual(LeaseStore(host).get("repeat").state, LeaseState.EXPORTED)
+            denied, _ = self._cli(host, "worker", "import", *args)
+            self.assertNotEqual(denied.returncode, 0)
+            patch = Path(body["patches"][0])
+            original = patch.read_bytes()
+            patch.write_bytes(original + b"changed")
+            denied, _ = self._cli(host, *export, "--host-apply-check")
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertEqual(patch.read_bytes(), original + b"changed")
+            patch.write_bytes(original)
+            before = {p: (p.stat().st_ino, p.read_bytes()) for p in out.iterdir()}
+            retry, body = self._cli(host, *export, "--host-apply-check")
+            self.assertEqual(retry.returncode, 0, body)
+            self.assertEqual(LeaseStore(host).get("repeat").state, LeaseState.APPLY_CHECKED)
+            again, _ = self._cli(host, *export, "--host-apply-check")
+            self.assertEqual(again.returncode, 0)
+            self.assertEqual(before, {p: (p.stat().st_ino, p.read_bytes()) for p in out.iterdir()})
+            imported, body = self._cli(host, "worker", "import", *args)
+            self.assertEqual(imported.returncode, 0, body)
+            self.assertEqual(_git(host, "write-tree"), _git(worker, "rev-parse", "HEAD^{tree}"))
+            duplicate, _ = self._cli(host, "worker", "import", *args)
+            self.assertNotEqual(duplicate.returncode, 0)
+
+    def test_export_interruption_before_receipt_preserves_path_and_patch_bytes(self):
+        import cobbler_agents
+
+        with tempfile.TemporaryDirectory() as tmp:
+            host, worker, head, qualification = self._checkout(Path(tmp))
+            self._prepare(host, worker, head, qualification, lease_id="interrupted")
+            self._worker_commit(worker)
+            args = ("--repo-root", str(host), "--json", "--lease-id", "interrupted")
+            result, body = self._cli(host, "worker", "audit", *args)
+            self.assertEqual(result.returncode, 0, body)
+            out = Path(tmp) / "patches"
+            export = ("worker", "export", *args, "--output-dir")
+            with mock.patch.object(LeaseStore, "mark_exported", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    cobbler_agents.main([*export, str(out)])
+            identity = (out / "chain.json").stat().st_ino
+            done, body = self._cli(host, *export, str(out), "--host-apply-check")
+            self.assertEqual(done.returncode, 0, body)
+            self.assertEqual((out / "chain.json").stat().st_ino, identity)
+            other = Path(tmp) / "other"
+            denied, _ = self._cli(host, *export, str(other))
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertFalse(other.exists())
+
     def test_prepare_audit_export_apply_check_integrate_refresh(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -180,6 +320,7 @@ class WorkerCliLifecycleTests(unittest.TestCase):
                 lease_id,
             )
             self.assertEqual(result.returncode, 0, payload)
+            self.assertEqual(payload["audit"]["process_check"], "unavailable")
             self.assertTrue(payload["audit"]["ok"])
 
             patch_dir = root / "patches"
