@@ -2288,7 +2288,8 @@ def respond(req, **kwargs):
             Path("running").touch()
             data = {"status": "running"}
         if case.startswith("waiting-"): data = {"status": "waiting"}
-        if case.startswith("error-"): data = {"status": "error"}
+        if case.startswith("error-") or (case == "fallback" and first):
+            data = {"status": "error"}
         if case == "other-detail": data = {"data": {"task": {"id": "foreign", **data}}}
     elif path == "/task.listMessages":
         if case == "timeout": signal.raise_signal(signal.SIGALRM)
@@ -2417,6 +2418,15 @@ urllib.request.urlopen = respond
         saved = json.loads(self.manifest.read_text())
         self.assertEqual(saved["synthesis_task"]["id"], "t3")
         self.assertIn("old", [task["id"] for task in saved["failed_task_attempts"]])
+
+    def test_successful_repairs_after_wide_error_reuse_their_summary(self):
+        first = self.invoke("fallback", "--wide", *self.args)
+        self.assertEqual(first.returncode, 0, first.stderr)
+        calls = (self.root / "calls").read_text()
+        self.assertEqual(calls.count("/task.create"), 3)
+        retry = self.invoke("fallback")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual((self.root / "calls").read_text().count("/task.create"), 3)
 
     def test_waiting_item_changes_after_a_running_poll(self):
         first = self.invoke("waiting", "--fanout", *self.args)

@@ -1183,7 +1183,9 @@ def _orchestrate(
         settling = task is synthesis and task["status"] not in TERMINAL_STATUSES
         # A legacy summary can refer to a waiting item. Track its input
         # through intermediate polls and interrupted reads, before any save.
-        if synthesis and task is not synthesis and task["status"] != "stopped":
+        # A failed Wide main can already have a complete fallback. Its
+        # error is stable and does not change the inputs to that summary.
+        if synthesis and task is not synthesis and task["status"] not in {"stopped", "error"}:
             synthesis["obsolete"] = True
         if legacy or settling or task["status"] in {"result_pending", "waiting"}:
             if max_wait == 0:
