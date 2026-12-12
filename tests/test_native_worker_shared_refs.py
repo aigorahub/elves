@@ -90,6 +90,7 @@ class SharedRefsTests(unittest.TestCase):
             self.assertEqual(failed["spawn_stage"], "not_started")
         self.assertEqual(self.launch(self.repo, "fresh")["status"], "running")
 
+    @mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
     def test_missing_identity_is_terminal_and_distinct_run_binds_source(self):
         self.git(self.repo, "config", "--unset", "user.email")
         script = self.root / "local.py"

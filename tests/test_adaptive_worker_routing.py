@@ -906,21 +906,13 @@ class NativeWorkerGrammarTests(unittest.TestCase):
             }
             state_path.write_text(json.dumps(running), encoding="utf-8")
             state_path.chmod(0o600)
-            original_read_text = Path.read_text
-            reads = 0
-
-            def terminal_after_brief_delay(path: Path, *args: object, **kwargs: object) -> str:
-                nonlocal reads
-                if path == state_path:
-                    reads += 1
-                    if reads == 3:
-                        return json.dumps({**running, "status": "complete", "exit_code": 0})
-                return original_read_text(path, *args, **kwargs)
+            def publish_terminal(*args, **kwargs):
+                state_path.write_text(json.dumps({**running, "status": "complete", "exit_code": 0}))
+                raise ProcessLookupError
 
             with (
                 mock.patch("cobbler_runtime.native_worker._process_start", return_value=None),
-                mock.patch("cobbler_runtime.native_worker.os.kill", side_effect=ProcessLookupError),
-                mock.patch.object(Path, "read_text", terminal_after_brief_delay),
+                mock.patch("cobbler_runtime.native_worker.os.kill", side_effect=publish_terminal),
             ):
                 status = native_worker_status(root, "terminal-race")
 
@@ -1192,6 +1184,7 @@ class NativeWorkerGrammarTests(unittest.TestCase):
                 sys.executable, str(cli), "native-worker", "launch", "--host", "fixture",
                 "--worktree", str(root), "--effort", "low", "--model", "fixture-model",
                 "--fixture-script", str(fixture), "--repo-root", str(root), "--run-id", "fixture-run",
+                "--session-id", "fixture-thread",
                 "--packet", str(packet), "--json",
             ]
             launched = subprocess.run(command, text=True, capture_output=True, check=False)

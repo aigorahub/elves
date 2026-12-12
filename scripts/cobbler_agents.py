@@ -1260,7 +1260,7 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
             return _emit_json({"ok": False, "issues": [{"code": "native_worker_launch_failed", "message": str(issue)}]}, exit_code=1)
         started = state.get("spawn_stage") != "not_started"
         payload = {
-            "ok": started,
+            "ok": started and state.get("status") != "failed",
             "worker": state,
             "prewalk": {
                 "requested": args.prewalk,

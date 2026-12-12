@@ -1660,6 +1660,21 @@ def _repository_native_worker_runs(
     return runs
 
 
+def _native_group_pending(state):
+    pid = state.get("pid")
+    if not state.get("launch_id") or state.get("group_closed") or type(pid) is not int or pid <= 0:
+        return False
+    try:
+        # The leader may have exited while its children still own the checkout.
+        # Probe only. A numeric group from disk never grants signal authority.
+        os.killpg(pid, 0)
+    except ProcessLookupError:
+        return False
+    except (OSError, OverflowError):
+        pass
+    return True
+
+
 def _check_shared_refs_active_run(
     worktree: Path, run_id: str, *, repo_root: Path | None = None,
 ) -> None:
@@ -1670,16 +1685,20 @@ def _check_shared_refs_active_run(
     ):
         status = other.get("status")
         if status in _NATIVE_WORKER_TERMINAL_STATUSES:
-            if (other.get("child_reaped") is not True and other.get("pid") is not None
+            if _native_group_pending(other) or (other.get("child_reaped") is not True and other.get("pid") is not None
                     and _process_identity_matches(other["pid"], other.get("pid_start")) is not False):
                 raise ValidationIssue("native_worker_shared_refs_active_run",
                                       "A recorded terminal worker still has an unresolved child")
             continue
-        if other.get("launch_id") and other.get("spawn_stage") in {"parent_pending", "awaiting_release", "reaped"}:
-            # Only this protocol can prove that a missing PID never had permission to execute.
+        if other.get("launch_id"):
+            # The guide PID can be replaced by execution between the directory
+            # scan and the locked read. Only the latter can release ownership.
             reconciled = native_worker_status(Path(other["recorded_worktree"]), other["run_id"])
-            if reconciled["status"] in _NATIVE_WORKER_TERMINAL_STATUSES:
+            if (reconciled["status"] in _NATIVE_WORKER_TERMINAL_STATUSES
+                    and not reconciled.get("outstanding_child")):
                 continue
+            raise ValidationIssue("native_worker_shared_refs_active_run",
+                                  "Another native worker still owns this repository")
         # A crashed supervisor can leave an active status on disk forever.
         # Missing pid info (for example staged or launching) is not dead.
         # An unrecognized status is not exempt, even when both processes are gone.
@@ -1775,11 +1794,13 @@ def _write_private_json(path: Path, data: dict[str, Any]) -> None:
         raise
 
 
-def _process_start(pid: int) -> str | None:
+def _process_start(pid: int, *, legacy=False) -> str | None:
     try:
         result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, check=False, timeout=5)
-        return result.stdout.strip() or None
+                                capture_output=True, text=True, check=False, timeout=5,
+                                env=None if legacy else {**os.environ, "TZ": "UTC", "LC_ALL": "C"})
+        value = result.stdout.strip()
+        return (value if legacy else "UTC:" + value) if value else None
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -1789,9 +1810,13 @@ def _process_identity_matches(pid_value: object, expected_start: object) -> bool
     if type(pid_value) is not int or pid_value <= 0:
         return None
     pid = pid_value
-    observed_start = _process_start(pid)
+    legacy = bool(expected_start and not str(expected_start).startswith("UTC:"))
+    observed_start = _process_start(pid, legacy=True) if legacy else _process_start(pid)
     if observed_start is not None:
-        return observed_start == expected_start if expected_start else None
+        if observed_start == expected_start:
+            return True
+        # An old local-time stamp has no timezone. A mismatch cannot prove exit.
+        return None if legacy or not expected_start else False
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -2315,7 +2340,7 @@ os.execvpe(sys.argv[2], sys.argv[2:], os.environ)
 @contextmanager
 def _bound_native_child(path, state, argv, **kwargs):
     _check_native_stop(path, state)
-    state.update(spawn_stage="awaiting_release", pid=None, pid_start=None, child_reaped=False)
+    state.update(spawn_stage="awaiting_release", pid=None, pid_start=None, child_reaped=False, group_closed=False)
     _publish_phase(path, state)
     reader, writer = os.pipe()
     child = None
@@ -2345,6 +2370,9 @@ def _bound_native_child(path, state, argv, **kwargs):
                         child.kill()
                     child.wait(timeout=5)
                 state.update(child_reaped=True, spawn_stage="reaped")
+                if _native_group_pending(state):
+                    raise ValidationIssue("native_worker_group_active", "Provider group still has live members")
+                state["group_closed"] = True
             finally:
                 for stream in (child.stdout, child.stderr):
                     if stream is not None:
@@ -3464,6 +3492,8 @@ def native_worker_status(repo_root: Path, run_id: str, *,
                 if state.get("pid") is not None and state.get("child_reaped") is not True:
                     state["outstanding_child"] = _process_identity_matches(
                         state["pid"], state.get("pid_start")) is not False
+                if _native_group_pending(state):
+                    state["outstanding_child"] = True
                 return state
             supervisor = _process_identity_matches(state.get("supervisor_pid"), state.get("supervisor_pid_start"))
             child = _process_identity_matches(state.get("pid"), state.get("pid_start"))
@@ -3474,8 +3504,16 @@ def native_worker_status(repo_root: Path, run_id: str, *,
             childless = before_provider or state.get("child_reaped") is True or (
                 status in {"transition_ready", "execution_backoff"} and not state.get("pid"))
             parent_lost = before_provider and state["spawn_stage"] == "parent_pending"
+            if supervisor is False and _native_group_pending(state):
+                return {**state, "supervisor_identity_matches": False, "process_identity_matches": child,
+                        "outstanding_child": True}
             if (status in _NATIVE_WORKER_ACTIVE_STATUSES and (parent_lost or supervisor is False)
                     and (childless or child is False)):
+                # Older supervisors publish without this lock. Never overwrite
+                # their final result after observing the old processes disappear.
+                latest = read_json(state_path, repo_root=repo_root)
+                if latest != state:
+                    return latest
                 _set_status(state, "failed")
                 state.update(exit_code=1, completed_at=datetime_now(), authority_verified=False,
                              failure_reason=("supervisor_and_child_identity_lost" if child is False
@@ -3536,12 +3574,15 @@ def follow_native_worker(repo_root: Path, run_id: str, *, wait: bool = True, out
     log_path = Path(state["follow_log"])
     offset = 0
     while True:
+        end = offset
         if log_path.is_file():
             with log_path.open("r", encoding="utf-8", errors="replace") as handle:
                 handle.seek(offset)
                 # Snapshot the current tail so a fast producer cannot prevent a deadline check.
                 end = os.fstat(handle.fileno()).st_size
                 while handle.tell() < end:
+                    if wait and time.monotonic() >= deadline:
+                        return {**state, "follow_timed_out": True}
                     position = handle.tell()
                     line = handle.readline()
                     if not line:
@@ -3566,7 +3607,11 @@ def follow_native_worker(repo_root: Path, run_id: str, *, wait: bool = True, out
                     output.write(f"[{label}] {event['line']}\n")
                 offset = handle.tell()
         state = native_worker_status(repo_root, run_id, stale_after_seconds=stale_after_seconds)
-        if not wait or state["status"] in _NATIVE_WORKER_TERMINAL_STATUSES:
+        if state["status"] in _NATIVE_WORKER_TERMINAL_STATUSES:
+            if log_path.is_file() and log_path.stat().st_size > end:
+                continue
+            return state
+        if not wait:
             return state
         if state.get("stale") or state.get("outstanding_child"):
             return state
