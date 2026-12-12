@@ -424,6 +424,8 @@ original packet and driver key. A live, uncertain or terminal attempt cannot
 resume this way. See [watchdog operations](references/operations-guide.md).
 For [native recovery](references/adaptive-worker-routing.md), keep the same
 session and branch. Link a distinct `--run-id` to the failed `--source-run-id`.
+Use the original `--session-id` with `--prewalk off`. Supply the execution
+route as `--model` and `--effort`. Omit the guide options.
 
 **Forbidden commands.** Never: `git reset --hard`, `git checkout .`, `git clean -fd`, force push,
 rebase on shared branches, `rm -rf` outside scope, operating on another agent's checkout.
@@ -436,8 +438,8 @@ any unexplained tip move is a collision and a Hard Stop.
 
 **Worktree lifecycle.** Staging records the created worktree path in `.elves-session.json`;
 after merge, confirm all writers stopped. From that worktree, the owner runs
-`./scripts/preflight.sh --gc-worktrees --release <full-tip>`. From the main
-checkout, run `./scripts/preflight.sh --gc-worktrees --path <worktree_path>`
+`"$ELVES_SKILL_ROOT/scripts/preflight.sh" --gc-worktrees --release <full-tip>`. From the main
+checkout, run `"$ELVES_SKILL_ROOT/scripts/preflight.sh" --gc-worktrees --path <worktree_path>`
 to preview. Use `--base <ref>` if the remote default is unclear. Add `--apply`
 to remove only clean, fully merged, fully pushed worktrees. Ignored evidence
 or unclear ownership blocks removal. Unregistered siblings stay in place.

@@ -146,9 +146,9 @@ opt-in for the current PR.
 9. After merge, the owner verifies the recorded `worktree_path` from `.elves-session.json`
    and confirms all writers have stopped. Creation records active ownership in the Git
    worktree directory. To release this checkout (including an older one), run
-   `./scripts/preflight.sh --gc-worktrees --release <full-tip>` inside it. This records
+   `"$ELVES_SKILL_ROOT/scripts/preflight.sh" --gc-worktrees --release <full-tip>` inside it. This records
    the owner's decision for that directory, branch and commit. Preserve ignored evidence
-   before release. From the main checkout, run `./scripts/preflight.sh --gc-worktrees --path <worktree_path>`
+   before release. From the main checkout, run `"$ELVES_SKILL_ROOT/scripts/preflight.sh" --gc-worktrees --path <worktree_path>`
    for a read-only report. The default target follows `origin/HEAD`. Use `--base <ref>`
    for an explicit target. Add `--apply` to remove. The separate gc helper rechecks the
    release and removes only clean, fully merged, fully pushed worktrees. Ignored files,
@@ -276,6 +276,8 @@ host) is separate from optional **`omp-cli` / `/omp` worker** routes under other
 required for Claude/Codex/Grok native runs (`references/omp-worker.md`).
 
 Before supervised prepare, keep `ELVES_DRIVER_ACK_KEY` private to the driver.
+The driver's watchdog needs the same key for reports and automatic resume
+when the run has a saved verifier. See `references/operations-guide.md`.
 Use it for checkpoint and remote ref acknowledgements. Keep it out of packets
 and push grants. After `full-run-stop` confirms interruption, use
 `implement full-run-launch --resume` with the stored session. For a clean exit
@@ -962,7 +964,7 @@ cleanup sequence. Independent review subagent when available. Then remove surviv
 log / `.elves-session.json` from the PR (keep plan by default; keep learnings). Post-cleanup tip
 attestation. Notify with report path. Merge only if authorized — regular merge commit only.
 After an authorized merge, follow step 9 to release the run's own `worktree_path` before using
-`./scripts/preflight.sh --gc-worktrees --path <worktree_path>`, report first, then `--apply`;
+`"$ELVES_SKILL_ROOT/scripts/preflight.sh" --gc-worktrees --path <worktree_path>`, report first, then `--apply`;
 the `cleanup.worktrees` preference in `config.json.example` records whether teardown runs
 on merge, stays report-only, or never runs.
 

@@ -1191,12 +1191,19 @@ python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" route-worker --json \
   native-worker follow --run-id "$RUN_ID"</code></pre>
         </div>
 
-        <p>Use <code>native-worker stop --run-id "$RUN_ID"</code> to request a stop.
-          Check the result for live children. To resume a failed native attempt, keep the
+        <p>Use <code>native-worker stop --run-id "$RUN_ID" --json</code> to request a stop.
+          Check <code>outstanding_child</code> and <code>stop_unverified</code> before you retry. To resume a failed native attempt, keep the
           session ID and branch. Give <code>native-worker launch</code> a new
-          <code>--run-id</code> and the failed <code>--source-run-id</code>.</p>
+          <code>--run-id</code> and the failed <code>--source-run-id</code>.
+          Keep the original <code>--host</code>, <code>--worktree</code> and
+          <code>--session-id</code>. Resume execution with <code>--prewalk off</code>.
+          Omit the guide options. Pass the original execution model and effort as
+          <code>--model</code> and <code>--effort</code>.</p>
         <p>For supervised Grok runs, set a private <code>ELVES_DRIVER_ACK_KEY</code> before
-          prepare. Keep it on the driver for checkpoint and remote ref acknowledgements.
+          prepare. The driver uses it for checkpoint and remote ref acknowledgements.
+          For a run with a saved verifier, the driver’s watchdog needs the same key
+          in both report and automatic resume modes. Load it from the host secret store
+          when the service starts. Keep it out of timer files, packets and workers.
           Use <code>--grant-grok-auth --grant-github-push</code> only for an authorized
           initial launch with that credential route. Follow the registered session.</p>
 
@@ -1287,8 +1294,8 @@ python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" route-worker --json \
 
         <h3>Worktree cleanup after merge</h3>
         <p>After merge, stop all writers. In the linked checkout, the owner runs
-          <code>./scripts/preflight.sh --gc-worktrees --release &lt;full-tip&gt;</code>.
-          From the main checkout, use <code>./scripts/preflight.sh --gc-worktrees</code>
+          <code>"$ELVES_SKILL_ROOT/scripts/preflight.sh" --gc-worktrees --release &lt;full-tip&gt;</code>.
+          From the main checkout, use <code>"$ELVES_SKILL_ROOT/scripts/preflight.sh" --gc-worktrees</code>
           with <code>--path &lt;worktree_path&gt;</code> to preview. The installed helper
           <code>worktree_gc.py</code> checks the remote default or an explicit <code>--base</code>.
           Add <code>--apply</code> to recheck the release and remove the clean, fully merged
@@ -1344,9 +1351,9 @@ open board.html</code></pre>
 
         <div class="code-block">
           <button class="copy" type="button" data-copy="v224-code">Copy</button>
-          <pre><code id="v224-code"># Reuse the same attempt ID if the evaluation reply is lost.
-python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" redrive record-failure --batch B3
-python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" redrive evaluate --batch B3 --budget 3 --attempt-id B3-2
+          <pre><code id="v224-code"># Evaluate the first failure once. It sets the baseline without a charge.
+# Reuse B3-1 for a lost reply. Use B3-2 only after a second failed attempt.
+python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" redrive evaluate --batch B3 --budget 3 --attempt-id B3-1
 
 # Learnings ledger: auditable, reversible durable memory (freehand files stay valid)
 python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" learnings validate --file learnings.md

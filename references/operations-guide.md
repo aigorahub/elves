@@ -18,6 +18,15 @@ Regenerate the templates after moving the interpreter or the installed skill.
 `continuity remove --session-id ID` keeps the logs. A single old configuration
 still works. Select the session explicitly when more than one exists.
 
+For a run with a saved driver verifier, the watchdog needs the original
+`ELVES_DRIVER_ACK_KEY` for both reports and automatic resume. The generated
+service files do not supply the key. Configure the service to start a private
+wrapper outside the repository. Have the wrapper load the key from the host
+secret store into its environment and execute the generated watchdog command
+with its original arguments. Keep the key out of the service files, packets
+and worker environment. If inspection reports `full_run_ack_authority_required`,
+restore that key before the next check.
+
 The watchdog inspects the saved interruption and current descendant commit without
 writing worker files. It never runs prepare. Use `implement full-run-stop` to
 record a verified interruption. Only `--auto-resume` permits a direct authenticated
