@@ -432,6 +432,19 @@ class LedgerEntryBoundaryTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
             self.assertTrue(retired.endswith(b"## Rules\r\n\r\n"))
 
+    def test_fenced_examples_are_neither_learnings_nor_migration_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            example = ("~~~~markdown\n- [2025-01-01] example\n## Retired Learnings\n~~~~\n")
+            actual = "- [2025-01-01] actual\n  proof\n"
+            path = _write(Path(tmp), "## Rules\n" + example + actual)
+            ll.migrate_file(path)
+            ll.regenerate_digest_file(path)
+            self.assertIn(example + "- [L1] " + actual[2:], path.read_text())
+            self.assertNotIn("example", path.read_text().split(ll.DIGEST_END)[0])
+            template = (REPO_ROOT / "references/learnings-template.md").read_text()
+            path.write_text(template + "\n## Rules\n- [L3] actual\n")
+            self.assertEqual(ll.validate_file(path)["managed_count"], 1)
+
     def test_rollback_refuses_a_changed_continuation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = _write(Path(tmp), "## Rules\n- [L1] initial\n")
@@ -455,6 +468,70 @@ class LedgerRecoveryTests(unittest.TestCase):
 
         with mock.patch.object(os, "replace", interrupt), self.assertRaises(InterruptedError):
             operation()
+
+    def test_rollback_retry_after_another_edit_keeps_the_new_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Rules\n- [L1] start\n")
+            edit = {"action": "update", "id": "L1", "text": "first", "reason": "r"}
+            ll.apply_edits(path, [edit], run_id="A")
+            target = json.loads(ll.history_path(path).read_text())["record_id"]
+            self.interrupt_after_replace(path, lambda: ll.rollback_last(path, run_id="A"))
+            ll.apply_edits(path, [dict(edit, text="second")], run_id="B")
+            history = ll.history_path(path).read_bytes()
+            result = ll.rollback_last(path, run_id="A")
+            self.assertEqual(result["rolled_back"], target)
+            self.assertEqual(path.read_text(), "## Rules\n- [L1] second\n")
+            self.assertEqual(ll.history_path(path).read_bytes(), history)
+            ll.rollback_last(path, run_id="B")
+            self.assertEqual(path.read_text(), "## Rules\n- [L1] start\n")
+
+    def test_digest_cannot_consume_interrupted_create_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Rules\n")
+            edits = [{"action": "create", "category": "Rules", "text": "one", "evidence": "a"}]
+            self.interrupt_after_replace(path, lambda: ll.apply_edits(path, edits, run_id="A"))
+            ll.regenerate_digest_file(path)
+            installed = path.read_bytes()
+            self.assertEqual(ll.apply_edits(path, edits, run_id="A")["ids"], ["L1"])
+            self.assertEqual(path.read_bytes(), installed)
+            self.assertEqual(ll.validate_file(path)["history_records"], 1)
+
+    def test_same_stem_files_restore_their_own_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = [Path(tmp) / name for name in ("notes.md", "notes.markdown")]
+            for path in files:
+                path.write_text(f"## Rules\n- [L1] {path.name}\n")
+                ll.apply_edits(path, [{"action": "update", "id": "L1", "text": "same", "reason": "r"}])
+            for path in files:
+                ll.rollback_last(path)
+                self.assertEqual(path.read_text(), f"## Rules\n- [L1] {path.name}\n")
+
+    def test_other_extension_cannot_replace_history_during_append(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "notes.md", Path(tmp) / "notes.txt"
+            for path in (first, second):
+                path.write_text("## Rules\n- [L1] original\n")
+            edits = [{"action": "update", "id": "L1", "text": "new", "reason": "r"}]
+            replace, flock = os.replace, fcntl.flock
+
+            def interleave(src, dst):
+                if Path(dst) == ll.history_path(first):
+                    # Attempt the second real file lock without waiting on our own writer.
+                    with mock.patch.object(os, "replace", replace), mock.patch.object(
+                            fcntl, "flock", lambda fd, op: flock(fd, op | fcntl.LOCK_NB)):
+                        try:
+                            ll.apply_edits(second, edits)
+                        except BlockingIOError:
+                            pass
+                replace(src, dst)
+
+            with mock.patch.object(os, "replace", interleave):
+                ll.apply_edits(first, edits)
+            if "original" in second.read_text():
+                ll.apply_edits(second, edits)
+            for path in (first, second):
+                ll.rollback_last(path)
+                self.assertIn("original", path.read_text())
 
     def test_apply_retry_after_text_replace_does_not_create_twice(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -604,6 +681,17 @@ class LedgerDriftGuardTests(unittest.TestCase):
             self.assertEqual(doc.entries[3].section, "Repo Conventions")
             self.assertFalse(doc.entries[3].retired)
             self.assertIn("second", doc.entries[3].text)
+
+    def test_first_digest_cannot_split_freehand_continuation_on_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = ("## Rules\n- [2026-01-01] freehand\n  original proof\n"
+                        "- [L2] two\n- [L3] three\n- [L4] four\n- [L5] five\n"
+                        "- [L1] one\n## Retired Learnings\n")
+            path = _write(Path(tmp), original)
+            ll.apply_edits(path, [{"action": "retire", "id": "L1", "reason": "old"}])
+            ll.regenerate_digest_file(path)
+            ll.rollback_last(path)
+            self.assertTrue(path.read_text().endswith(original), path.read_text())
 
     def test_freehand_lines_above_cannot_retire_restored_entry(self) -> None:
         # Freehand insertions above the entry's section between apply and
