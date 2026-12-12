@@ -8160,7 +8160,8 @@ class FullRunLifecycleTests(unittest.TestCase):
 
             reconstructed = reconstruct_missing_report(
                 self.repo, session_id=self.session, host_tests_pass=True,
-                available_facts={"acceptance": {"B1-A1": "host verified the fixture commit"}},
+                available_facts={"acceptance": {"B1-A1": "host verified the fixture commit",
+                                                 "M-A1": "host verified the restored origin and branch"}},
             )
             self.assertTrue(reconstructed["ok"], reconstructed)
             subprocess.run(

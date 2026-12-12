@@ -6818,6 +6818,11 @@ def write_report(repo_root: Path, session_id: str, report: Mapping[str, Any]) ->
         pass
     return path
 
+def _reconstruction_refusal(session_id, *reasons):
+    return {"ok": False, "session_id": session_id, "next_action": "driver_wake_error",
+            "refused_reasons": list(reasons)}
+
+
 @_locked_full_run
 def reconstruct_missing_report(
     repo_root: Path,
@@ -6902,27 +6907,24 @@ def reconstruct_missing_report(
         commit_rows.append(
             {"sha": sha, "subject": (subject_result.stdout or "").strip()}
         )
-    def refuse(*reasons: str) -> dict[str, Any]:
-        return {"ok": False, "session_id": session_id, "next_action": "driver_wake_error",
-                "refused_reasons": list(reasons)}
 
     if state.status in {"complete", "stopped", "failed"} or (
         state.status == "blocked" and state.next_action != "driver_wake_reconcile"
     ):
-        return refuse(state.blocker or "run_not_reconcilable")
+        return _reconstruction_refusal(session_id, state.blocker or "run_not_reconcilable")
     if state.adapter in {"devin-cli", "omp-cli"} and not (state.provider_session_id or "").strip():
-        return refuse("provider_session_id_missing")
+        return _reconstruction_refusal(session_id, "provider_session_id_missing")
     if state.adapter != "fixture":
         if state.launch_start_head != state.start_head or not verified_closed_exit(state):
-            return refuse("unverified_worker_exit_or_start")
+            return _reconstruction_refusal(session_id, "unverified_worker_exit_or_start")
         try:
             assert_feature_branch(worktree, state.branch)
             _assert_origin_binding(Path(repo_root), state, expected_feature_tip=tip)
         except ValidationIssue as issue:
-            return refuse(issue.code)
+            return _reconstruction_refusal(session_id, issue.code)
     launch_grants_verified, exact_secret_values = _launch_evidence_context(state)
     if not launch_grants_verified:
-        return refuse("unverified_launch_credentials")
+        return _reconstruction_refusal(session_id, "unverified_launch_credentials")
     root = full_run_root(repo_root, session_id)
     path = root / "report.json"
 
@@ -6942,7 +6944,7 @@ def reconstruct_missing_report(
         try:
             prior = _read_bounded_json_object(path, label="run report", repo_root=Path(repo_root))
         except (StorageError, ValidationIssue) as issue:
-            return refuse(issue.message)
+            return _reconstruction_refusal(session_id, issue.message)
         errors = validate_run_report(
             prior, expected_session_id=session_id, expected_branch=state.branch,
             expected_start_head=state.start_head, expected_run_id=_expected_run_id(session_id),
@@ -6951,20 +6953,20 @@ def reconstruct_missing_report(
             exact_secret_values=exact_secret_values, credential_grant_state=state,
         )
         if errors:
-            return refuse(*errors)
+            return _reconstruction_refusal(session_id, *errors)
         replay = (prior["status"] == "complete" and prior.get("provenance") == "host_reconstructed"
                   and (state.monitor_cache or {}).get("pending_reconstruction") == report_digest(prior))
         if (prior["status"] != "running" and not replay) or prior.get("blockers") or prior.get("remaining_risks"):
-            return refuse("worker_report_requires_review")
+            return _reconstruction_refusal(session_id, "worker_report_requires_review")
         for row in prior["acceptance"]:
             if state.acceptance_criteria.get(row["id"]) != row["criterion"]:
-                return refuse("partial_report_criterion_mismatch")
+                return _reconstruction_refusal(session_id, "partial_report_criterion_mismatch")
             if not row["met"]:
                 contested.add(row["id"])
 
     proof = (available_facts or {}).get("acceptance", {})
     if not isinstance(proof, Mapping) or set(proof) - set(state.acceptance_criteria):
-        return refuse("invalid_acceptance_proof")
+        return _reconstruction_refusal(session_id, "invalid_acceptance_proof")
     acceptance_rows = []
     for aid, criterion in state.acceptance_criteria.items():
         value = proof.get(aid)
@@ -6972,7 +6974,7 @@ def reconstruct_missing_report(
         acceptance_rows.append({"id": aid, "criterion": criterion, "met": met,
                                 "evidence": value if met else ""})
     if any(not row["met"] for row in acceptance_rows):
-        return {**refuse("unproved_or_contested_acceptance"),
+        return _reconstruction_refusal(session_id, "unproved_or_contested_acceptance") | {
                 "acceptance": _redact_full_run_structure(
                     _redact_persisted_credential_grants(acceptance_rows, state),
                     exact_values=exact_secret_values)}
@@ -7063,23 +7065,23 @@ def reconstruct_missing_report(
     )
     review_events_partial = bool(errors)
     if errors and errors != ["final event record is incomplete"]:
-        return refuse(*errors)
+        return _reconstruction_refusal(session_id, *errors)
     if any(e["type"] in {"material_scope_or_assumption_change", "blocked", "failed"}
            for e in review_events):
-        return refuse("worker_handoff_requires_review")
+        return _reconstruction_refusal(session_id, "worker_handoff_requires_review")
     emitted = set(state.carried_checkpoints) | {e.get("checkpoint_id") for e in review_events if e["type"] == "high_risk_checkpoint"}
     if state.pending_high_risk_checkpoint or set(state.planned_high_risk_checkpoints) - emitted:
-        return refuse("checkpoints_not_satisfied")
+        return _reconstruction_refusal(session_id, "checkpoints_not_satisfied")
     binding_errors = _validate_git_bound_evidence(state, report, review_events, tip)
     if binding_errors:
-        return refuse(*binding_errors)
+        return _reconstruction_refusal(session_id, *binding_errors)
     if original_bytes() != original or _git_head(worktree) != tip:
-        return refuse("worker_evidence_changed")
+        return _reconstruction_refusal(session_id, "worker_evidence_changed")
     if replay:
         # Adoption skips write_report, so repeat its live packet validation.
         _revalidate_staged_packet_binding(Path(repo_root), state)
         if report_digest(report) != report_digest(prior):
-            return refuse("reconstruction_proof_changed")
+            return _reconstruction_refusal(session_id, "reconstruction_proof_changed")
     if original is not None and not replay:
         archive = root / f"report.worker-{state.attempt}-{hashlib.sha256(original).hexdigest()}.json"
         if not repo_regular_file_exists(Path(repo_root), archive):
@@ -7091,7 +7093,7 @@ def reconstruct_missing_report(
             move_repo_regular_file(Path(repo_root), temp, archive, replace=False)
         if _read_bounded_regular_bytes(archive, max_bytes=MAX_REPORT_BYTES, label="original",
                                        repo_root=Path(repo_root)) != original:
-            return refuse("worker_archive_conflict")
+            return _reconstruction_refusal(session_id, "worker_archive_conflict")
     if not replay:
         # A restart can adopt only the exact report the host was about to
         # publish. Its digest covers the attempt, tip and all criterion proofs.
