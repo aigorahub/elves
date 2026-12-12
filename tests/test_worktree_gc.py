@@ -657,6 +657,14 @@ class WorktreeGcTests(unittest.TestCase):
             develop_result.stdout,
         )
 
+        self.run_git(self.root / "remote.git", "symbolic-ref", "HEAD", "refs/heads/develop")
+        self.run_git(repo, "remote", "set-head", "origin", "-a")
+        for args, eligible in (((), True), (("--base", "origin/main"), False)):
+            result = self.run_helper(repo, *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            candidates = self.report_sections(result.stdout)["candidates"]
+            self.assertEqual(any(str(worktree) in line for line in candidates), eligible, result.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

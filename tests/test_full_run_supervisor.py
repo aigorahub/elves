@@ -2136,6 +2136,8 @@ class FullRunReportValidationTests(unittest.TestCase):
             "type": "heartbeat",
             "summary": "healthy",
         }
+        limit = datetime.now(timezone.utc) + timedelta(seconds=full_run_module.MAX_EVENT_FUTURE_SKEW_SECONDS)
+        self.assertEqual(validate_event(dict(valid, timestamp=limit.replace(microsecond=0).isoformat())), [])
         future = {
             **valid,
             "timestamp": (
@@ -6757,6 +6759,16 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertTrue(status["material_transition"])
 
     @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
+    def test_packet_can_stage_more_than_64_unique_checkpoints(self):
+        checkpoints = [f"check-{n}" for n in range(65)]
+        self.packet.write_text("# packet\n\n" + "".join(
+            f"- High-risk checkpoint: {key}\n" for key in checkpoints))
+        prepared = prepare_full_run(
+            self.repo, session_id=self.session, branch=self.branch, start_head=self.start_head,
+            worktree=self.repo, packet_path=self.packet, adapter="fixture", fixture_script=self.worker,
+        )
+        self.assertCountEqual(prepared["state"]["planned_high_risk_checkpoints"], checkpoints)
+
     def test_planned_high_risk_checkpoint_wakes_once_then_explicit_ack_reparks(self) -> None:
         self.packet.write_text(
             "# packet\n\n- High-risk checkpoint: security-boundary\n",

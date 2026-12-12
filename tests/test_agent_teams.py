@@ -353,6 +353,14 @@ print(json.dumps(reply))
         sender = CallbackAdapter(dict(self.config, actor_credential=str(helper)), root / "sender")
         return root, state, sender, callback_for(state, root), mailbox
 
+    def test_protocol_receives_explicit_positive_expiry(self):
+        _, _, sender, _, mailbox = self.local_mailbox()
+        for invalid in (0, -1, True):
+            with self.assertRaises(ValidationIssue):
+                sender.post(dict(self.msg, ttl_seconds=invalid))
+        sender.post(dict(self.msg, ttl_seconds=604801))
+        self.assertEqual(json.loads((mailbox / "m1.queued").read_bytes())["ttl_seconds"], 604801)
+
     def test_explicit_retry_observes_consumption_and_later_expiry(self):
         _, _, sender, driver, mailbox = self.local_mailbox()
         self.assertEqual(sender.post(self.msg)["status"], "queued")

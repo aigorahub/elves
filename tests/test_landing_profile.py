@@ -257,6 +257,18 @@ class LandingProfileEvaluationTests(unittest.TestCase):
         self._run(root, "commit", "-qm", "feature")
         return root, base
 
+    def test_remote_default_and_explicit_base_with_a_decoy_main(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root, base = self._repo(raw, profile(path_check()))
+            remote = Path(raw) / "remote.git"
+            self._run(root, "init", "-q", "--bare", "-b", "trunk", str(remote))
+            self._run(root, "remote", "add", "origin", remote.as_uri())
+            self._run(root, "push", "-q", "origin", f"{base}:refs/heads/trunk", "HEAD:refs/heads/main")
+            self._run(root, "remote", "set-head", "origin", "-a")
+            self.assertEqual(evaluate_landing_profile(root).base_commit, base)
+            explicit = evaluate_landing_profile(root, base_ref="origin/main")
+            self.assertEqual(explicit.base_commit, self._run(root, "rev-parse", "HEAD"))
+
     def test_removed_local_profile_cannot_hide_committed_checks(self):
         with tempfile.TemporaryDirectory() as raw:
             root, base = self._repo(raw, profile(path_check()))

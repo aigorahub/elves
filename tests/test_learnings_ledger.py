@@ -773,6 +773,19 @@ class LedgerCapBoundaryTests(unittest.TestCase):
         )
         hist.write_text(body, encoding="utf-8")
 
+    def test_new_history_row_must_fit_before_any_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), MID_SECTION)
+            before = path.read_bytes()
+            edits = [{"action": "update", "id": "L1", "text": "x", "reason": "r" * ll.HISTORY_MAX_BYTES}]
+            with self.assertRaises(ll.LedgerError) as ctx:
+                ll.apply_edits(path, edits)
+            self.assertEqual(ctx.exception.code, "learnings_history_full")
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(ll.history_path(path).exists())
+            ll.apply_edits(path, edits, history_max_bytes=2 * ll.HISTORY_MAX_BYTES)
+            self.assertEqual(json.loads(ll.history_path(path).read_bytes())["reason"], edits[0]["reason"])
+
     def test_batch_over_cap_refuses_with_no_phantom_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = _write(Path(tmp), MID_SECTION)
@@ -808,6 +821,16 @@ class LedgerCapBoundaryTests(unittest.TestCase):
                 ll.rollback_last(path)
             self.assertEqual(ctx.exception.code, "learnings_history_full")
             self.assertEqual(path.read_bytes(), after_apply)
+            import subprocess
+            original = hist.read_bytes()
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS / "cobbler_agents.py"), "learnings", "rollback",
+                 "--file", str(path), "--history-max-records", str(ll.HISTORY_MAX_RECORDS + 1)],
+                capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(hist.read_bytes().startswith(original))
+            self.assertEqual(len(hist.read_bytes().splitlines()), ll.HISTORY_MAX_RECORDS + 1)
+            self.assertIn(json.loads(existing)["record_id"], hist.read_text().splitlines()[-1])
 
 
 class LedgerContentionTests(unittest.TestCase):
