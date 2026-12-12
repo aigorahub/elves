@@ -193,10 +193,10 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B9-A1] Obsolete implicit proof falls back in auto and requalifies once in required mode. An invalid explicit proof still fails. Bind the documented execution route. Record the correct failing phase for executing. Distinguish Grok exit before end from a real session mismatch. Preserve the ban on cold fallback after edits.
-- [ ] [B9-A2] A repeat without changed work consumes the documented budget once. First failure and new clean commits stay distinct. Provider quota and transport stops survive classification across native and supervised paths without consuming substantive retries. Keep recovery tied to the same session.
-- [ ] [B9-A3] Two distinct reports with required two and target three permit reduced synthesis without a verified label. Required lane failure blocks and clears verification. Count each execution once.
-- [ ] [B9-A4] The omp install command uses a source checkout. Installed smoke checks catch unavailable helper references through ELVES_SKILL_ROOT. State which prewalk, compaction and Lantern recovery steps the driver owns and which the runtime enforces.
+- [x] [B9-A1] Obsolete implicit proof falls back in auto and requalifies once in required mode. An invalid explicit proof still fails. Bind the documented execution route. Record the correct failing phase for executing. Distinguish Grok exit before end from a real session mismatch. Preserve the ban on cold fallback after edits.
+- [x] [B9-A2] A repeat without changed work consumes the documented budget once. First failure and new clean commits stay distinct. Provider quota and transport stops survive classification across native and supervised paths without consuming substantive retries. Keep recovery tied to the same session.
+- [x] [B9-A3] Two distinct reports with required two and target three permit reduced synthesis without a verified label. Required lane failure blocks and clears verification. Count each execution once.
+- [x] [B9-A4] The omp install command uses a source checkout. Installed smoke checks catch unavailable helper references through ELVES_SKILL_ROOT. State which prewalk, compaction and Lantern recovery steps the driver owns and which the runtime enforces.
 
 ### Batch 10 [B10]: Provider cancellation preserves the last known result.
 
