@@ -93,6 +93,7 @@ RECONSTRUCTABLE_FIELDS: frozenset[str] = frozenset(
 # Paths treated as operational/run-metadata only for cleanup reuse.
 OPERATIONAL_PATH_PREFIXES: tuple[str, ...] = (
     ELVES_SESSION_BASENAME,
+    ".elves/session.json",
     "docs/elves/",
     ".elves/runtime/",
 )

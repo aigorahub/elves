@@ -49,6 +49,8 @@ def checked_review(session, review, head, *, new=False):
     reviewer_check(session, agent)
     # Solo runs can also have a delegated author without a team ledger.
     routes = session.get("model_routes") or {}
+    if agent["session_id"] == session.get("worker_session_id"):
+        raise ValueError("A contributing worker cannot review its work")
     for author in (session.get("driver"), session.get("worker_report"),
                    routes.get("implementation"), routes.get("driver")):
         if isinstance(author, dict) and agent["session_id"] == author.get("session_id"):

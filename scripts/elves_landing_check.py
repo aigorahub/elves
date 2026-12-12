@@ -1410,9 +1410,6 @@ def _check_host_landing_control(session, repo_root, report, *, args, path, curre
             report.error("readiness_missing", "No host proof. Record the independent review with --record-readiness.")
         elif saved.get("head") != reviewed:
             report.error("readiness_head_changed", "The review belongs to a different commit.")
-    clean = _clean_at(repo_root, current_head)
-    if not clean:
-        report.error("worktree_dirty", "Commit or remove local changes before recording readiness.")
     project = report.project_landing or {}
     profile = project.get("digest") if project.get("profile_present") else None
     if not record and project.get("profile_present") and not saved.get("project_landing_checks_digest"):
@@ -1425,8 +1422,12 @@ def _check_host_landing_control(session, repo_root, report, *, args, path, curre
             review = checked_review(session, source, reviewed, new=bool(args.record_readiness))
             if "team" in session:
                 session = {**session, "team": {**session["team"], "review": review}}
-        if not parent:
-            team_readiness_check(session, current_head)
+        # Cleanup removes the session linked to the already verified lane ledger.
+        # Callback queues remain live until landing.
+        active = session.copy()
+        if parent:
+            active.pop("team_lanes", None)
+        team_readiness_check(active, reviewed)
     except (ValueError, ValidationIssue, OSError, TypeError) as exc:
         report.error(getattr(exc, "code", "review_invalid"), str(exc))
         review = None
@@ -1441,18 +1442,28 @@ def _check_host_landing_control(session, repo_root, report, *, args, path, curre
         report.error("readiness_digest_mismatch", "The current evidence differs from the recorded proof.")
     if parent:
         inputs = proof_digest(session, current_head, review, profile, checks)
-    updated, attestation = attest_readiness(
-        control, head=current_head, acceptance_complete=not report.errors,
-        blockers_resolved=bool(review) and not report.errors, exact_tip_review_clean=bool(review),
-        required_checks_green=evidence.green, worktree_clean=clean,
-        inputs_digest=inputs, project_landing_checks_green=not profile or project.get("green") is True,
-        project_landing_checks_digest=profile,
-        previous_digest=None if record or parent else saved.get("inputs_digest"),
-    )
-    kind = "cleanup" if parent else "readiness"
-    if attestation.ready and (record or parent):
-        receipts.write(kind, {"head": current_head, "review": review, "checks": checks,
-                              "inputs_digest": inputs, "project_landing_checks_digest": profile})
+    # Network checks and callback collection must not block session writers.
+    # Serialize the final read and publication with those writers.
+    from contextlib import nullcontext
+    from cobbler_runtime.teams import session_lock
+    with (nullcontext() if parent else session_lock(path)):
+        clean = _clean_at(repo_root, current_head)
+        if not parent and path.read_bytes() != _blob(repo_root, path, current_head):
+            clean = False
+        if not clean:
+            report.error("worktree_dirty", "Commit or remove local changes before recording readiness.")
+        updated, attestation = attest_readiness(
+            control, head=current_head, acceptance_complete=not report.errors,
+            blockers_resolved=bool(review) and not report.errors, exact_tip_review_clean=bool(review),
+            required_checks_green=evidence.green, worktree_clean=clean,
+            inputs_digest=inputs, project_landing_checks_green=not profile or project.get("green") is True,
+            project_landing_checks_digest=profile,
+            previous_digest=None if record or parent else saved.get("inputs_digest"),
+        )
+        kind = "cleanup" if parent else "readiness"
+        if attestation.ready and (record or parent):
+            receipts.write(kind, {"head": current_head, "review": review, "checks": checks,
+                                  "inputs_digest": inputs, "project_landing_checks_digest": profile})
     report.landing = terminal_action(updated, current_head=current_head)
     report.landing.update(receipt=str(receipts.path(kind)), proof_status="ready" if attestation.ready else "unproved")
 
@@ -1714,6 +1725,8 @@ def main(argv: list[str] | None = None) -> int:
         session_path = (root or Path.cwd()) / session_path
     try:
         if args.grant_driver_authorization is not None:
+            if args.cleanup_of or args.record_readiness is not None or args.merge_evidence_only:
+                raise ValueError("A grant cannot be combined with another host operation")
             if root is not None:
                 report = Report()
                 session_path = _strict_repo_file(session_path, base=root, repo_root=root,
