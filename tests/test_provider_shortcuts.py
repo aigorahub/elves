@@ -2200,6 +2200,112 @@ class LocalCliRunnerTests(unittest.TestCase):
     sys.version_info < (3, 10),
     "provider runner heredocs require Python >= 3.10 (repo floor); skipping on older interpreter",
 )
+class ManusRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.manifest = self.root / ".elves/runtime/manus/test.json"
+        (self.root / "items").write_text('["a"]')
+        self.args = ["--items-file", "items", "--manifest", str(self.manifest), "test"]
+        # File-only transport, shared across runner processes. The first detail
+        # read can pause so both old readers see the same incomplete wide task.
+        (self.root / "sitecustomize.py").write_text("""
+import io, json, os, signal, time, urllib.request
+from pathlib import Path
+def respond(req, **kwargs):
+    case = os.environ["CASE"]
+    path = req.selector.split("?")[0]
+    with open("calls", "a") as log:
+        print(req.selector, file=log)
+    first = "task_id=t1&" in req.selector + "&"
+    if path == "/task.create":
+        if case == "lost": signal.raise_signal(signal.SIGALRM)
+        data = {"task_id": "t" + str(Path("calls").read_text().count("/task.create"))}
+    elif path == "/task.detail":
+        if case == "race" and first:
+            Path("reading").touch()
+            time.sleep(0.6)
+        data = {"status": "waiting" if case == "waiting" or (case == "race" and not first) else "stopped"}
+    elif path == "/task.listMessages":
+        if case == "timeout": signal.raise_signal(signal.SIGALRM)
+        row = {"id": "a", "status": "uncertain", "report": "evidence"}
+        if case == "wrong": row["id"] = "b"
+        if case == "failed": row["status"] = "failed"
+        if case == "malformed": row["report"] = ["bad"]
+        if case == "wide": row = {"items": [row], "summary": "recovered"}
+        if case == "race": row = None
+        data = {"messages": [{"assistant_message": {"content": "prose"},
+                              "structured_output_result": {"success": True, "value": row}}]}
+    elif path == "/file.upload":
+        data = {"file": {"id": "attachment"}, "upload_url": "file://fixture/put"}
+    elif path == "/file.detail": data = {"status": "uploaded"}
+    elif path == "/put": data = {}
+    else: raise AssertionError(path)
+    return io.BytesIO(json.dumps(data).encode())
+urllib.request.urlopen = respond
+""")
+
+    def invoke(self, case, *args, wait="4"):
+        return run_script("run_manus.sh", *(args or ("--resume", str(self.manifest))),
+                          cwd=self.root, env={"MANUS_API_KEY": "fixture", "CASE": case,
+                          "MANUS_API_BASE": "file://fixture", "PYTHONPATH": str(self.root),
+                          "MANUS_MAX_WAIT_SECONDS": wait, "MANUS_CREATE_INTERVAL_SECONDS": "0.1"})
+
+    def test_timeout_after_stopped_reads_original_before_repair(self):
+        first = self.invoke("timeout", "--wide", "--no-fallback", *self.args)
+        self.assertEqual(first.returncode, 124, first.stderr)
+        retry = self.invoke("wide")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        calls = (self.root / "calls").read_text()
+        self.assertEqual(calls.count("/task.create"), 1, calls)
+        self.assertEqual(calls.count("/task.listMessages?task_id=t1&"), 2)
+        self.assertEqual(json.loads(retry.stdout)["items"][0]["status"], "uncertain")
+
+    def test_two_resumes_cannot_create_the_same_repair(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        first = self.invoke("race", "--wide", *self.args, wait="0")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            owner = pool.submit(self.invoke, "race")
+            deadline = time.monotonic() + 4
+            while not (self.root / "reading").exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertTrue((self.root / "reading").exists())
+            other = self.invoke("race")
+            self.assertEqual(owner.result().returncode, 3)
+        calls = (self.root / "calls").read_text()
+        self.assertEqual(calls.count("/task.create"), 2, calls)
+        self.assertIn(other.returncode, (2, 3), other.stderr)
+        self.assertEqual(json.loads(self.manifest.read_text())["fanout_tasks"]["a"]["id"], "t2")
+
+    def test_lost_create_stays_blocked(self):
+        first = self.invoke("lost", "--fanout", *self.args)
+        self.assertEqual(first.returncode, 124, first.stderr)
+        retry = self.invoke("wide")
+        self.assertEqual(retry.returncode, 2, retry.stderr)
+        self.assertEqual((self.root / "calls").read_text().splitlines(), ["/task.create"])
+
+    def test_prose_cannot_cover_invalid_or_waiting_items(self):
+        for case in ("wrong", "failed", "malformed", "waiting"):
+            with self.subTest(case=case):
+                self.manifest = self.manifest.with_name(case + ".json")
+                self.args[3] = str(self.manifest)
+                result = self.invoke(case, "--fanout", *self.args)
+                self.assertEqual(result.returncode, 3 if case == "waiting" else 4, result.stderr)
+                saved = json.loads(self.manifest.read_text())
+                self.assertEqual(saved["coverage"]["missing"], ["a"])
+                self.assertIsNone(saved["synthesis_task"])
+        self.assertNotIn("/file.upload", (self.root / "calls").read_text())
+        self.manifest = self.manifest.with_name("failed.json")
+        retry = self.invoke("fixed")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout)["items"][0]["status"], "uncertain")
+        saved = json.loads(self.manifest.read_text())
+        self.assertEqual(saved["failed_task_attempts"][0]["item_id"], "a")
+
+
 class RemoteApiRunnerTests(unittest.TestCase):
     def test_manus_uses_v2_private_max_task_contract(self) -> None:
         def responder(method, path, _payload):
