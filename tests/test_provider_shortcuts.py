@@ -2230,6 +2230,7 @@ def respond(req, **kwargs):
     elif path == "/task.listMessages":
         if case == "timeout": signal.raise_signal(signal.SIGALRM)
         row = {"id": "a", "status": "uncertain", "report": "evidence"}
+        if case == "complete": row["status"] = "complete"
         if case == "wrong": row["id"] = "b"
         if case == "failed": row["status"] = "failed"
         if case == "malformed": row["report"] = ["bad"]
@@ -2261,6 +2262,22 @@ urllib.request.urlopen = respond
         self.assertEqual(calls.count("/task.create"), 1, calls)
         self.assertEqual(calls.count("/task.listMessages?task_id=t1&"), 2)
         self.assertEqual(json.loads(retry.stdout)["items"][0]["status"], "uncertain")
+
+    def test_v1_timeout_with_stopped_fanout_reuses_the_recorded_id(self):
+        first = self.invoke("timeout", "--fanout", *self.args)
+        self.assertEqual(first.returncode, 124, first.stderr)
+        saved = json.loads(self.manifest.read_text())
+        task = saved["fanout_tasks"]["a"]
+        self.assertEqual(task["status"], "result_pending")
+        task["status"] = "stopped"
+        self.manifest.write_text(json.dumps(saved))
+        retry = self.invoke("complete")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        calls = (self.root / "calls").read_text()
+        self.assertEqual(json.loads(retry.stdout)["items"][0]["status"], "complete")
+        self.assertEqual(calls.count("/task.listMessages?task_id=t1&"), 2, calls)
+        self.assertEqual(calls.count("/task.create"), 2, calls)
+        self.assertEqual(json.loads(self.manifest.read_text())["fanout_tasks"]["a"]["id"], "t1")
 
     def test_two_resumes_cannot_create_the_same_repair(self):
         from concurrent.futures import ThreadPoolExecutor

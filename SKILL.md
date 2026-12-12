@@ -344,7 +344,9 @@ required capability, then execute it without an extra confirmation prompt:
   verify exact roster coverage, repair missing or duplicated items with deterministic one-task-per-
   item fan-out, and synthesize only after coverage is complete. `--fanout` skips the native attempt;
   `--resume <manifest>` continues the ignored `.elves/runtime/manus/` record without duplicating
-  successful or live tasks, while archiving and retrying only known-failed steps. Cobbler remains
+  successful or live tasks, while archiving and retrying only known-failed steps.
+  One writer reads pending results by ID before repair. Only verified structured
+  rows count toward roster coverage. Cobbler remains
   the outer orchestrator; Manus is a bounded provider subsystem. New manifests are confined to
   that runtime tree, are exclusively reserved before uploads, and never overwrite an existing
   file. Requests nest empty connector, enabled-skill, and forced-skill lists under `message`; no

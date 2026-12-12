@@ -449,8 +449,17 @@ manifest paths must remain inside that tree, are traversed component-by-componen
 symlinks, and may not already exist; the destination is exclusively reserved before any attachment
 upload or provider task call.
 Continue an existing record only through `--resume`. Resume paths have the same confinement.
-`--resume` reuses successful or still-live ids and fills only unrecorded work. A known terminal
-`error` is
+One process holds a lock beside the manifest through the result read and any
+paid creation. A concurrent caller must wait for that owner to finish before
+trying again. `--resume` reuses successful or still-live IDs and fills only
+unrecorded work. If `task.listMessages` times out, `result_pending` keeps the ID
+for another read. Resume also checks older timed-out `stopped` records without
+a message receipt before repair. An ambiguous `pending_create` blocks creation.
+Check the provider task list before any further action.
+
+Only a stopped task with a matching structured row, a nonempty text report
+and status `complete` or `uncertain` counts toward coverage. Assistant prose
+cannot fill a missing row. A known terminal `error` is
 archived in bounded `failed_task_attempts` history and only its failed repair, fan-out, or synthesis
 step is recreated on an explicit resume. A synthesis failure emits the already validated per-item
 rows before returning failure, so paid research is never hidden behind a failed final summary.

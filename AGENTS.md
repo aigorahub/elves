@@ -125,7 +125,8 @@ assume `./scripts` belongs to the target repository and do not execute mappings 
   native-Wide-first research with exact coverage repair; use `--fanout` for deterministic
   one-task-per-item execution and `--resume <manifest>` for duplicate-safe continuation; new
   manifests are reserved before provider uploads, and ambiguous paid creates fail closed pending
-  operator reconciliation
+  operator reconciliation. A single writer resumes pending reads by ID and verifies structured
+  roster rows before synthesis.
 - Grok Build task → `run_grok.sh <instructions>` (headless, non-bypass permissions, disposable
   tracked-source snapshot in a required outer kernel sandbox, built-in inner `strict`, isolated `dontAsk`
   plus bypass lock, explicit `XAI_API_KEY`, a key-scrubbing tool shell, and no Linux procfs; no
