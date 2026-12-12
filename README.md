@@ -422,7 +422,9 @@ as manual recovery. After `implement full-run-stop` confirms interruption, use
 `implement full-run-launch --session-id "$SESSION_ID" --resume`. Keep the
 original packet and driver key. A live, uncertain or terminal attempt cannot
 resume this way. See [watchdog operations](references/operations-guide.md).
-For [native recovery](references/adaptive-worker-routing.md), keep the same
+[Native recovery](references/adaptive-worker-routing.md) requires a host
+that supports single-phase launch. Native Grok cannot use this retry.
+On a supported host, keep the same
 session and branch. Link a distinct `--run-id` to the failed `--source-run-id`.
 Use the original `--session-id` with `--prewalk off`. Supply the execution
 route as `--model` and `--effort`. Omit the guide options.

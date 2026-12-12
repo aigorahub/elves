@@ -274,6 +274,9 @@ error. A failed turn records `failure_class` as `provider_quota` or
 not prove a stop. Recover the exact recorded session or leave the result
 unresolved when identity is missing.
 
+This retry requires a host that supports single-phase launch. Native Grok
+cannot use it. The host rejects a prewalk with a source run ID. Use
+`--prewalk off` with the original execution `--model` and `--effort`.
 For exact recovery after failure, keep `--session-id` and the assigned branch.
 Give `native-worker launch` a distinct `--run-id` and the failed `--source-run-id`.
 The host checks the source record and stores its digest, original run ID, source

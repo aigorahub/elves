@@ -1192,7 +1192,9 @@ python3 "$ELVES_SKILL_ROOT/scripts/cobbler_agents.py" route-worker --json \
         </div>
 
         <p>Use <code>native-worker stop --run-id "$RUN_ID" --json</code> to request a stop.
-          Check <code>outstanding_child</code> and <code>stop_unverified</code> before you retry. To resume a failed native attempt, keep the
+          Check <code>outstanding_child</code> and <code>stop_unverified</code> before you retry. This retry requires
+          a host that supports single-phase launch. Native Grok cannot use it.
+          To resume a failed native attempt on a supported host, keep the
           session ID and branch. Give <code>native-worker launch</code> a new
           <code>--run-id</code> and the failed <code>--source-run-id</code>.
           Keep the original <code>--host</code>, <code>--worktree</code> and
