@@ -1691,9 +1691,16 @@ def check_evidence_review_plan(
             changed_paths=paths or ["scripts/verify_repo.py"],
             is_final_readiness=final_readiness,
         )
+        # Local paths cannot account for committed changes without a base.
+        # Discovery covers that unknown range even when a local file selects
+        # only a focused check. Keep any non-discoverable selections too.
+        checks = list(plan.focused_checks)
+        if not diff_ok and "full_unittest" not in checks:
+            checks.insert(0, "full_unittest")
+        broad = plan.broad_gate_required or not diff_ok
         if result_cache is not None:
             result_cache["__review_broad__"] = (
-                bool(plan.broad_gate_required),
+                bool(broad),
                 ",".join(plan.reasons),
             )
         executed: list[str] = []
@@ -1701,7 +1708,7 @@ def check_evidence_review_plan(
             # A broad plan already runs every discoverable test_*.py in tests.
             # Keep explicit modules outside that pattern, such as a root foo_test.py.
             modules = _focused_unit_modules(paths, plan.focused_checks)
-            if "full_unittest" in plan.focused_checks:
+            if "full_unittest" in checks:
                 modules = [m for m in modules if not _unit_discovered(repo_root, m)]
 
             def focused_units() -> tuple[bool, str]:
@@ -1741,7 +1748,7 @@ def check_evidence_review_plan(
                 "ci_workflow": ("consistency", lambda: check_consistency(repo_root)),
             }
             completed_gates: set[str] = set()
-            for raw_check in plan.focused_checks:
+            for raw_check in checks:
                 name = str(raw_check)
                 mapped = concrete_checks.get(name)
                 if mapped is None and name.startswith("unit:tests/"):
@@ -1770,8 +1777,8 @@ def check_evidence_review_plan(
                         f"evidence-review concrete check failed: {name}->{gate_name}: {message}"
                     )
         return True, (
-            f"evidence-review risk={plan.risk_level} broad={plan.broad_gate_required} "
-            f"selected={','.join(plan.focused_checks)} "
+            f"evidence-review risk={plan.risk_level} broad={broad} "
+            f"selected={','.join(checks)} "
             f"reasons={','.join(plan.reasons) or 'none'} "
             f"skipped={','.join(plan.skipped) or 'none'} "
             f"executed={';'.join(executed) or 'none'} diff={diff_context}"

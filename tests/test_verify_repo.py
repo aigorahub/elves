@@ -777,7 +777,16 @@ class VerifyRepoUnitTests(unittest.TestCase):
                     self.assertFalse(ok, message)
                     self.assertIn("selected failure", message)
                     self.assertEqual((root / "ran").read_text().splitlines().count("tests.test_merge_evidence"), 1)
-                git("branch", "main")
+                with self.subTest(base="missing-committed-change"):
+                    git("add", "scripts")
+                    git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                        "commit", "-qm", "committed change")
+                    (root / "ran").write_text("")
+                    ok, message = self.verify.check_evidence_review_plan(root, execute_focused=True)
+                    self.assertFalse(ok, message)
+                    self.assertIn("selected failure", message)
+                    self.assertEqual((root / "ran").read_text().splitlines().count("tests.test_merge_evidence"), 1)
+                git("branch", "main", "HEAD^")
                 (runtime / "isolation.py").write_text("changed = True\n")
                 (root / "mixed").touch()
                 (root / "ran").write_text("")

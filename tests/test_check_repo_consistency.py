@@ -1486,6 +1486,7 @@ Cobbler
             ("references/operations-guide.md", "never resumes a terminal run",
              "never resumes a\nterminal run", 0),
             (workflow, 'VERIFY_VERSION="Unreleased"', '# VERIFY_VERSION="Unreleased"', 1),
+            (workflow, '--base-ref "$BASE_REF"', '# --base-ref "$BASE_REF"', 1),
             (workflow, "python3 scripts/verify_repo.py --ci", "# python3 scripts/verify_repo.py --ci", 1),
             ("references/grok-open-source-worker.md", "--session-id <uuid> --resume",
              "--session-id <uuid>", 1),

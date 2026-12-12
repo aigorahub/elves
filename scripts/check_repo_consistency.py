@@ -9,6 +9,7 @@ behavior.
 
 from __future__ import annotations
 
+import shlex
 import sys
 from pathlib import Path
 
@@ -438,7 +439,20 @@ def main() -> int:
         lines = [line.strip() for line in read_text(REPO_ROOT / label).splitlines()
                  if not line.lstrip().startswith("#")]
         for phrase in phrases:
-            if phrase.startswith(("VERIFY_VERSION=", "BASE_REF=", "python3 ")):
+            if phrase == "--base-ref":
+                # A flag in a shell comment cannot select the comparison base.
+                present = False
+                for line in lines:
+                    if not line.startswith("python3 scripts/verify_repo.py "):
+                        continue
+                    try:
+                        tokens = shlex.split(line, comments=True)
+                    except ValueError:
+                        continue
+                    if any(pair == ("--base-ref", "$BASE_REF") for pair in zip(tokens, tokens[1:])):
+                        present = True
+                        break
+            elif phrase.startswith(("VERIFY_VERSION=", "BASE_REF=", "python3 ")):
                 present = any(line == phrase or line.startswith(phrase + " ") for line in lines)
             else:
                 present = any(phrase in line for line in lines)
