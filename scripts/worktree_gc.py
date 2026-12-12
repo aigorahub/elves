@@ -72,12 +72,19 @@ def default_base(root: Path) -> str:
     target = run_git(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], cwd=root)
     if target.returncode == 0 and target.stdout.startswith("refs/remotes/origin/"):
         return target.stdout.strip().removeprefix("refs/remotes/")
-    # A remote added after init may lack origin/HEAD. Preserve conventional
-    # tracking refs for these checkouts. Publication still requires remote proof.
-    for name in ("main", "master"):
-        if run_git(["show-ref", "--verify", "--quiet", f"refs/remotes/origin/{name}"], cwd=root).returncode == 0:
-            return f"origin/{name}"
-    return "origin/main"
+    # A freshly added origin can have many published branches but no local
+    # origin/HEAD. Only the advertised symref identifies the default.
+    try:
+        result = run_git(["ls-remote", "--symref", "--", "origin", "HEAD"],
+                         cwd=root, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise WorktreeError("Cannot verify origin HEAD. Pass --base <ref>.") from None
+    branches = [line.removeprefix("ref: refs/heads/").removesuffix("\tHEAD")
+                for line in result.stdout.splitlines()
+                if line.startswith("ref: refs/heads/") and line.endswith("\tHEAD")]
+    if result.returncode or len(branches) != 1 or not branches[0]:
+        raise WorktreeError("Cannot identify the default branch of origin. Pass --base <ref>.")
+    return "origin/" + branches[0]
 
 
 def resolve_base(root: Path, base_ref: str, explicit: bool) -> str:
@@ -459,14 +466,16 @@ def released_registrations_only(root: Path, base_commit: str) -> bool:
 
 
 def apply_removals(root: Path, base_label: str, candidates: list[Worktree], *,
-                   base_commit: str | None = None, prune_stale: bool = False) -> int:
+                   base_commit: str | None = None, prune_stale: bool = False,
+                   follow_default: bool = False) -> int:
     failures = 0
     removed_any = False
     for worktree in candidates:
         # Selection is only a preview. Re-read the registration, release,
         # publication and ignored files immediately before each removal.
         current_base = resolve_base(root, base_label, explicit=True)
-        verified = published_base(root, base_label, current_base)
+        verified = ((not follow_default or default_base(root) == base_label)
+                    and published_base(root, base_label, current_base))
         registered = [item for item in parse_worktrees(root) if item.path == worktree.path]
         if (registered != [worktree] or (base_commit and current_base != base_commit)
                 or refusal_reasons(worktree, Path.cwd().resolve(), root, base_label,
@@ -568,7 +577,7 @@ def handle_gc(args: argparse.Namespace) -> int:
         return 0
     print()
     failures = apply_removals(root, base_ref, candidates, base_commit=base_commit,
-                              prune_stale=not args.path)
+                              prune_stale=not args.path, follow_default=args.base is None)
     return 1 if failures else 0
 
 

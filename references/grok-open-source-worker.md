@@ -239,6 +239,12 @@ command authenticates the caller separately from the worker's OS user.
 A completed run freezes its remote audit after one successful origin read at the validated exit.
 After that, the monitor does not audit origin refs for that run. A resume clears the freeze.
 
+The source packet can use the full 1 MiB. The host adds `"/goal "` to the
+private command and checks its size and digest again before launch.
+The event log allows 2,000 rows and 1 MiB in total. Preparation and launch
+use two rows. Each checkpoint needs one row. Leave space for progress and
+any terminal event. Devin discovery also writes a row for its session ID.
+
 Goal-enhanced recovery uses `/goal resume`; it never resends `/goal <packet>`. Use `full-run-logs`
 only for bounded diagnosis and `full-run-stop` only for explicit cancellation or recovery of a
 live/wedged process. The host still owns cumulative review, acceptance proof, protected refs, PR
@@ -248,7 +254,8 @@ actions, and any user-authorized merge.
 
 Emit a heartbeat in events.jsonl before the stale window expires when a tool or
 provider call is still making progress. Use the configured --stale-after value.
-The default is 300 seconds. Report observable progress in the summary. Host
+The default is 300 seconds. On monitor and await, `--stale-after 0` marks
+any positive age as stale. Report observable progress in the summary. Host
 discovery and repeated polls do not refresh liveness. A stale run retains its
 pending checkpoint. Await parks again until the next material change or timeout.
 A validated nonzero exit can include `provider_quota` or `provider_transport`

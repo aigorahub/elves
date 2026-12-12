@@ -3386,6 +3386,7 @@ class FullRunGrokArgvTests(unittest.TestCase):
             repo.mkdir()
             packet = repo / "packet.md"
             _write_production_packet(packet)
+            packet.write_bytes(packet.read_bytes().ljust(full_run_module.MAX_PACKET_BYTES))
             start_head = _init_feature_repo(repo)
             remote = Path(tmp) / "origin.git"
             subprocess.run(["git", "init", "--bare", "-q", str(remote)], check=True)
@@ -3437,6 +3438,14 @@ class FullRunGrokArgvTests(unittest.TestCase):
             goal_argv = build_full_run_argv(state)
             self.assertEqual(goal_argv[goal_argv.index("--prompt-file") + 1], str(goal_path))
             self.assertTrue(goal_path.read_text(encoding="utf-8").startswith("/goal "))
+            self.assertEqual(goal_path.read_bytes(), b"/goal " + packet.read_bytes())
+            for prompt in (Path(state.staged_packet_path), goal_path):
+                supervisor = full_run_module._provider_supervisor_argv(
+                    root=goal_path.parent, session_id=state.session_id, provider_argv=goal_argv,
+                    attempt=state.attempt, supervisor_executable="fixture",
+                    **_packet_binding_kwargs(prompt),
+                )
+                self.assertEqual(int(supervisor[-1]), prompt.stat().st_size)
             self.assertEqual(state.goal_launch_mode, "headless_slash_goal")
             self.assertNotIn("--goal", goal_argv)
             state.create_session = False
@@ -5982,9 +5991,11 @@ class EventSalvageAndDeliveryTests(unittest.TestCase):
                         mock.patch.object(sys, "stdout", io.StringIO()),
                         mock.patch.object(sys, "stderr", io.StringIO()),
                     ):
-                        code = cli_mod.main([*argv, *flag, "--json"])
+                        stale = ["--stale-after", "0"] if ack else []
+                        code = cli_mod.main([*argv, *flag, *stale, "--json"])
                     self.assertEqual(code, 0)
                     called.assert_called_once()
+                    self.assertEqual(called.call_args.kwargs["stale_after_seconds"], 0 if ack else 300)
                     self.assertEqual(
                         called.call_args.kwargs["acknowledge_remote_ref_delta"], ack
                     )
@@ -6763,7 +6774,25 @@ class FullRunLifecycleTests(unittest.TestCase):
         )
         self.assertTrue(status["material_transition"])
 
-    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
+    def test_checkpoints_leave_room_for_host_start_and_launch(self):
+        capacity = full_run_module.MAX_EVENT_LINES - 2
+        for count in (capacity + 2, capacity + 1, capacity):
+            with self.subTest(count=count):
+                self.packet.write_text("# packet\n\n" + "".join(
+                    f"- High-risk checkpoint: c{n}\n" for n in range(count)))
+                session = f"{self.session}-{count}"
+                kwargs = dict(session_id=session, branch=self.branch, start_head=self.start_head,
+                              worktree=self.repo, packet_path=self.packet, adapter="fixture",
+                              fixture_script=self.worker)
+                if count > capacity:
+                    with self.assertRaises(ValidationIssue) as ctx:
+                        prepare_full_run(self.repo, **kwargs)
+                    self.assertEqual(ctx.exception.code, "full_run_high_risk_checkpoints_invalid")
+                    continue
+                prepare_full_run(self.repo, **kwargs)
+                state = load_state(self.repo, session)
+                self.assertEqual(len(state.planned_high_risk_checkpoints), count)
+
     def test_packet_can_stage_more_than_64_unique_checkpoints(self):
         checkpoints = [f"check-{n}" for n in range(65)]
         self.packet.write_text("# packet\n\n" + "".join(
@@ -6774,6 +6803,7 @@ class FullRunLifecycleTests(unittest.TestCase):
         )
         self.assertCountEqual(prepared["state"]["planned_high_risk_checkpoints"], checkpoints)
 
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
     def test_planned_high_risk_checkpoint_wakes_once_then_explicit_ack_reparks(self) -> None:
         self.packet.write_text(
             "# packet\n\n- High-risk checkpoint: security-boundary\n",

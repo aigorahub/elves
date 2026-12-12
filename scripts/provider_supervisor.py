@@ -42,6 +42,8 @@ expected_staged_packet_path = sys.argv[9]
 expected_staged_packet_identity = json.loads(sys.argv[10])
 expected_packet_sha256 = sys.argv[11]
 expected_packet_size = int(sys.argv[12])
+# The host budgets the selected private prompt, including any Grok command prefix.
+# The independent ceiling below bounds allocation even for malformed launcher input.
 max_packet_bytes = int(sys.argv[13])
 if max_stop_request_bytes <= 0 or max_stop_request_bytes > 64 * 1024:
     raise SystemExit(126)

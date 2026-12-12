@@ -816,6 +816,11 @@ def _run_git(
             "LC_ALL": "C",
         }
     )
+    if args[:1] == ("ls-remote",):
+        # A local profile check must never start a network transport or expand
+        # the caller's protocol permissions to discover a missing origin/HEAD.
+        allowed = env.get("GIT_ALLOW_PROTOCOL", "file").split(":")
+        env["GIT_ALLOW_PROTOCOL"] = "file" if "file" in allowed else ""
     try:
         process = subprocess.Popen(
             ["git", "-c", "credential.helper=", *args],
@@ -877,15 +882,21 @@ def _run_git(
 
 def _resolve_commit(repo_root: Path, ref: str | None) -> str | None:
     if ref is None:
-        # Profile evidence is local. A dangling default must fail instead of
-        # substituting a different branch. Legacy clones can lack origin/HEAD.
         default = _run_git(repo_root, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
         if default.returncode == 1:
-            return (_resolve_commit(repo_root, "refs/remotes/origin/main")
-                    or _resolve_commit(repo_root, "refs/remotes/origin/master"))
-        if default.returncode or not default.output.startswith(b"refs/remotes/origin/"):
+            # Local file remotes can prove the default without writing a tracking
+            # ref. A branch called main may be unrelated to the actual default.
+            remote = _run_git(repo_root, "ls-remote", "--symref", "--", "origin", "HEAD")
+            if remote.returncode or remote.output_truncated:
+                return None
+            targets = re.findall(rb"^ref: refs/heads/([^\s]+)\tHEAD$", remote.output, re.M)
+            if len(targets) != 1:
+                return None
+            ref = "refs/remotes/origin/" + os.fsdecode(targets[0])
+        elif default.returncode or not default.output.startswith(b"refs/remotes/origin/"):
             return None
-        ref = "refs/remotes/origin/HEAD"
+        else:
+            ref = "refs/remotes/origin/HEAD"
     result = _run_git(repo_root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
     if result.returncode != 0 or result.output_truncated:
         return None
@@ -1003,7 +1014,7 @@ def evaluate_landing_profile(
             profile_content_sha256=loaded.content_sha256,
             diagnostics=_schema_diagnostic(
                 "profile_base_unresolved",
-                "Landing profile base must resolve to an exact commit.",
+                "Landing profile base must resolve to an exact commit. Set origin/HEAD or supply an explicit base.",
             ),
         )
 

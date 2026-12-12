@@ -7,11 +7,11 @@ profile is neutral, so existing repositories keep generic Elves landing behavior
 
 ## Run the profile
 
-Profile checks resolve the local `origin/HEAD` once. Worktree GC uses the same
-target and also verifies publication. For older repositories without this symbolic
-ref, both look for `origin/main` then `origin/master`. Set `origin/HEAD` to the
-correct tracking branch if the local default is missing or stale. Use `--base`
-to override it. For landing, `--project-base` takes precedence over the
+Profile checks and worktree GC use `origin/HEAD`. If it is missing, GC asks
+origin for its default branch. The profile can do this only for a local file
+remote. Both require a matching tracking ref. Neither guesses a branch from
+its name. If the default is unknown, set `origin/HEAD` or use `--base`.
+GC also checks publication before removal. For landing, `--project-base` takes precedence over the
 session `project_base_ref`, which takes precedence over the repository default.
 
 From a source checkout:

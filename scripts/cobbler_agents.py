@@ -2476,7 +2476,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
             payload = monitor_full_run(
                 repo_root,
                 session_id=args.session_id,
-                stale_after_seconds=int(getattr(args, "stale_after", 300) or 300),
+                stale_after_seconds=args.stale_after,
                 acknowledge_high_risk_checkpoint=getattr(
                     args, "ack_high_risk_checkpoint", None
                 ),
@@ -2520,7 +2520,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
             payload = await_full_run(
                 repo_root,
                 session_id=args.session_id,
-                stale_after_seconds=int(getattr(args, "stale_after", 300) or 300),
+                stale_after_seconds=args.stale_after,
                 timeout_seconds=(
                     float(args.timeout) if getattr(args, "timeout", None) is not None else None
                 ),

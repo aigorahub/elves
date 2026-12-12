@@ -281,12 +281,16 @@ _FULL_RUN_SECRET_ASSIGNMENT_RE = re.compile(
 _PEM_BOUNDARY_RE = re.compile(r"-----\s*(?:BEGIN|END)\s+[A-Z0-9 ]*PRIVATE KEY\s*-----", re.I)
 # Packet reads and event replay materialize untrusted text in memory on every poll.
 MAX_PACKET_BYTES = 1024 * 1024
+# Only the host-generated goal command adds bytes to a validated user packet.
+_GOAL_PREFIX = b"/goal "
+_GOAL_PROMPT = "goal-prompt.md"
+MAX_GOAL_PROMPT_BYTES = MAX_PACKET_BYTES + len(_GOAL_PREFIX)
 MAX_EVENT_FILE_BYTES = 1024 * 1024
 # Many tiny events amplify validation CPU. Limit individual JSON allocations separately.
 MAX_EVENT_LINES = 2000
 MAX_EVENT_LINE_BYTES = 64 * 1024
-# Each checkpoint needs its own evidence row. Budget for a full log of these events.
-MAX_HIGH_RISK_CHECKPOINTS = MAX_EVENT_LINES
+# Prepare and launch write run_started and heartbeat before any checkpoint.
+MAX_HIGH_RISK_CHECKPOINTS = MAX_EVENT_LINES - 2
 # Bound report decoding and recursive traversal before embedding worker data in reviews.
 MAX_REPORT_BYTES = 512 * 1024
 MAX_JSON_DEPTH = 32
@@ -2078,7 +2082,8 @@ class FullRunState:
         ):
             if (
                 not isinstance(values, list)
-                or len(values) > MAX_HIGH_RISK_CHECKPOINTS
+                # Older staged plans remain readable for diagnosis and reconciliation.
+                or len(values) > MAX_EVENT_LINES
                 or len(values) != len(set(values))
                 or any(
                     not isinstance(item, str)
@@ -2534,7 +2539,7 @@ def _provider_supervisor_argv(
         json.dumps(dict(staged_packet_identity), sort_keys=True),
         packet_sha256,
         str(packet_size),
-        str(MAX_PACKET_BYTES),
+        str(MAX_GOAL_PROMPT_BYTES if Path(staged_packet_path) == root / _GOAL_PROMPT else MAX_PACKET_BYTES),
     ]
 
 
@@ -3272,15 +3277,15 @@ def _prepare_goal_prompt(repo_root: Path, root: Path, state: FullRunState) -> Pa
     """Create a private goal command; resume never resets the existing objective."""
     staged = _revalidate_staged_packet_binding(repo_root, state)
     packet_raw = _read_private_packet_copy(repo_root, staged)
-    goal_raw = b"/goal " + packet_raw if state.create_session else b"/goal resume\n"
-    if len(goal_raw) > MAX_PACKET_BYTES:
+    goal_raw = _GOAL_PREFIX + packet_raw if state.create_session else b"/goal resume\n"
+    if len(goal_raw) > MAX_GOAL_PROMPT_BYTES:
         raise ValidationIssue(
             "full_run_goal_prompt_too_large",
-            "Goal command plus staged packet exceeds the packet byte limit",
+            "Goal command exceeds the bounded private prompt size",
         )
-    goal_path = root / "goal-prompt.md"
+    goal_path = root / _GOAL_PROMPT
     _write_private_packet_copy(repo_root, goal_path, goal_raw)
-    observed = _read_private_packet_copy(repo_root, goal_path)
+    observed = _read_private_packet_copy(repo_root, goal_path, max_bytes=MAX_GOAL_PROMPT_BYTES)
     if observed != goal_raw:
         raise ValidationIssue(
             "full_run_goal_prompt_changed",
@@ -3293,12 +3298,14 @@ def _prepare_goal_prompt(repo_root: Path, root: Path, state: FullRunState) -> Pa
     return goal_path
 
 
-def _read_private_packet_copy(repo_root: Path, packet_path: Path) -> bytes:
+def _read_private_packet_copy(
+    repo_root: Path, packet_path: Path, *, max_bytes: int = MAX_PACKET_BYTES
+) -> bytes:
     _private_staged_packet_identity(packet_path)
     try:
         return _read_bounded_regular_bytes(
             packet_path,
-            max_bytes=MAX_PACKET_BYTES,
+            max_bytes=max_bytes,
             label="staged full-run packet",
             repo_root=repo_root,
         )
@@ -3357,7 +3364,7 @@ def _revalidate_staged_packet_binding(
         or any(not isinstance(item, str) for item in state.acceptance_ids)
         or sorted(state.acceptance_ids) != sorted(criteria)
         or not isinstance(checkpoints, list)
-        or len(checkpoints) > MAX_HIGH_RISK_CHECKPOINTS
+        or len(checkpoints) > MAX_EVENT_LINES
         or len(checkpoints) != len(set(checkpoints))
         or any(
             not isinstance(item, str)
@@ -3879,6 +3886,16 @@ def resolve_worker_effort(
     )
 
 
+def _check_checkpoint_capacity(count: int, adapter: str) -> None:
+    # Devin discovery also records the session ID in the event log.
+    capacity = MAX_HIGH_RISK_CHECKPOINTS - (1 if adapter == "devin-cli" else 0)
+    if count > capacity:
+        raise ValidationIssue(
+            "full_run_high_risk_checkpoints_invalid",
+            f"At most {capacity} checkpoint rows fit alongside the required host events",
+        )
+
+
 @_locked_full_run
 def prepare_full_run(
     repo_root: Path,
@@ -4000,14 +4017,11 @@ def prepare_full_run(
             "Full-run packet contains duplicate stable acceptance definitions",
             path=str(packet_path),
         )
-    if (
-        len(staged_high_risk_checkpoints) > MAX_HIGH_RISK_CHECKPOINTS
-        or len(staged_high_risk_checkpoints)
-        != len(set(staged_high_risk_checkpoints))
-    ):
+    _check_checkpoint_capacity(len(staged_high_risk_checkpoints), adapter_name)
+    if len(staged_high_risk_checkpoints) != len(set(staged_high_risk_checkpoints)):
         raise ValidationIssue(
             "full_run_high_risk_checkpoints_invalid",
-            "Full-run packet checkpoints must be unique and within the bounded limit",
+            "Full-run packet checkpoints must be unique",
             path=str(packet_path),
         )
     if adapter_name != "fixture":
@@ -5010,6 +5024,10 @@ def launch_full_run(
             f"Recorded process is dead but has no authenticated resume transition: {reason}",
         )
 
+    # Old preparations may have used the entire log for checkpoints.
+    _check_checkpoint_capacity(
+        len(set(state.planned_high_risk_checkpoints) - set(state.carried_checkpoints)), state.adapter
+    )
     # This is intentionally the last packet source used before launch. The
     # worker consumes only the private staged copy; source or copy drift blocks
     # before credential setup and before any supervisor/provider spawn.

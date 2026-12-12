@@ -56,7 +56,7 @@ class WorktreeGcTests(unittest.TestCase):
         self.run_git(repo, "add", "README.md")
         self.run_git(repo, "commit", "-m", "initial")
         remote = self.root / "remote.git"
-        self.run_git(self.root, "init", "--bare", str(remote))
+        self.run_git(self.root, "init", "--bare", "-b", "main", str(remote))
         self.run_git(repo, "remote", "add", "origin", f"file://{remote}")
         if push_main:
             self.run_git(repo, "push", "-u", "origin", "main")
@@ -627,11 +627,33 @@ class WorktreeGcTests(unittest.TestCase):
 
     def test_missing_default_base_fails_with_base_guidance(self) -> None:
         repo = self.create_repo(push_main=False)
+        self.run_git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
 
         result = self.run_helper(repo)
 
         self.assertEqual(result.returncode, 1)
         self.assertIn("Default base origin/main does not resolve; pass --base <ref>.", result.stderr)
+
+    def test_missing_tracking_head_cannot_authorize_removal_via_decoy_main(self):
+        repo = self.create_repo()
+        self.run_git(repo, "push", "origin", "main:trunk")
+        remote = self.root / "remote.git"
+        self.run_git(remote, "symbolic-ref", "HEAD", "refs/heads/trunk")
+        self.run_git(repo, "remote", "set-head", "origin", "--delete")
+        worktree = self.add_worktree(repo, "repo-decoy", "codex/decoy")
+        self.commit_in(worktree, "decoy.txt", "decoy work")
+        self.run_git(worktree, "push", "origin", "HEAD:main")
+        self.release(worktree)
+        result = self.run_helper(repo, "--apply")
+        self.assertTrue(worktree.exists(), result.stdout)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("not merged into origin/trunk", result.stdout)
+        self.run_git(remote, "symbolic-ref", "HEAD", "refs/heads/missing")
+        result = self.run_helper(repo, "--apply")
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn("--base", result.stderr)
+        self.assertTrue(worktree.exists())
+        self.assertIn("merged into origin/main", self.run_helper(repo, "--base", "origin/main").stdout)
 
     def test_explicit_base_changes_merge_target(self) -> None:
         repo = self.create_repo()

@@ -495,22 +495,21 @@ fi
 # ---------------------------------------------------------------------------
 header "Branch Staleness"
 
-DEFAULT_BRANCH=$(git symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || true)
-DEFAULT_BRANCH=${DEFAULT_BRANCH#refs/remotes/origin/}
-for B in main master; do
-  [ -z "$DEFAULT_BRANCH" ] || break
-  if git show-ref --verify --quiet "refs/remotes/origin/${B}" 2>/dev/null; then
-    DEFAULT_BRANCH="$B"
-    break
-  fi
-done
-
-if [ -z "$DEFAULT_BRANCH" ]; then
-  warn "Could not detect default branch (main/master not found in origin)"
+# A cached origin/HEAD can name a deleted branch. Query the remote before
+# fetching and never interpret a failed observation as a zero revision count.
+DEFAULT_BRANCH=$(git ls-remote --symref -- origin HEAD 2>/dev/null |
+  awk '$1 == "ref:" && $2 ~ /^refs\/heads\// && $3 == "HEAD" {print substr($2, 12)}') || DEFAULT_BRANCH=""
+BASE_REF="refs/remotes/origin/$DEFAULT_BRANCH"
+if [ -z "$DEFAULT_BRANCH" ] || ! git check-ref-format "$BASE_REF" 2>/dev/null; then
+  DEFAULT_BRANCH=""
+  warn "Could not identify the default branch of origin. Branch lag is unknown."
+elif ! git fetch --quiet origin "refs/heads/$DEFAULT_BRANCH:$BASE_REF" 2>/dev/null; then
+  warn "Could not fetch origin/$DEFAULT_BRANCH. Branch lag is unknown."
+elif ! BEHIND=$(git rev-list "HEAD..$BASE_REF" --count 2>/dev/null) ||
+     ! AHEAD=$(git rev-list "$BASE_REF..HEAD" --count 2>/dev/null) ||
+     ! [[ "$BEHIND" =~ ^[0-9]+$ && "$AHEAD" =~ ^[0-9]+$ ]]; then
+  warn "Could not count commits against origin/$DEFAULT_BRANCH. Branch lag is unknown."
 else
-  git fetch origin "$DEFAULT_BRANCH" --quiet 2>/dev/null || true
-  BEHIND=$(git rev-list "HEAD..origin/${DEFAULT_BRANCH}" --count 2>/dev/null || echo "0")
-  AHEAD=$(git rev-list "origin/${DEFAULT_BRANCH}..HEAD" --count 2>/dev/null || echo "0")
   if [ "$BEHIND" -eq 0 ]; then
     pass "Branch is up to date with origin/${DEFAULT_BRANCH}"
   else

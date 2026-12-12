@@ -22,7 +22,9 @@ Any pause, prompt, or confirmation dialog that expects human input will stall th
 A fixed deadline for a full-run provider or native task phase could interrupt a valid
 tool call or lose the result of a paid operation. Use a bounded observation and
 inspect stale work. An expired observation grants no authority to start another worker.
-Preflight reports branch lag. The driver checks actual conflicts and the reviewed base.
+Preflight reports branch lag only after it identifies the remote default, fetches
+it and counts both revision ranges. On failure, lag is unknown. The driver
+checks actual conflicts and the reviewed base.
 
 ## Never Stop to Ask
 
