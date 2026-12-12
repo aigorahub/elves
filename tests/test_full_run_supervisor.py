@@ -7534,6 +7534,22 @@ class FullRunLifecycleTests(unittest.TestCase):
         m.save_state(self.repo, state)
         return state
 
+    def test_stop_does_not_authorize_resume_over_a_final_report_without_exit(self):
+        state = self._lost_supervisor()
+        root = full_run_root(self.repo, self.session)
+        report = full_run_module._running_report(state, final_head=self.start_head)
+        report.update(status="complete", acceptance=[
+            {"id": "B1-A1", "criterion": "done", "met": True, "evidence": self.start_head}],
+            batches=[{"id": "B1", "status": "complete", "evidence": self.start_head}],
+            commits=[self.start_head])
+        (root / "report.json").write_text(json.dumps(report))
+        try:
+            stop_full_run(self.repo, session_id=self.session)
+        except ValidationIssue as issue:
+            self.assertEqual(issue.code, "full_run_resume_prepare_terminal")
+        self.assertIsNone(load_state(self.repo, self.session).interruption_evidence)
+        self.assertEqual(json.loads((root / "report.json").read_text()), report)
+
     def test_lost_supervisor_requires_absent_domain_and_preserves_failed_stop(self):
         state = self._lost_supervisor()
         with mock.patch.object(full_run_module, "_supervised_alive", return_value={123}):
@@ -9488,10 +9504,10 @@ class FullRunLifecycleTests(unittest.TestCase):
         # Bake the delay into the fixture because production launch correctly
         # does not inherit arbitrary ELVES_FAKE_* environment variables.
         devin.write_text(
-            FAKE_DEVIN.replace(
-                'pause = os.environ.get("ELVES_FAKE_DEVIN_PAUSE")',
-                'pause = "30"',
-            ),
+            # Interrupt after the pushed checkpoint, before the complete report.
+            # Once published, that report must preclude a second attempt.
+            FAKE_DEVIN.replace('emit("gate_result", 1, "devin gates ok", head=new_head)',
+                               'time.sleep(30)'),
             encoding="utf-8",
         )
         devin.chmod(devin.stat().st_mode | stat.S_IXUSR)
