@@ -1941,6 +1941,7 @@ fi"""))
                 (root / "provider.py").write_text(
                     "import os, json\nfrom pathlib import Path\n"
                     f"Path({str(root / 'location')!r}).write_text(os.getcwd())\n"
+                    "os.write(2, b'provider detail')\n"
                     "print(json.dumps({'type':'agent_end', 'data':'x' * 2097152}), flush=True)\n"
                 )
                 env["PATH"] = f"{_SUITE_PYTHON_SHIM.name}{os.pathsep}{env['PATH']}"
@@ -1953,13 +1954,14 @@ fi"""))
                         runner.terminate()
                         self.assertEqual(runner.wait(timeout=2), 143)
                     finally:
-                        runner.communicate(timeout=5)
+                        _, stderr = runner.communicate(timeout=5)
+                self.assertIn(b"provider detail", stderr)
                 self.assertFalse(Path((root / "location").read_text()).parent.exists())
 
     def test_shortcut_cancel_and_timeout_stop_descendants_and_release_snapshot(self):
         for name in ("grok", "omp"):
             for action, code in (("TERM", 143), ("timeout", 124), ("detached", 143),
-                                 ("detached_timeout", 124), ("exit", 143)):
+                                 ("detached_timeout", 124), ("exit", 143), ("orphan", 143)):
                 with self.subTest(name=name, action=action), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp).resolve()
                     env = self.shortcut_environment(root, name)
@@ -1976,12 +1978,13 @@ fi"""))
                         "print('diagnostic', file=sys.stderr, flush=True)\n"
                         "if action == 'exit': os.close(1); os.close(2)\n"
                         "if os.fork() == 0:\n"
-                        "    if action.startswith('detached'): os.setsid()\n"
+                        "    if action == 'orphan' and os.fork(): os._exit(0)\n"
+                        "    if action.startswith('detached') or action == 'orphan': os.setsid()\n"
                         "    time.sleep(1.6)\n"
                         "    (root / 'orphan').touch()\n"
                         "    os._exit(0)\n"
                         "time.sleep(0.1)\n"
-                        "if action in ('TERM','detached','exit'): os.kill(os.getppid(), signal.SIGTERM)\n"
+                        "if action in ('TERM','detached','exit','orphan'): os.kill(os.getppid(), signal.SIGTERM)\n"
                         "if action == 'exit': os._exit(0)\n"
                         "time.sleep(2)\n"
                     )

@@ -324,7 +324,7 @@ try:
         )
         deadline = time.monotonic() + max_wait
         result = run_bounded(
-            command, cwd=str(lane.snapshot), env=lane.env, timeout=max_wait,
+            command, cwd=str(lane.snapshot), env=lane.env, darwin_profile=lane.sandbox_profile_path, timeout=max_wait,
             check_cancel=check_cancel, stream=forward,
             max_stdout=DIAGNOSTIC_TAIL_BYTES, max_stderr=DIAGNOSTIC_TAIL_BYTES,
         )

@@ -2780,6 +2780,13 @@ class ShortcutChildren:
             lib = ctypes.CDLL(None, use_errno=True)
             self.children = lib.proc_listchildpids
             self.group = lib.proc_listpgrppids
+            try:
+                self.check = lib.sandbox_check
+                self.check.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int)
+                # SANDBOX_FILTER_GLOBAL_NAME, without logging query failures.
+                self.flags = 2 | ctypes.c_int.in_dll(lib, "SANDBOX_CHECK_NO_REPORT").value
+            except (AttributeError, ValueError) as exc:
+                raise ValidationIssue("shortcut_supervision", "Missing Darwin profile checks") from exc
         elif sys.platform == "linux":
             # PR_SET_CHILD_SUBREAPER keeps detached grandchildren waitable even
             # for probes outside the lane's PID namespace. Only the CLI owns it.
@@ -2796,6 +2803,39 @@ class ShortcutChildren:
         if count < 0 or count == len(ids):
             raise OSError("incomplete shortcut process list")
         return ids[:count]
+
+    def command(self, argv, profile):
+        if sys.platform != "darwin":
+            return argv
+        # The inherited profile survives setsid, exec and reparenting. Deny
+        # lookup of unregistered random service names. No grants are added.
+        # Pair the denials with indistinguishable controls so an unrelated
+        # profile cannot match even if it denies all service lookups.
+        self.marker = [(("org.elves." + secrets.token_hex(16)).encode(), i % 2)
+                       for i in range(128)]
+        rules = "".join(f'(deny mach-lookup (global-name "{name.decode()}"))\n'
+                        for name, denied in self.marker if denied)
+        if profile:
+            # Compose with the existing lane. Darwin cannot nest sandboxes.
+            with Path(profile).open("a", encoding="utf-8") as stream:
+                stream.write("\n" + rules)
+            return argv
+        return ["/usr/bin/sandbox-exec", "-p", "(version 1)(allow default)\n" + rules, *argv]
+
+    def _detached(self):
+        # Only launchd can acquire an orphan between observations. A PID,
+        # group, command, environment or path alone never proves ownership.
+        def matches(pid, marker):
+            return all(self.check(pid, b"mach-lookup", self.flags, ctypes.c_char_p(name)) == denied
+                       for name, denied in marker)
+        for pid in self._pids(self.children, 1):
+            if pid <= 1 or pid in self.known or not matches(pid, self.marker[:2]):
+                continue
+            before = self.record(pid)
+            if before and not before.zombie and matches(pid, self.marker):
+                after = self.record(pid)
+                if after and before.darwin_audit_token == after.darwin_audit_token:
+                    self.known[pid] = after.start_identity
 
     def exited(self, pid: int) -> bool:
         if hasattr(os, "waitid"):
@@ -2853,7 +2893,7 @@ class ShortcutChildren:
                 proc.wait(timeout=5)
             # Bound cleanup if the kernel cannot finish a signalled process.
             deadline = time.monotonic() + 5
-            while self.known or sys.platform == "linux":
+            while True:
                 if sys.platform == "linux":
                     children = Path(f"/proc/self/task/{os.getpid()}/children").read_text().split()
                     if not children:
@@ -2863,6 +2903,9 @@ class ShortcutChildren:
                         if os.waitpid(pid, os.WNOHANG)[0] == 0:
                             os.kill(pid, signal.SIGKILL)
                 else:
+                    self._detached()
+                    if not self.known:
+                        return
                     for pid, lifetime in list(self.known.items()):
                         current = self.record(pid)
                         if not current or current.zombie or current.start_identity != lifetime:

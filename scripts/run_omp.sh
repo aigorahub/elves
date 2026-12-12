@@ -221,10 +221,16 @@ try:
         deadline = time.monotonic() + max_wait
 
         def forward(name, text):
-            shortcut_write(name, text.encode("utf-8"), deadline=deadline, check_cancel=check_cancel)
+            try:
+                shortcut_write(name, text.encode("utf-8"), deadline=deadline, check_cancel=check_cancel)
+            except (ShortcutCancelled, subprocess.TimeoutExpired) as exc:
+                # A blocked output pipe can interrupt delivery before the
+                # captured provider diagnostics reach the user.
+                exc.stderr = (proc.stderr or "").encode("utf-8")[-DIAGNOSTIC_TAIL_BYTES:]
+                raise
 
         proc = run_bounded(
-            command, cwd=str(lane.snapshot), env=lane.env, text=True,
+            command, cwd=str(lane.snapshot), env=lane.env, darwin_profile=lane.sandbox_profile_path, text=True,
             timeout=max_wait, check_cancel=check_cancel,
         )
 

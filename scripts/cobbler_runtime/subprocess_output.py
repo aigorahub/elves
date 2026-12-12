@@ -273,6 +273,7 @@ def run_bounded(argv: Sequence[str], *, timeout: float, cwd: str | None = None,
                 max_stdout: int = DEFAULT_OUTPUT_BYTES,
                 max_stderr: int = DEFAULT_OUTPUT_BYTES,
                 check_cancel: Callable[[], None] | None = None,
+                darwin_profile: str | None = None,
                 stream: Callable[[str, bytes], None] | None = None) -> subprocess.CompletedProcess:
     """Capture bounded results, or forward live streams and retain diagnostic tails only."""
     if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
@@ -283,7 +284,8 @@ def run_bounded(argv: Sequence[str], *, timeout: float, cwd: str | None = None,
     control = check_cancel if isinstance(check_cancel, _ShortcutControl) else None
     if check_cancel:
         check_cancel()
-    proc = subprocess.Popen(list(argv), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
+    command = control.children.command(list(argv), darwin_profile) if control else list(argv)
+    proc = subprocess.Popen(command, cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             start_new_session=True, bufsize=0)
 

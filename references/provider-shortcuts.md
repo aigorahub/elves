@@ -33,9 +33,9 @@ A successful `bwrap` probe does not make that separate council boundary ready.
 
 Send SIGINT or SIGTERM to the Grok or omp runner. It stops the process group it
 started before it reaps the leader. Linux adopts detached children. On macOS
-the runner tracks observed descendants by process lifetime and signals each
-verified generation. A child that detaches and loses its parent between scans
-can escape observation on macOS. If cleanup fails, the runner reports the
+the runner tracks observed descendants by process lifetime. It identifies
+orphans by the inherited sandbox profile and signals only verified process
+generations. If cleanup fails, the runner reports the
 retained snapshot path. Check that path and the children before retrying.
 The same controls cover the Grok help, version and model probes. Output
 backpressure and closed pipes do not disable cancellation or the timeout. Set `ELVES_GROK_MAX_WAIT_SECONDS` or `ELVES_OMP_MAX_WAIT_SECONDS` to
