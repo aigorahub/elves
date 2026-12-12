@@ -924,7 +924,8 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
     # complete report before the driver's next poll. Error, blocker, stale, and
     # safety outcomes still outrank the checkpoint wake path.
     if (
-        state.status in {"healthy", "complete", "stale"}
+        (state.status in {"healthy", "complete", "stale"}
+         or (state.status == "blocked" and state.next_action == "driver_wake_reconcile"))
         and unacknowledged_high_risk_checkpoints
     ):
         pending = state.pending_high_risk_checkpoint
@@ -933,7 +934,9 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
         state.pending_high_risk_checkpoint = pending
         if not events_reused:
             cache["pending_checkpoint_binding"] = checkpoint_bindings.get(pending)
-        if state.status != "stale":
+        # Reconciliation still owns the wake. It needs a pending fact to
+        # authenticate each checkpoint before reconstructing a missing report.
+        if state.status in {"healthy", "complete"}:
             state.next_action = "driver_wake_high_risk_checkpoint"
     elif state.status == "complete":
         state.pending_high_risk_checkpoint = None

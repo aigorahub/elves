@@ -3909,10 +3909,11 @@ def _check_checkpoint_capacity(checkpoints, adapter: str, session_id: str, branc
     sizes.append(row_bytes("run_started", "Full-run supervisor prepared"))
     sizes.append(row_bytes("heartbeat", "Worker launch staged in background supervisor"))
     if discovery:
-        sizes.append(row_bytes("devin_capture_failed", ""))
-        sizes.append(row_bytes("devin_session_captured", "Devin session captured via ATIF cross-check",
-                               provider_session_id="", candidate_count=1))
-    if max(sizes) > MAX_EVENT_LINE_BYTES or sum(sizes) > MAX_EVENT_FILE_BYTES:
+        # Provider IDs, ATIF diagnostics and counts are unknown at prepare.
+        # Both accepted lines, plus their delimiters, must fit even when a
+        # failed discovery is followed by a successful one after restart.
+        sizes.extend([MAX_EVENT_LINE_BYTES + 1] * discovery)
+    if max(sizes) > MAX_EVENT_LINE_BYTES + 1 or sum(sizes) > MAX_EVENT_FILE_BYTES:
         raise ValidationIssue("full_run_high_risk_checkpoints_invalid",
                               "Required checkpoint records exceed the event byte budget")
 
@@ -4877,6 +4878,9 @@ def _prepare_resume_attempt(repo_root: Path, state: FullRunState, *, inspect_onl
     retry = state.status == "pending" and state.resume_parent and not state.launched_at
     root = full_run_root(repo_root, state.session_id)
     if retry:
+        if state.driver_ack_verifier and not hmac.compare_digest(
+                driver_ack_verifier(state) or "", state.driver_ack_verifier):
+            raise ValidationIssue("full_run_ack_authority_required", "Restore the original driver key")
         parent = read_json(root / "attempts" / f"attempt-{state.attempt-1:04d}" / "state.json",
                            repo_root=repo_root)
         if (_identity_digest(parent) != state.resume_parent
@@ -4958,8 +4962,15 @@ def _prepare_resume_attempt(repo_root: Path, state: FullRunState, *, inspect_onl
         events, errors = _read_events(events_path, expected_session_id=state.session_id,
                                       expected_branch=state.branch, repo_root=repo_root)
         transcript = root / "transcript.log"
-        if (errors or len(events) > 1 or any(
-                ev.get("type") != "run_started" or ev.get("head") != checkpoint for ev in events)
+        # Before the start pipe opens, only this exact host prefix is possible.
+        # A refused handoff can leave the launch heartbeat after the start row.
+        expected = (("run_started", f"Full-run resume attempt {state.attempt} prepared"),
+                    ("heartbeat", "Worker launch staged in background supervisor"))
+        if (errors or len(events) > len(expected) or any(
+                ev != {"timestamp": ev.get("timestamp"), "session_id": state.session_id,
+                       "branch": state.branch, "head": checkpoint, "batch": state.batch or 0,
+                       "type": kind, "summary": summary}
+                for ev, (kind, summary) in zip(events, expected))
                 or (repo_regular_file_exists(repo_root, transcript) and transcript.stat().st_size)):
             raise ValidationIssue("full_run_resume_event_log_unverifiable", "Unexpected pending worker evidence")
         staged = root / "supervisor.fingerprint.json"

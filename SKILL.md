@@ -149,7 +149,7 @@ opt-in for the current PR.
    `"$ELVES_SKILL_ROOT/scripts/preflight.sh" --gc-worktrees --release <full-tip>` inside it. This records
    the owner's decision for that directory, branch and commit. Preserve ignored evidence
    before release. From the main checkout, run `"$ELVES_SKILL_ROOT/scripts/preflight.sh" --gc-worktrees --path <worktree_path>`
-   for a read-only report. The default target follows `origin/HEAD`. Use `--base <ref>`
+   for a read-only report. The helper asks origin for its current default branch. Use `--base <ref>`
    for an explicit target. Add `--apply` to remove. The separate gc helper rechecks the
    release and removes only clean, fully merged, fully pushed worktrees. Ignored files,
    unresolved ownership or a remote target that cannot confirm the local base prevent

@@ -1015,7 +1015,7 @@ def evaluate_landing_profile(
             profile_content_sha256=loaded.content_sha256,
             diagnostics=_schema_diagnostic(
                 "profile_base_unresolved",
-                "Landing profile base must resolve to an exact commit. Set origin/HEAD or supply an explicit base.",
+                "Landing profile base must resolve to an exact commit. Verify the remote default and tracking ref or supply an explicit base.",
             ),
         )
 

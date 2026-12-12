@@ -126,7 +126,8 @@ The strict check recomputes the complete result on each invocation.
 ## The host verifies delegated evidence.
 
 Each explicit acceptance section contributes rows. Removing the local profile cannot
-disable a profile in the commit. The GitHub reader checks the repository, number,
+disable a profile in the commit. The receipt binds the repository, pull request number and base through cleanup.
+The GitHub reader checks the repository, number,
 base and commit around the check reads and again after collecting the other facts.
 It discards evidence when the pull request moves. For a delegated ordinary run, the
 driver posts the test record after the verified supervisor exit. The authenticated

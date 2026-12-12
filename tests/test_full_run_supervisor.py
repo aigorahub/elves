@@ -6810,6 +6810,13 @@ class FullRunLifecycleTests(unittest.TestCase):
         )
         self.assertEqual(len(prepared["state"]["planned_high_risk_checkpoints"]), 1998)
 
+    def test_devin_plan_reserves_failure_and_session_receipt_bytes(self):
+        with self.assertRaises(ValidationIssue) as error:
+            full_run_module._check_checkpoint_capacity(
+                [f"c{n}" for n in range(1969)], "devin-cli", "s" * 36,
+                "a" * 149 + "/" + "b" * 149)
+        self.assertEqual(error.exception.code, "full_run_high_risk_checkpoints_invalid")
+
     def test_long_branch_cannot_fit_all_checkpoint_rows(self):
         branch = "/".join(["a" * 180] * 3)
         subprocess.run(["git", "branch", "-m", branch], cwd=self.repo, check=True)
@@ -7771,7 +7778,16 @@ class FullRunLifecycleTests(unittest.TestCase):
             m._prepare_resume_attempt(self.repo, retry)
         self.assertEqual(path.read_bytes(), b"{bad}\n")
         path.write_bytes(saved_log)
+        with mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "different-driver"}):
+            with self.assertRaises(ValidationIssue) as wrong_key:
+                m._prepare_resume_attempt(self.repo, retry, inspect_only=True)
+            self.assertEqual(wrong_key.exception.code, "full_run_ack_authority_required")
+        launch = dict(json.loads(saved_log), type="heartbeat",
+                      summary="Worker launch staged in background supervisor")
+        path.write_bytes(saved_log + json.dumps(launch).encode() + b"\n")
+        m._prepare_resume_attempt(self.repo, retry, inspect_only=True)
         m._prepare_resume_attempt(self.repo, retry)
+        self.assertEqual(len(path.read_text().splitlines()), 1)
         self.assertFalse(staged.exists())
         self.assertEqual(retry.attempt, 2)
         self.assertEqual(retry.start_head, self.start_head)
@@ -8016,6 +8032,24 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertEqual(refused["state"], "failed", refused)
         self.assertIsNone(refused["check_summary"]["exit_code"], refused)
         self.assertIn("premature exit record", refused["blocker"], refused)
+
+    @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-driver"})
+    def test_clean_exit_before_report_keeps_checkpoint_available_for_reconciliation(self):
+        self.packet.write_text("# packet\n\n- High-risk checkpoint: proof\n")
+        self.worker.write_text(FAKE_WORKER.split("batches = []")[0] +
+                               'emit("high_risk_checkpoint", 0, "inspect", checkpoint_id="proof")\n')
+        prepare_full_run(self.repo, session_id=self.session, branch=self.branch,
+                         start_head=self.start_head, worktree=self.repo, packet_path=self.packet,
+                         adapter="fixture", fixture_script=self.worker)
+        launch_full_run(self.repo, session_id=self.session)
+        status = self._poll_until(lambda row: row["state"] in {"failed", "blocked"})
+        self.assertEqual(status["next_action"], "driver_wake_reconcile", status)
+        self.assertEqual(status["pending_high_risk_checkpoint"], "proof")
+        acknowledged = monitor_full_run(self.repo, session_id=self.session,
+                                        acknowledge_high_risk_checkpoint="proof")
+        self.assertEqual(acknowledged["acknowledged_high_risk_checkpoints"], ["proof"])
+        self.assertEqual(acknowledged["next_action"], "driver_wake_reconcile")
+        self.assertIsNone(acknowledged["pending_high_risk_checkpoint"])
 
     def test_clean_exit_with_git_progress_but_no_complete_report_fails(self) -> None:
         worker = Path(self.tmp.name) / "progress_only.py"
