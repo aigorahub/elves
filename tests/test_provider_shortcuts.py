@@ -2284,6 +2284,9 @@ def respond(req, **kwargs):
             Path("reading").touch()
             time.sleep(0.6)
         data = {"status": "waiting" if case == "waiting" or (case == "race" and not first) else "stopped"}
+        if case == "resuming" and first and not Path("running").exists():
+            Path("running").touch()
+            data = {"status": "running"}
         if case.startswith("waiting-"): data = {"status": "waiting"}
         if case.startswith("error-"): data = {"status": "error"}
         if case == "other-detail": data = {"data": {"task": {"id": "foreign", **data}}}
@@ -2414,6 +2417,22 @@ urllib.request.urlopen = respond
         saved = json.loads(self.manifest.read_text())
         self.assertEqual(saved["synthesis_task"]["id"], "t3")
         self.assertIn("old", [task["id"] for task in saved["failed_task_attempts"]])
+
+    def test_waiting_item_changes_after_a_running_poll(self):
+        first = self.invoke("waiting", "--fanout", *self.args)
+        self.assertEqual(first.returncode, 3, first.stderr)
+        saved = json.loads(self.manifest.read_text())
+        previous = {"id": "a", "status": "complete", "report": "old"}
+        saved["fanout_tasks"]["a"]["structured"] = previous
+        saved["synthesis_task"] = {
+            "id": "old", "status": "stopped", "messages_read": True,
+            "structured": {"items": [previous]},
+        }
+        self.manifest.write_text(json.dumps(saved))
+        retry = self.invoke("resuming")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout)["items"][0]["report"], "evidence")
+        self.assertEqual(json.loads(self.manifest.read_text())["synthesis_task"]["id"], "t2")
 
     def test_two_resumes_cannot_create_the_same_repair(self):
         from concurrent.futures import ThreadPoolExecutor

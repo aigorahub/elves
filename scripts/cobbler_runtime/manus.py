@@ -1181,6 +1181,10 @@ def _orchestrate(
         legacy = task["status"] == "stopped" and task.get("messages_read") is not True
         synthesis = manifest.get("synthesis_task")
         settling = task is synthesis and task["status"] not in TERMINAL_STATUSES
+        # A legacy summary can refer to a waiting item. Track its input
+        # through intermediate polls and interrupted reads, before any save.
+        if synthesis and task is not synthesis and task["status"] != "stopped":
+            synthesis["obsolete"] = True
         if legacy or settling or task["status"] in {"result_pending", "waiting"}:
             if max_wait == 0:
                 print(json.dumps({"manifest": str(manifest_path), "state": manifest.get("state")}))
@@ -1190,7 +1194,9 @@ def _orchestrate(
                 _wait_tasks(client, [task], interval)
             else:
                 client.inspect_task(task)
-            if synthesis and task is not synthesis and previous != task.get("structured"):
+            if synthesis and task is not synthesis and (
+                task["status"] != "stopped" or previous != task.get("structured")
+            ):
                 synthesis["obsolete"] = True
             if task["status"] == "waiting":
                 manifest["state"] = "waiting"
