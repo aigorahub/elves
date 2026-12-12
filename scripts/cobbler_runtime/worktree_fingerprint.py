@@ -43,7 +43,9 @@ from .storage import directory_lock
 
 FINGERPRINT_SCHEMA = 1
 DEFAULT_EXCLUDE_PREFIXES: tuple[str, ...] = (".elves/runtime/",)
+# Bound dirty-file I/O on each retry. An incomplete hash cannot prove unchanged work.
 DEFAULT_BYTE_CAP = 64 * 1024 * 1024
+# A stalled index or filesystem must not trap the retry guard in Git.
 GIT_TIMEOUT_SECONDS = 120
 EVENTS_FILE_NAME = "events.jsonl"
 EVENTS_MAX_RECORDS = 200

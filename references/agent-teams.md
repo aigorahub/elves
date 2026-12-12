@@ -126,6 +126,9 @@ Standalone Elves needs no Lantern executable. The persistent peer inbox requires
 Lantern protocol 1. The transport supports checkpoint pulls and has no automatic
 model wake. Do not type messages into a working, blocked, unknown, or parked pane.
 
+The endpoint controls default expiry and any maximum. If supplied, `ttl_seconds`
+must be a positive whole number. Retries preserve the original field and message ID.
+
 The driver configures `team configure-callback --input callback.json` with:
 
 ```json

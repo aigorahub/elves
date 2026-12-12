@@ -45,6 +45,7 @@ fi
 WRITE_MODE="${ELVES_OMP_WRITE:-0}"
 MODEL="${ELVES_OMP_MODEL:-}"
 PROFILE="elves-omp-shortcut-$$"
+# Bound the interactive wait so a silent local worker cannot keep its snapshot indefinitely.
 MAX_WAIT="${ELVES_OMP_MAX_WAIT_SECONDS:-600}"
 
 exec python3 - "$PROMPT_CONTENT" "$REPO_ROOT" "$WRITE_MODE" "$MODEL" "$PROFILE" "$MAX_WAIT" "$SCRIPT_DIR" <<'PY'

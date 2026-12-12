@@ -495,8 +495,10 @@ fi
 # ---------------------------------------------------------------------------
 header "Branch Staleness"
 
-DEFAULT_BRANCH=""
+DEFAULT_BRANCH=$(git symbolic-ref -q refs/remotes/origin/HEAD 2>/dev/null || true)
+DEFAULT_BRANCH=${DEFAULT_BRANCH#refs/remotes/origin/}
 for B in main master; do
+  [ -z "$DEFAULT_BRANCH" ] || break
   if git show-ref --verify --quiet "refs/remotes/origin/${B}" 2>/dev/null; then
     DEFAULT_BRANCH="$B"
     break
@@ -511,12 +513,10 @@ else
   AHEAD=$(git rev-list "origin/${DEFAULT_BRANCH}..HEAD" --count 2>/dev/null || echo "0")
   if [ "$BEHIND" -eq 0 ]; then
     pass "Branch is up to date with origin/${DEFAULT_BRANCH}"
-  elif [ "$BEHIND" -le 10 ]; then
+  else
+    # Commit count alone proves neither a conflict nor an unsafe starting point.
     warn "Branch is ${BEHIND} commit(s) behind origin/${DEFAULT_BRANCH} — note in survival guide"
     info "Consider: merge origin/${DEFAULT_BRANCH} into this branch before starting, or cut a fresh branch from the updated default branch"
-  else
-    fail "Branch is ${BEHIND} commits behind origin/${DEFAULT_BRANCH} — significant drift"
-    info "Fix before starting: git merge origin/${DEFAULT_BRANCH}"
   fi
   [ "$AHEAD" -gt 0 ] && info "Branch has ${AHEAD} commit(s) not in origin/${DEFAULT_BRANCH} (expected on feature/PR branches)"
 fi

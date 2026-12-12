@@ -8,6 +8,22 @@ Any pause, prompt, or confirmation dialog that expects human input will stall th
 
 ---
 
+## Who checks recovery
+
+| Record or observation | Who writes it | Who checks it and how to recover |
+| --- | --- | --- |
+| Worker progress | The worker updates `.elves/runtime/worker-progress-<batch>.md` at each milestone. | The driver reads the last decision and next action before a retry. If absent, reconcile commits and proof. No helper maintains this note. |
+| Possible hang | The worker emits progress. The full-run monitor checks event age. Native follow reports inactivity. | The driver checks the exact process and work evidence. `hang` names a policy condition. No monitor samples CPU. Bounded follow can return while work continues. Use the verified stop path if needed. |
+| Watchdog result | An operator starts the watchdog. It reserves a changed actionable result in `notice.json` before calling `notify.sh` on a configured route. It rotates the session log. | The driver reads `continuity status` and the log. Reconcile an unconfirmed delivery before any manual resend. See [operations](operations-guide.md). |
+| Stop Gate | The driver writes the survival guide and the session `continuation_guard` together. | On every resume the driver reads both. Resolve missing or conflicting evidence and continue the next required action. Full-run reconcile returns `stop_allowed: false`. A goal assessment cannot authorize a stop. |
+| Prewalk compaction | The canary tests recall. The supervisor checks the actual session, route, Git and artifacts. The driver records observed compaction in route evidence. | The driver marks `prewalk_dequalified_by_compaction` and rereads the packet. Keep the same session after edits. See [prewalk](prewalk.md#the-driver-records-compaction). |
+| Lantern quota | The native supervisor records the failure class and source identity. Only the authorized team lead invokes the saved reset helper and records its result. | The lead checks the grant and confirmed recovery. Otherwise report the block. After a failed Codex attempt, keep the branch and `--session-id`, supply `--source-run-id` and a distinct `--run-id`. The host verifies the source and resumed session. See [native recovery](adaptive-worker-routing.md). |
+
+A fixed deadline for a full-run provider or native task phase could interrupt a valid
+tool call or lose the result of a paid operation. Use a bounded observation and
+inspect stale work. An expired observation grants no authority to start another worker.
+Preflight reports branch lag. The driver checks actual conflicts and the reviewed base.
+
 ## Never Stop to Ask
 
 ### Rule 1: No Questions After Session Start
@@ -18,10 +34,11 @@ If something is ambiguous, apply your best judgment, note it under **Decisions m
 
 ### Rule 2: Never Use Interactive Commands
 
-Subprocesses you spawn must be bounded by construction: close stdin (`stdin=subprocess.DEVNULL`
+For ordinary commands, bound the subprocess by construction. Close stdin (`stdin=subprocess.DEVNULL`
 or an fd-level devnull guard) and set an explicit timeout, so a child that would prompt or read a
-never-closing pipe fails fast instead of freezing the run. A process showing near-zero CPU time
-against long wall time is hung, not working — treat that signature as a failure and recover.
+never-closing pipe fails fast instead of freezing the run. A low CPU reading alone can mean a valid I/O wait.
+The driver checks process identity, log changes and the last worker event before recovery.
+A supervised provider runs under the stop policy in [Who checks recovery](#who-checks-recovery).
 
 Every CLI command must run non-interactively. Use flags that suppress prompts:
 

@@ -56,14 +56,18 @@ LOCAL_TEST_RECORD_RE = re.compile(r"^Local tests passed on ([0-9a-fA-F]{40})$")
 # failed or skipped gate cannot hide in notes, and notes go in a separate
 # comment.
 STRICT_GATE_RE = re.compile(r"^[-*][ \t]+`([^`\n]*[^`\s][^`\n]*)`:[ \t]+passed\.?$", re.IGNORECASE)
+# A public commenter could copy a passing record. Require a repository relationship.
 TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 DEPENDABOT_LOGINS = frozenset({"app/dependabot", "dependabot[bot]", "dependabot"})
 RELEASE_BRANCH = "main"
 RELEASE_LABEL = "release"
 RELEASE_CHECKS: tuple[str, ...] = ("release-gate", "full-tests")
 REQUIRED_CHECK_OK_BUCKETS = frozenset({"pass", "skipping"})
+# Hooks or optional check failures can coexist with a mergeable PR. Required checks
+# are verified separately. Unknown, draft, blocked and conflicting states cannot pass.
 MERGE_STATE_OK = frozenset({"CLEAN", "HAS_HOOKS", "UNSTABLE"})
 _BOM = chr(0xFEFF)
+# A stalled API read must yield missing evidence instead of blocking the driver.
 GH_TIMEOUT_SECONDS = 60
 PR_URL_RE = re.compile(r"^https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)$")
 SUITE_INVENTORY_PATH = ".github/ci-suite.json"

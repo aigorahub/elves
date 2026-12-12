@@ -63,6 +63,7 @@ FOLLOW_MODE_REPLACES_TIMED_CHAT_UPDATES = True
 # a chat message; nonterminal progress updates are coalesced separately.
 PARKED_MONITOR_MIN_POLL_SECONDS = 60
 PARKED_MONITOR_MAX_POLL_SECONDS = 300
+# Throttle user updates during silent waits. A reminder cannot renew worker liveness.
 PARKED_MONITOR_USER_HEARTBEAT_SECONDS = 900
 PARKED_MONITOR_UPDATE_POLICY = "material_transition_or_coalesced_15m_heartbeat"
 

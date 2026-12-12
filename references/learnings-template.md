@@ -59,6 +59,11 @@ Id-tagged entries are managed by the learnings ledger
   edit appends a before/after row to the tracked `learnings-history.jsonl` sidecar (bounded caps —
   a full history refuses loudly rather than dropping rows), and **rollback** applies the inverse
   edit with `rollback_of` provenance.
+- The default rewrite budget is 500 records and 262144 bytes. The ledger checks the
+  complete serialized result before replacing either file. If it reports
+  `learnings_history_full`, keep every row. Repeat the same `apply` or `rollback`
+  with sufficient `--history-max-records` and `--history-max-bytes` for that edit.
+  The options change only the current command. They preserve the file and row format.
 - **Rollback is per history row, not per apply batch.** A multi-edit `learnings apply` writes one
   history row per edit; one `learnings rollback` undoes only the most recent non-rolled-back row.
   Repeat rollback to walk further back in that file. Files such as `notes.md` and

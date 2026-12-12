@@ -3100,6 +3100,11 @@ class FullRunGrokArgvTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             oversized = root / "large.md"
+            oversized.write_bytes(b"- [B1-A1] At limit.\n".ljust(full_run_module.MAX_PACKET_BYTES))
+            self.assertEqual(full_run_module._staged_acceptance_ids(oversized), ["B1-A1"])
+            report = root / "report.json"
+            report.write_bytes(b"{}".ljust(full_run_module.MAX_REPORT_BYTES))
+            self.assertEqual(full_run_module._read_bounded_json_object(report), {})
             oversized.write_bytes(b"x" * (full_run_module.MAX_PACKET_BYTES + 1))
             with self.assertRaises(ValidationIssue):
                 full_run_module._staged_acceptance_ids(oversized)
@@ -7291,6 +7296,15 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertTrue(any("incomplete" in error for error in errors), errors)
 
         too_many = root / "too-many.jsonl"
+        count = full_run_module.MAX_EVENT_LINES
+        size = full_run_module.MAX_EVENT_FILE_BYTES
+        width, extra = divmod(size, count)
+        too_many.write_bytes(b"".join(
+            encoded.ljust(width - 1 + (i < extra)) + b"\n" for i in range(count)))
+        rows, errors = full_run_module._read_events(
+            too_many, expected_session_id=self.session, expected_branch=self.branch)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(rows), count)
         too_many.write_bytes((encoded + b"\n") * (full_run_module.MAX_EVENT_LINES + 1))
         _rows, errors = full_run_module._read_events(
             too_many,

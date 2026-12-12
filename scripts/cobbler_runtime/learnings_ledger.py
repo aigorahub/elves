@@ -51,8 +51,11 @@ META_HEADINGS = frozenset(
 )
 DIGEST_BEGIN = "<!-- elves:learnings-digest:begin -->"
 DIGEST_END = "<!-- elves:learnings-digest:end -->"
+# Only the prompt summary is shortened. Stable ID order limits churn and context cost.
 DIGEST_MAX_ENTRIES = 40
 DIGEST_MAX_LINE_CHARS = 120
+# Recovery rewrites the whole journal atomically and undo parses its rows in memory.
+# Allow a larger per-operation budget without discarding rollback evidence.
 HISTORY_MAX_RECORDS = 500
 HISTORY_MAX_BYTES = 256 * 1024
 VALID_ACTIONS = ("create", "update", "retire")
@@ -347,30 +350,6 @@ def _history_record_count(path: Path) -> int:
         return 0
 
 
-def _history_capacity_check(path: Path, rows_needed: int) -> None:
-    """Refuse BEFORE any mutation when the history cannot take every row.
-
-    Checking capacity up front keeps refuse-don't-destroy exact on the cap
-    path: no phantom rows for edits that never applied, and no applied edit
-    without its provenance row.
-    """
-
-    hist = history_path(path)
-    if not hist.is_file():
-        return
-    size = hist.stat().st_size
-    if (
-        size > HISTORY_MAX_BYTES
-        or _history_record_count(path) + rows_needed > HISTORY_MAX_RECORDS
-    ):
-        raise LedgerError(
-            "learnings_history_full",
-            f"{hist} cannot take {rows_needed} more row(s) within its cap "
-            f"({HISTORY_MAX_RECORDS} records / {HISTORY_MAX_BYTES} bytes); "
-            "archive it explicitly before more edits",
-        )
-
-
 def _pending_path(path: Path) -> Path:
     return path.with_name(f".{path.name}.pending.json")
 
@@ -403,13 +382,23 @@ def _append_history_rows(path: Path, records: list[dict[str, Any]]) -> None:
 
 
 def _commit(path: Path, before: str, after: str, rows: list[dict[str, Any]],
-            request: str, result: dict[str, Any]) -> dict[str, Any]:
+            request: str, result: dict[str, Any], *,
+            history_max_records: int, history_max_bytes: int) -> dict[str, Any]:
     history = _history_text(path)
     pending = _pending_path(path)
     rows = [dict(row, document=path.name) for row in rows]
+    appended = _with_rows(history, rows)
+    size = len(appended.encode("utf-8"))
+    count = sum(1 for line in appended.splitlines() if line.strip())
+    if size > history_max_bytes or count > history_max_records:
+        raise LedgerError(
+            "learnings_history_full",
+            f"{history_path(path)} needs {count} records and {size} bytes. "
+            "Retry with sufficient --history-max-records and --history-max-bytes.",
+        )
     intent = {
         "before": _hash(before), "after": _hash(after),
-        "history": _hash(history), "appended": _hash(_with_rows(history, rows)),
+        "history": _hash(history), "appended": _hash(appended),
         "rows": rows, "request": request, "result": result,
     }
     _atomic_write(pending, json.dumps(intent, sort_keys=True))
@@ -689,6 +678,8 @@ def apply_edits(
     *,
     run_id: str | None = None,
     _rollback_of: str | None = None,
+    history_max_records: int = HISTORY_MAX_RECORDS,
+    history_max_bytes: int = HISTORY_MAX_BYTES,
 ) -> dict[str, Any]:
     """Apply typed edits atomically under a lock; refuse rather than destroy."""
 
@@ -790,7 +781,6 @@ def apply_edits(
                 })
             lines = _regenerate_digest(lines)
             new_text = _serialize(lines, trailing)
-            _history_capacity_check(path, len(applied))
             record_id = f"h{int(time.time() * 1000)}-{os.getpid()}-{next(_RECORD_SEQ)}"
             rows = []
             for index, item in enumerate(applied):
@@ -813,7 +803,7 @@ def apply_edits(
                 "ids": [item["id"] for item in applied],
                 "original_bytes": len(original_text.encode("utf-8")),
                 "new_bytes": len(new_text.encode("utf-8")),
-            })
+            }, history_max_records=history_max_records, history_max_bytes=history_max_bytes)
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
@@ -874,7 +864,11 @@ def _rollback_target(path: Path) -> dict[str, Any]:
     return target
 
 
-def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
+def rollback_last(
+    path: Path, *, run_id: str | None = None,
+    history_max_records: int = HISTORY_MAX_RECORDS,
+    history_max_bytes: int = HISTORY_MAX_BYTES,
+) -> dict[str, Any]:
     """Invert the most recent non-rollback history row, with provenance."""
 
     path = _document_path(path)
@@ -887,7 +881,6 @@ def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
             if recovered is not None:
                 return recovered
             target = _rollback_target(path)
-            _history_capacity_check(path, 1)
             text, doc = _read_doc(path)
             lines = list(doc.lines)
             after = target.get("after") or {}
@@ -954,6 +947,7 @@ def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
                     }
                 ],
                 request, {"rolled_back": target["record_id"], "id": target.get("id")},
+                history_max_records=history_max_records, history_max_bytes=history_max_bytes,
             )
         finally:
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)

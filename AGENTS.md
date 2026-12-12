@@ -207,6 +207,7 @@ review, strict grants and the check after cleanup.
 - **Worker failure recovery:** transient provider errors back off and resume without consuming
   the re-drive budget; workers keep an untracked progress ledger under `.elves/runtime/`
   (SKILL.md Worker failure recovery). See that rule for saved Codex usage resets on Lantern teams.
+  See [driver and runtime recovery duties](references/autonomy-guide.md#who-checks-recovery).
 - **Confidence-guided review:** attach the terminal full-run
   `review_context.review_prompt_block` verbatim, or derive the identical table from native
   `Confidence:` trailers; Claude Code/Codex semantics are identical

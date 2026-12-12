@@ -117,9 +117,12 @@ class CallbackAdapter:
             raise fail('team_callback_message_invalid', 'Message requires schema 1 and an object body')
         if message.get('kind') not in ('assignment','progress','question','answer','decision','pr_opened','review_requested','review_result','blocked','completion','cancellation'):
             raise fail('team_callback_message_invalid', 'Message kind is unsupported')
-        ttl = message.get('ttl_seconds', 86400)
-        if isinstance(ttl, bool) or not isinstance(ttl, int) or not 0 < ttl <= 604800:
-            raise fail('team_callback_message_invalid', 'Message TTL must be 1 to 604800 seconds')
+        # Zero or negative durations expire before delivery. The endpoint owns
+        # its default and maximum lifetime. Preserve omitted fields for idempotent retries.
+        if 'ttl_seconds' in message:
+            ttl = message['ttl_seconds']
+            if isinstance(ttl, bool) or not isinstance(ttl, int) or ttl <= 0:
+                raise fail('team_callback_message_invalid', 'Message TTL must be positive whole seconds')
         encoded = json.dumps(message, sort_keys=True, separators=(',', ':'), allow_nan=False)
         if len(encoded.encode()) > 65536:
             raise fail('team_callback_message_size', 'Message exceeds the size limit')

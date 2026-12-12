@@ -149,7 +149,8 @@ opt-in for the current PR.
    `./scripts/preflight.sh --gc-worktrees --release <full-tip>` inside it. This records
    the owner's decision for that directory, branch and commit. Preserve ignored evidence
    before release. From the main checkout, run `./scripts/preflight.sh --gc-worktrees --path <worktree_path>`
-   for a read-only report. Add `--apply` to remove. The separate gc helper rechecks the
+   for a read-only report. The default target follows `origin/HEAD`. Use `--base <ref>`
+   for an explicit target. Add `--apply` to remove. The separate gc helper rechecks the
    release and removes only clean, fully merged, fully pushed worktrees. Ignored files,
    unresolved ownership or a remote target that cannot confirm the local base prevent
    removal. The helper checks tracked edits hidden by index flags and ignores local
@@ -465,8 +466,12 @@ first orientation milestone every worker maintains a **progress ledger** — an 
 `.elves/runtime/worker-progress-<batch>.md` (files read, decisions made, next exact action),
 refreshed at each milestone and never committed — so a cold re-drive starts oriented. Driver side:
 **silence is not success** — every parked wait carries a fallback watchdog, and no events while a
-gate or worker runs triggers a health check (near-zero CPU time against long wall time is the
-hang signature). After repeated transient deaths in one batch, the driver may split the batch or
+gate or worker runs triggers a driver health check. The driver investigates the
+hang signature of near-zero CPU time against long wall time. Check progress
+and blocked I/O before stopping anything. The monitor detects stale events.
+It does not measure CPU. The worker writes the ledger and the driver reads it
+on recovery. The driver also checks the Stop Gate and `continuation_guard`
+on each resume. See [recovery responsibilities](references/autonomy-guide.md#who-checks-recovery). After repeated transient deaths in one batch, the driver may split the batch or
 take it host-native without that counting against the budget; document the decision.
 For a stopped Codex worker or a clean handoff about to exhaust its quota, the registered
 lead of a Lantern team uses Lantern's saved reset helper when its team file grants resets.
@@ -995,6 +1000,8 @@ note; retire moves entries under Retired Learnings (creating that section at EOF
 never deletes; every applied edit appends before/after to the tracked `learnings-history.jsonl`
 sidecar with inverse-edit rollback (**one history row per edit** — one `rollback` undoes only
 the latest reversible row for this file). Files that share a history use one lock.
+If history is full, retry the same operation with larger `--history-max-records`
+or `--history-max-bytes`. Keep all history in place.
 The ledger ignores fenced Markdown examples. It treats indented
 continuations as part of an entry and preserves line endings. Read the bounded `## Digest` first
 at orient, then pull full entries on demand. Freehand dated learnings stay valid. Migration is

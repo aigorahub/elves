@@ -942,6 +942,8 @@ if supervision_error is None:
         packet_binding_fds = []
         provider_pid = provider.pid
         scan_alive()
+        # A local deadline cannot establish whether a paid remote task finished.
+        # The monitor wakes on stale progress. Only a verified stop ends this wait early.
         while provider.poll() is None and stop_signal is None:
             requested = requested_stop_signal()
             if requested is not None:

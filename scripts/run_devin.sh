@@ -39,6 +39,7 @@ from cobbler_runtime.storage import StorageError, atomic_write_json, directory_l
 task = sys.argv[1]
 base = os.environ.get("DEVIN_API_BASE", "https://api.devin.ai/v1").rstrip("/")
 try:
+    # Bound creation and polling together so a stalled API cannot trap an unattended caller.
     max_wait = int(os.environ.get("DEVIN_MAX_WAIT_SECONDS", "1800"))
     interval = float(os.environ.get("DEVIN_POLL_INTERVAL_SECONDS", "15"))
 except ValueError as exc:

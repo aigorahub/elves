@@ -1199,7 +1199,10 @@ def parse_codex_thread_id(jsonl: str) -> str:
 
 
 _NATIVE_WORKER_STDERR_TAIL_CHARS = 2_000
+# Space retries of the same paid session so a temporary outage cannot cause a tight retry loop.
 _PREWALK_TRANSIENT_BACKOFF_SECONDS = (300, 600, 1_200)
+# CLI diagnostics can omit HTTP status. Match usage and billing refusals separately
+# from dropped connections, unavailable capacity and request timeouts.
 _QUOTA_SIGNALS = (
     "quota", "usage limit", "weekly limit", "credit balance", "out of credits",
     "rate limit", "too many requests",
@@ -2379,6 +2382,8 @@ def _bound_native_child(path, state, argv, **kwargs):
                         stream.close()
 
 
+# A fixed task deadline could interrupt a valid tool call after edits. Bounded
+# follow reports silence and an operator can stop the identified worker.
 def _run_worker_phase(
     *,
     state_path: Path,

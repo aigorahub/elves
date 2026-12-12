@@ -247,7 +247,10 @@ def _terminal_event_types_present(
     return frozenset(found)
 
 
+# Silence can hide a stalled provider. This configurable wake asks the driver to inspect it.
 DEFAULT_STALE_SECONDS = 300
+# Bound paid tool loops. Operators can change the budget per packet with --max-turns.
+DEFAULT_MAX_TURNS = 80
 # Darwin process-group reaping is slower under CI load; give the exact recorded
 # supervisor a little longer to leave the group before failing closed.
 EXIT_RECORD_SETTLE_SECONDS = 0.75 if sys.platform == "darwin" else 0.25
@@ -276,11 +279,15 @@ _FULL_RUN_SECRET_ASSIGNMENT_RE = re.compile(
     r"[\"']?\s*[:=]\s*(?:bearer\s+)?[\"']?[^\s,;\"'}]{8,}[\"']?"
 )
 _PEM_BOUNDARY_RE = re.compile(r"-----\s*(?:BEGIN|END)\s+[A-Z0-9 ]*PRIVATE KEY\s*-----", re.I)
+# Packet reads and event replay materialize untrusted text in memory on every poll.
 MAX_PACKET_BYTES = 1024 * 1024
 MAX_EVENT_FILE_BYTES = 1024 * 1024
+# Many tiny events amplify validation CPU. Limit individual JSON allocations separately.
 MAX_EVENT_LINES = 2000
 MAX_EVENT_LINE_BYTES = 64 * 1024
-MAX_HIGH_RISK_CHECKPOINTS = 64
+# Each checkpoint needs its own evidence row. Budget for a full log of these events.
+MAX_HIGH_RISK_CHECKPOINTS = MAX_EVENT_LINES
+# Bound report decoding and recursive traversal before embedding worker data in reviews.
 MAX_REPORT_BYTES = 512 * 1024
 MAX_JSON_DEPTH = 32
 MAX_JSON_NODES = 20_000
@@ -298,6 +305,7 @@ MAX_REVIEW_CONFIDENCE_LABEL_CHARS = 160
 MAX_REVIEW_CONFIDENCE_RESERVATION_CHARS = 320
 MAX_GROK_STREAM_RECORD_BYTES = 1024 * 1024
 GROK_STREAM_READ_CHUNK_BYTES = 256 * 1024
+# Allow worker clock drift without letting a future timestamp mask a stale worker indefinitely.
 MAX_EVENT_FUTURE_SKEW_SECONDS = 300
 MAX_STOP_REQUEST_BYTES = 4096
 MAX_GITHUB_TOKEN_BYTES = 64 * 1024
@@ -791,6 +799,7 @@ def _full_run_lock(repo_root: Path, session_id: str):
     with thread_lock:
         with directory_lock(
             root,
+            # A stalled writer must not strand a monitor waiting for the process lock.
             name="run.lock",
             timeout=30.0,
             repo_root=repo,
@@ -1791,7 +1800,7 @@ class FullRunState:
     executable: str = DEFAULT_EXECUTABLE
     create_session: bool = True
     check: bool = False
-    max_turns: int = 80
+    max_turns: int = DEFAULT_MAX_TURNS
     output_format: str = "json"
     yolo: bool = True
     credential_grant_names: list[str] = field(
@@ -3888,7 +3897,7 @@ def prepare_full_run(
     executable: str | None = None,
     create: bool = True,
     check: bool = False,
-    max_turns: int = 80,
+    max_turns: int = DEFAULT_MAX_TURNS,
     fixture_script: str | Path | None = None,
     credential_grant_names: Sequence[str] | None = None,
     goal_behavioral_evidence: str | None = None,

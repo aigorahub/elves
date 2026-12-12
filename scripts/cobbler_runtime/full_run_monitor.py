@@ -205,6 +205,7 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
         attempts = int(cache.get("devin_capture_attempts") or 0)
         last_attempt = cache.get("devin_capture_last_attempt")
         now = time.monotonic()
+        # Space remote discovery reads to avoid throttling. Keep retries responsive to a late ID.
         backoff = min(5 + attempts * 2, 60)
         if last_attempt is None or (now - float(last_attempt)) >= backoff:
             launch_env = build_full_run_env(

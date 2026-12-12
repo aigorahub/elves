@@ -211,7 +211,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "Optional project-profile base ref. Defaults to session project_base_ref "
-            "and then origin/main; it is resolved once to an exact commit."
+            "and then the origin default branch. Resolve once to an exact commit."
         ),
     )
     parser.add_argument(
@@ -1280,8 +1280,8 @@ def _check_project_landing_profile(
     *,
     base_ref: str | None,
 ) -> None:
-    configured_base = base_ref or session.get("project_base_ref") or "origin/main"
-    if not isinstance(configured_base, str) or not configured_base.strip():
+    configured_base = session.get("project_base_ref") if base_ref is None else base_ref
+    if configured_base is not None and (not isinstance(configured_base, str) or not configured_base.strip()):
         report.error(
             "project_landing_base_invalid",
             "Project landing base must be a non-empty Git ref.",

@@ -69,6 +69,8 @@ from cobbler_runtime.worktree_fingerprint import (  # noqa: E402
     record_failure as redrive_record_failure,
 )
 from cobbler_runtime.learnings_ledger import (  # noqa: E402
+    HISTORY_MAX_BYTES,
+    HISTORY_MAX_RECORDS,
     LedgerError,
     apply_edits as learnings_apply_edits,
     migrate_file as learnings_migrate_file,
@@ -154,6 +156,7 @@ from cobbler_runtime.implement import (  # noqa: E402
     status_payload,
 )
 from cobbler_runtime.full_run import (  # noqa: E402
+    DEFAULT_MAX_TURNS,
     _assert_bounded_json_structure,
     _loads_bounded_json,
     launch_full_run,
@@ -500,7 +503,10 @@ def cmd_learnings(args: argparse.Namespace) -> int:
         elif action == "apply":
             raw = json.loads(Path(args.edits_file).read_text(encoding="utf-8"))
             edits = raw["edits"] if isinstance(raw, dict) else raw
-            applied = learnings_apply_edits(path, edits, run_id=args.run_id)
+            applied = learnings_apply_edits(
+                path, edits, run_id=args.run_id, history_max_records=args.history_max_records,
+                history_max_bytes=args.history_max_bytes,
+            )
             # A replay reads a private journal. Publish the same CLI fields
             # for fresh and recovered results without forwarding private data.
             payload = {
@@ -508,7 +514,10 @@ def cmd_learnings(args: argparse.Namespace) -> int:
                 "original_bytes": applied["original_bytes"], "new_bytes": applied["new_bytes"],
             }
         elif action == "rollback":
-            inverse = learnings_rollback_last(path, run_id=args.run_id)
+            inverse = learnings_rollback_last(
+                path, run_id=args.run_id, history_max_records=args.history_max_records,
+                history_max_bytes=args.history_max_bytes,
+            )
             payload = {"rolled_back": inverse["rolled_back"], "id": inverse["id"]}
         elif action == "digest":
             payload = learnings_regenerate_digest(path)
@@ -2429,7 +2438,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 executable=getattr(args, "executable", None),
                 create=not bool(getattr(args, "resume", False)),
                 check=bool(getattr(args, "check", False)),
-                max_turns=int(getattr(args, "max_turns", 80) or 80),
+                max_turns=int(getattr(args, "max_turns", DEFAULT_MAX_TURNS) or DEFAULT_MAX_TURNS),
                 fixture_script=getattr(args, "fixture_script", None),
                 credential_grant_names=list(getattr(args, "grant_env", None) or []) or None,
                 goal_behavioral_evidence=getattr(
@@ -3068,6 +3077,7 @@ def build_parser() -> argparse.ArgumentParser:
                 "--attempt-id", help="Stable attempt identity for retrying a lost evaluation response"
             )
             _redrive_item.add_argument(
+                # Escalate repeated substantive failures before another paid retry burns the same work.
                 "--budget", type=int, default=3, help="Re-drive budget (default 3)"
             )
         _redrive_item.set_defaults(func=cmd_redrive)
@@ -3091,6 +3101,9 @@ def build_parser() -> argparse.ArgumentParser:
         _learn_item.add_argument("--file", required=True, help="Path to the learnings file")
         _learn_item.add_argument("--run-id", default=None, help="Run id recorded in history")
         _learn_item.add_argument("--json", action="store_true")
+        if _learn_name in ("apply", "rollback"):
+            _learn_item.add_argument("--history-max-records", type=int, default=HISTORY_MAX_RECORDS)
+            _learn_item.add_argument("--history-max-bytes", type=int, default=HISTORY_MAX_BYTES)
         if _learn_name == "apply":
             _learn_item.add_argument(
                 "--edits-file", required=True, help="JSON file: {\"edits\": [...]}"
@@ -3764,7 +3777,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     i_fr_prepare.add_argument("--worktree", default=None)
     i_fr_prepare.add_argument("--check", action="store_true")
-    i_fr_prepare.add_argument("--max-turns", type=int, default=80)
+    i_fr_prepare.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS)
     i_fr_prepare.add_argument(
         "--resume",
         action="store_true",

@@ -24,9 +24,6 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-DEFAULT_BASE_REF = "origin/main"
-
-
 class WorktreeError(Exception):
     """Expected user-facing helper failure."""
 
@@ -71,12 +68,24 @@ def repo_root() -> Path:
     return Path(result.stdout.removesuffix("\n")).resolve()
 
 
+def default_base(root: Path) -> str:
+    target = run_git(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"], cwd=root)
+    if target.returncode == 0 and target.stdout.startswith("refs/remotes/origin/"):
+        return target.stdout.strip().removeprefix("refs/remotes/")
+    # A remote added after init may lack origin/HEAD. Preserve conventional
+    # tracking refs for these checkouts. Publication still requires remote proof.
+    for name in ("main", "master"):
+        if run_git(["show-ref", "--verify", "--quiet", f"refs/remotes/origin/{name}"], cwd=root).returncode == 0:
+            return f"origin/{name}"
+    return "origin/main"
+
+
 def resolve_base(root: Path, base_ref: str, explicit: bool) -> str:
     result = run_git(["rev-parse", "--verify", f"{base_ref}^{{commit}}"], cwd=root)
     if result.returncode != 0:
         if explicit:
             raise WorktreeError(f"Base ref {base_ref!r} does not resolve to a commit.")
-        raise WorktreeError("Default base origin/main does not resolve; pass --base <ref>.")
+        raise WorktreeError(f"Default base {base_ref} does not resolve; pass --base <ref>.")
     return result.stdout.strip()
 
 
@@ -524,7 +533,7 @@ def handle_gc(args: argparse.Namespace) -> int:
         record_owner(tree, "released")
         print(f"released {tree.path} on {tree.branch} at {tree.head}")
         return 0
-    base_ref = args.base or DEFAULT_BASE_REF
+    base_ref = args.base if args.base is not None else default_base(root)
     base_commit = resolve_base(root, base_ref, explicit=args.base is not None)
     if not worktrees:
         raise WorktreeError("git worktree list reported no worktrees.")
@@ -579,7 +588,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     )
     parser.add_argument(
         "--base",
-        help=f"Merge target ref for the ancestor check (default: {DEFAULT_BASE_REF}).",
+        help="Merge target for the ancestor check (defaults to the origin default branch).",
     )
     parser.add_argument(
         "--path",
