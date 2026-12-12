@@ -269,6 +269,16 @@ class LandingProfileEvaluationTests(unittest.TestCase):
             explicit = evaluate_landing_profile(root, base_ref="origin/main")
             self.assertEqual(explicit.base_commit, self._run(root, "rev-parse", "HEAD"))
 
+            import elves_landing_check as landing
+            configured = {"project_base_ref": "origin/main"}
+            for session, override, expected in (
+                ({}, None, base), (configured, None, explicit.base_commit),
+                (configured, "origin/trunk", base),
+            ):
+                report = landing.Report()
+                landing._check_project_landing_profile(session, root, report, base_ref=override)
+                self.assertEqual(report.project_landing["base_commit"], expected)
+
     def test_removed_local_profile_cannot_hide_committed_checks(self):
         with tempfile.TemporaryDirectory() as raw:
             root, base = self._repo(raw, profile(path_check()))

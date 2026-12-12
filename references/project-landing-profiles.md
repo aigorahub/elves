@@ -11,7 +11,7 @@ Profile checks resolve the local `origin/HEAD` once. Worktree GC uses the same
 target and also verifies publication. For older repositories without this symbolic
 ref, both look for `origin/main` then `origin/master`. Set `origin/HEAD` to the
 correct tracking branch if the local default is missing or stale. Use `--base`
-to override it. For landing, `--project-base-ref` takes precedence over the
+to override it. For landing, `--project-base` takes precedence over the
 session `project_base_ref`, which takes precedence over the repository default.
 
 From a source checkout:
