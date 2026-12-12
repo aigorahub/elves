@@ -1766,7 +1766,15 @@ class LeaseStore:
         if lease != current or Path(current.host_checkout) != self.repo_root:
             raise ValidationIssue("export_lease_mismatch", "Export reservation requires the current host lease")
         current.exported_patch_dir = str(directory)
-        return self.save(current, expected_revision=lease.revision)
+        try:
+            return self.save(current, expected_revision=lease.revision)
+        except OSError as exc:
+            # Replacement may already have committed before cleanup failed.
+            # Do not publish patches or undo a reservation on a lost reply.
+            raise ValidationIssue(
+                "export_reservation_failed",
+                "Cannot confirm export reservation. Check the lease and retry the same path.",
+            ) from exc
 
     def mark_exported(self, lease_id: str, patch_dir: str) -> WriterLease:
         lease = self.get(lease_id)

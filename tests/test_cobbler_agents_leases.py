@@ -746,11 +746,26 @@ class AuditAndPatchTests(unittest.TestCase):
             store.mark_audited_pass(lease.lease_id, evidence=evidence)
             lease = store.get(lease.lease_id)
             patch_dir = root / "patches"
+            # A lost reply can occur during lease cleanup, before any patch.
+            # Retry below with the original caller object and a second fault
+            # at the patch itself. Both failures must leave the directory empty.
+            with mock.patch("cobbler_runtime.storage.os.unlink",
+                            side_effect=OSError("synthetic reservation cleanup failure")):
+                with self.assertRaises(ValidationIssue) as interrupted:
+                    export_binary_patches(lease, output_dir=patch_dir, chain=audit.commit_chain,
+                                          audit_evidence=evidence)
+            self.assertEqual(interrupted.exception.code, "export_reservation_failed")
+            reserved = store.get(lease.lease_id)
+            self.assertEqual(reserved.state, LeaseState.AUDITED_PASS)
+            self.assertEqual(Path(reserved.exported_patch_dir), patch_dir.resolve())
+            self.assertEqual(list(patch_dir.iterdir()), [])
+
             real_unlink = os.unlink
             unlink_calls = 0
 
             def fail_first_unlink(path, *args, **kwargs):
                 nonlocal unlink_calls
+                self.assertTrue(path.endswith(".patch"), path)
                 unlink_calls += 1
                 if unlink_calls == 1:
                     raise OSError("synthetic first unlink failure")
