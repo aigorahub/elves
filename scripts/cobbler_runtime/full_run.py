@@ -6974,7 +6974,8 @@ def reconstruct_missing_report(
         acceptance_rows.append({"id": aid, "criterion": criterion, "met": met,
                                 "evidence": value if met else ""})
     if any(not row["met"] for row in acceptance_rows):
-        return _reconstruction_refusal(session_id, "unproved_or_contested_acceptance") | {
+        return {"ok": False, "session_id": session_id, "next_action": "driver_wake_error",
+                "refused_reasons": ["unproved_or_contested_acceptance"],
                 "acceptance": _redact_full_run_structure(
                     _redact_persisted_credential_grants(acceptance_rows, state),
                     exact_values=exact_secret_values)}
