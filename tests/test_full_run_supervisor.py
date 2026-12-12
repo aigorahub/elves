@@ -7836,6 +7836,21 @@ class FullRunLifecycleTests(unittest.TestCase):
                 self.assertIn(cause, again["blocker"])
                 self.assertIsNone(load_state(self.repo, self.session).interruption_evidence)
 
+    def test_terminal_grok_quota_error_preserves_zero_process_exit(self):
+        m = full_run_module
+        state = self._lost_supervisor()
+        state.adapter = "grok-build"
+        state.status, state.next_action, state.exit_code = "failed", "driver_wake_error", 0
+        state.blocker = "grok_provider_error: Grok provider did not complete the run"
+        m._retire_process_identity(state, reason="validated_provider_exit", evidence={"exit_code": 0})
+        root = full_run_root(self.repo, self.session)
+        (root / "transcript.log").write_text('{"type":"error","errorType":"rate_limit"}\n')
+        m.save_state(self.repo, state)
+        observed = m._driver_visible_blocker(load_state(self.repo, self.session))
+        self.assertIn("provider_quota", observed)
+        self.assertIn("grok_provider_error", observed)
+        self.assertNotIn("nonzero", observed)
+
     def test_nonzero_exit_overrides_complete_worker_report(self) -> None:
         failing = Path(self.tmp.name) / "failing_worker.py"
         failing.write_text(FAKE_WORKER + "\nraise SystemExit(7)\n", encoding="utf-8")

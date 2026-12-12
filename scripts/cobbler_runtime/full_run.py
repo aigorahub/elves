@@ -6535,6 +6535,8 @@ def _driver_visible_blocker(state: FullRunState) -> str | None:
             if state.status == "stale":
                 return f"{cause} observed while stale. Exit unconfirmed."
             if state.status == "failed":
+                if state.exit_code == 0:
+                    return f"grok_provider_error: Grok provider did not complete the run ({cause})"
                 return f"provider nonzero exit: {state.exit_code} ({cause})"
     if not state.blocker or state.grok_auth_strategy != "oauth_shared_file":
         return state.blocker
