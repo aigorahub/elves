@@ -510,6 +510,28 @@ class SupervisorRobustnessTests(unittest.TestCase):
             self.assertFalse(final["authority_verified"])
             self.assertIn("timed out", final["authority_errors"][0])
 
+    def test_follow_drains_error_published_during_first_write(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            _, log = native_worker.native_worker_paths(repo, "race")
+            state = {"run_id": "race", "status": "running", "follow_log": str(log)}
+            self._state_file(repo, state)
+            log.write_text(json.dumps(dict(stream="stdout", line="start")) + "\n")
+            finish = lambda: self._state_file(repo, dict(state, status="failed"))
+
+            class Sink(io.StringIO):
+                def write(self, text):
+                    if "start" in text:
+                        with log.open("a") as stream:
+                            stream.write(json.dumps(dict(stream="stderr", line="final")) + "\n")
+                        finish()
+                    return super().write(text)
+
+            out = Sink()
+            result = native_worker.follow_native_worker(repo, "race", output=out)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(out.getvalue(), "[stdout] start\n[stderr] final\n")
+
     def test_follower_skips_torn_log_lines(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
