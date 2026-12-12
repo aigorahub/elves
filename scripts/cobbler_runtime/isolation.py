@@ -2798,12 +2798,12 @@ class ShortcutChildren:
         return ids[:count]
 
     def exited(self, pid: int) -> bool:
-        if sys.platform == "darwin":
-            leader = self.record(pid)
-            if leader is None:
-                raise ValidationIssue("shortcut_cleanup_unverified", "Lost shortcut leader identity")
-            return leader.zombie
-        return bool(os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT))
+        if hasattr(os, "waitid"):
+            return bool(os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT))
+        # Older macOS Python builds lack waitid. proc_pidinfo stops returning
+        # records for zombies. wait() below still verifies and reaps the child.
+        leader = self.record(pid)
+        return leader is None or leader.zombie
 
     def observe(self, leader: int) -> None:
         if sys.platform != "darwin":

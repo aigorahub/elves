@@ -146,20 +146,32 @@ class ShortcutCancelled(InterruptedError):
         super().__init__(f"shortcut interrupted by {signal.Signals(signum).name}")
 
 
+class _ShortcutControl:
+    def __init__(self):
+        from .isolation import ShortcutChildren
+
+        self.children = ShortcutChildren()
+        self.pending = 0
+        self.leader = None
+        self.next_scan = 0.0
+
+    def remember(self, signum: int, _frame: Any) -> None:
+        self.pending = self.pending or signum
+
+    def __call__(self):
+        if self.pending:
+            raise ShortcutCancelled(self.pending)
+        now = time.monotonic()
+        if self.leader and now >= self.next_scan:
+            self.children.observe(self.leader)
+            self.next_scan = now + 0.02
+
+
 @contextmanager
 def shortcut_signals() -> Iterator[Callable[[], None]]:
     """Defer interruption until the snapshot and any new child have cleanup owners."""
-    pending = 0
-
-    def remember(signum: int, _frame: Any) -> None:
-        nonlocal pending
-        pending = pending or signum
-
-    def check() -> None:
-        if pending:
-            raise ShortcutCancelled(pending)
-
-    previous = {sig: signal.signal(sig, remember) for sig in (signal.SIGINT, signal.SIGTERM)}
+    check = _ShortcutControl()
+    previous = {sig: signal.signal(sig, check.remember) for sig in (signal.SIGINT, signal.SIGTERM)}
     try:
         try:
             yield check
@@ -267,30 +279,20 @@ def run_bounded(argv: Sequence[str], *, timeout: float, cwd: str | None = None,
         raise ValueError("timeout must be finite and positive")
     captures = {"stdout": ByteCapture(max_stdout), "stderr": ByteCapture(max_stderr)}
     deadline = time.monotonic() + timeout
-    children = None
+    # Only the single-command shortcut CLI owns all its adopted children.
+    control = check_cancel if isinstance(check_cancel, _ShortcutControl) else None
     if check_cancel:
-        from .isolation import ShortcutChildren
-
-        children = ShortcutChildren()
         check_cancel()
     proc = subprocess.Popen(list(argv), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             start_new_session=True, bufsize=0)
 
-    next_scan = 0.0
-
-    def monitor():
-        nonlocal next_scan
-        check_cancel()
-        now = time.monotonic()
-        if now >= next_scan:
-            children.observe(proc.pid)
-            next_scan = now + 0.02
-
+    if control:
+        control.leader = proc.pid
     try:
         try:
             for name, chunk in _pipe_chunks(proc, deadline=deadline, timeout=timeout,
-                                            check_cancel=monitor if children else None):
+                                            check_cancel=check_cancel):
                 captures[name].feed(chunk)
                 if stream:
                     stream(name, chunk)
@@ -298,19 +300,20 @@ def run_bounded(argv: Sequence[str], *, timeout: float, cwd: str | None = None,
                     raise OutputLimitExceeded(name, captures[name].limit,
                                               stdout=captures["stdout"].value(),
                                               stderr=captures["stderr"].value())
-            if children:
+            if control:
                 # A leader may close both pipes, signal the runner, then exit
                 # successfully. Keep its PID pinned through group settlement.
-                while not children.exited(proc.pid):
-                    monitor()
+                while not control.children.exited(proc.pid):
+                    control()
                     if time.monotonic() >= deadline:
                         raise subprocess.TimeoutExpired(proc.args, timeout)
                     time.sleep(0.01)
             else:
                 proc.wait(timeout=max(0.001, deadline - time.monotonic()))
         finally:
-            if children:
-                children.settle(proc)
+            if control:
+                control.leader = None
+                control.children.settle(proc)
         if check_cancel:
             check_cancel()
         out, err = captures["stdout"].value(), captures["stderr"].value()
@@ -318,7 +321,7 @@ def run_bounded(argv: Sequence[str], *, timeout: float, cwd: str | None = None,
             out, err = out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
         return subprocess.CompletedProcess(list(argv), proc.returncode, out, err)
     except BaseException as exc:
-        if not children and proc.returncode is None:
+        if not control and proc.returncode is None:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
