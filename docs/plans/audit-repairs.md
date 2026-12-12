@@ -82,9 +82,9 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B2-A1] The strict check uses committed plan and session bytes, checks actual cleanliness and recomputes the input digest. A dirty tree or stale proof blocks readiness. Solo and linked team review can both pass on one clean tip and expire on change.
-- [ ] [B2-A2] Document and exercise the receipt writer and reader. Missing landing state gives a clear proof status. It cannot imply readiness. Authorization alone never supplies proof. The cleanup tip has fresh merge evidence with one consistent definition of operational paths.
-- [ ] [B2-A3] Match the declared transition and authority tables to actual command guards or identify their descriptive role. Cover worker statuses, wake actions, review scope invalidation, contributor binding and report provenance. Correct broken proof references.
+- [x] [B2-A1] The strict check uses committed plan and session bytes, checks actual cleanliness and recomputes the input digest. A dirty tree or stale proof blocks readiness. Solo and linked team review can both pass on one clean tip and expire on change.
+- [x] [B2-A2] Document and exercise the receipt writer and reader. Missing landing state gives a clear proof status. It cannot imply readiness. Authorization alone never supplies proof. The cleanup tip has fresh merge evidence with one consistent definition of operational paths.
+- [x] [B2-A3] Match the declared transition and authority tables to actual command guards or identify their descriptive role. Cover worker statuses, wake actions, review scope invalidation, contributor binding and report provenance. Correct broken proof references.
 
 ### Batch 3 [B3]: Each decision uses the complete plan and the correct pull request head.
 
