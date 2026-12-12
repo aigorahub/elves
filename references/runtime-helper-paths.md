@@ -67,14 +67,8 @@ CLI entry points themselves):
 - `scripts/provider_supervisor.py` supervises full-run provider processes.
 - `scripts/resume_watchdog.py` runs the continuity check from the operator's timer.
 
-To update existing installations, run these commands in the Elves source checkout.
-
-```bash
-python3 scripts/sync_installed_skills.py --apply --target all
-python3 scripts/sync_installed_skills.py --check --target all
-```
-
-For a new install, select `claude`, `codex`, `grok` or `omp` explicitly.
+Use the source checkout's sync helper for updates. Its `all` target updates
+existing installs. For a new install, select `claude`, `codex`, `grok` or `omp`.
 Keep run records in the target repository. A single legacy watchdog configuration
 still works. After moving tools, check `continuity status --session-id ID` and
 [regenerate the templates](operations-guide.md) with the new paths.

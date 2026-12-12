@@ -291,14 +291,19 @@ python3 ~/.omp/agent/skills/elves/scripts/install_doctor.py --startup
 
 ### Update or uninstall
 
+From the Elves source checkout, update and check existing installations.
+
 ```bash
-# Update every host that already has Elves installed:
-python3 /path/to/elves/scripts/sync_installed_skills.py --apply --target all
-# Or update one host:
-python3 /path/to/elves/scripts/sync_installed_skills.py --apply --target grok
-# Uninstall: remove the skill root you installed (and Claude aliases only if you want them gone):
-rm -rf ~/.claude/skills/elves ~/.codex/skills/elves ~/.grok/skills/elves ~/.omp/agent/skills/elves
+python3 scripts/sync_installed_skills.py --apply --target all
+python3 scripts/sync_installed_skills.py --check --target all
 ```
+
+To update one host, replace `all` with `claude`, `codex`, `grok` or `omp`.
+Keep run records in the target repository. See [installed helper paths](references/runtime-helper-paths.md)
+for the legacy watchdog configuration.
+
+To uninstall, remove only the selected host's Elves skill directory. Remove
+its managed Claude aliases only if you no longer use them.
 
 ### No plan yet? Start with Discovery
 

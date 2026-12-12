@@ -52,7 +52,8 @@
   `scripts/sync_installed_skills.py`. Ship `scripts/cobbler_runtime/` recursively.
   Include top-level dependencies such as `scripts/worktree_gc.py`,
   `scripts/provider_supervisor.py` and `scripts/resume_watchdog.py`. Exercise them
-  from a target outside the source tree. Keep maintenance helpers in the checkout.
+  from a target outside the source tree.
+  Repo-only maintenance helpers stay in the checkout.
 - Local `.elves/models.toml` is ignored checkout preference; track only
   `references/models.toml.example` as the schema. Never stage credentials or personal paths.
 - Trusted Grok full-run assigns private HOME/XDG/temp and `GROK_HOME`. Require exactly one explicit
@@ -62,9 +63,9 @@
   transcript tails because historical values may rotate.
 - Startup installation/update checks must stay advisory-only. They may alert the user, but they
   must never block a run or auto-update the installed skill.
-- Check cross-file contracts in `scripts/consistency_policy.py` and
-  `scripts/consistency_engine.py`. State the failure that each guard prevents.
-  Check required behavior and identifiers. Allow equivalent prose.
+- When a shared contract needs an exact identifier, pin it with a `*_PHRASES` map
+  in `scripts/consistency_policy.py`. State the failure the check prevents.
+  Use `scripts/consistency_engine.py` to check behavior across wording changes.
 
 ## Documentation as part of done
 
