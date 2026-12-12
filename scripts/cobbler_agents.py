@@ -1040,7 +1040,7 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
                                        or state.get("stale"))))
         if args.json:
             return _emit_json({"ok": ok, "worker": state}, exit_code=0 if ok else 1)
-        if action != "follow" or not ok:
+        if action != "follow" or (not ok and not state.get("output_blocked")):
             print(state["status"])
         return 0 if ok else 1
     if action == "prewalk-capabilities":
@@ -1261,7 +1261,8 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
             return _emit_json({"ok": False, "issues": [{"code": "native_worker_launch_failed", "message": str(issue)}]}, exit_code=1)
         started = state.get("spawn_stage") != "not_started"
         payload = {
-            "ok": started and state.get("status") != "failed",
+            "ok": (started and state.get("status") != "failed" and not state.get("outstanding_child")
+                   and state.get("supervisor_identity_matches") is not False),
             "worker": state,
             "prewalk": {
                 "requested": args.prewalk,

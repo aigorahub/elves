@@ -532,6 +532,19 @@ class SupervisorRobustnessTests(unittest.TestCase):
             self.assertEqual(result["status"], "failed")
             self.assertEqual(out.getvalue(), "[stdout] start\n[stderr] final\n")
 
+    def test_follow_deadline_bounds_an_undrained_pipe(self):
+        import os
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            _, log = native_worker.native_worker_paths(repo, "blocked")
+            self._state_file(repo, {"run_id": "blocked", "status": "complete", "follow_log": str(log)})
+            log.write_text(json.dumps(dict(stream="stdout", line="a" * 1048576)) + "\n")
+            reader, writer = os.pipe()
+            with os.fdopen(reader, "rb"), os.fdopen(writer, "w") as output:
+                result = native_worker.follow_native_worker(repo, "blocked", timeout_seconds=0.2, output=output)
+                self.assertTrue(result["output_blocked"])
+                self.assertTrue(os.get_blocking(writer))
+
     def test_follower_skips_torn_log_lines(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)

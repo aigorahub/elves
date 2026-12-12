@@ -1259,8 +1259,11 @@ class NativeWorkerGrammarTests(unittest.TestCase):
                 capture_output=True,
                 check=False,
             )
-            self.assertEqual(launched.returncode, 0, launched.stderr)
-            state = json.loads(launched.stdout)["worker"]
+            payload = json.loads(launched.stdout)
+            state = payload["worker"]
+            # A fast failure can be known at launch or first observed at status.
+            self.assertEqual(launched.returncode, 1 if state["status"] == "failed" else 0, launched.stderr)
+            self.assertEqual(payload["ok"], state["status"] != "failed")
             if state["status"] not in {"complete", "failed"}:
                 for _ in range(50):
                     status = subprocess.run(

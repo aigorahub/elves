@@ -1349,14 +1349,52 @@ def _worker_exit(root, session):
     if not session.get("run_id"):
         return "" if sid or route or worker else None
     try:
-        native, _ = native_worker_paths(root, str(session["run_id"]))
+        original = session["run_id"]
+        run_id = route.get("run_id") or original
+        if not isinstance(run_id, str):
+            return ""
+        native, _ = native_worker_paths(root, run_id)
         if native.exists():
             data = read_json(native, repo_root=root)
-            if (data.get("session_id") == sid and sid and data.get("run_id") == session["run_id"]
+            if run_id != original:
+                # The new supervisor owns the exit. Prove each link back to
+                # the original failed attempt before accepting its timestamp.
+                import hashlib
+                from cobbler_runtime.storage import DEFAULT_JSON_MAX_BYTES, open_repo_text
+
+                if data.get("worktree") != str(root.resolve()):
+                    return ""
+                seen = set()
+                link = data
+                while link.get("run_id") != original:
+                    source = link.get("source_run_id")
+                    if (not isinstance(source, str) or source in seen
+                            or link.get("original_run_id") != original
+                            or link.get("source_branch") != session["branch"]
+                            or link.get("source_session_id") != sid):
+                        return ""
+                    seen.add(source)
+                    path, _ = native_worker_paths(root, source)
+                    with open_repo_text(root, path) as stream:
+                        raw = stream.buffer.read(DEFAULT_JSON_MAX_BYTES + 1)
+                    if len(raw) > DEFAULT_JSON_MAX_BYTES:
+                        return ""
+                    if hashlib.sha256(raw).hexdigest() != link.get("source_state_sha256"):
+                        return ""
+                    link = json.loads(raw)
+                    if (not isinstance(link, dict) or link.get("run_id") != source
+                            or link.get("session_id") != sid or link.get("status") != "failed"
+                            or link.get("host") != data.get("host")
+                            or link.get("worktree") != str(root.resolve())
+                            or link.get("assigned_branch") != session["branch"]):
+                        return ""
+            if (data.get("session_id") == sid and sid and data.get("run_id") == run_id
                     and data.get("status") == "complete" and data.get("exit_code") == 0
                     and data.get("assigned_branch") == session["branch"]
                     and data.get("authority_verified") is True):
                 return data.get("completed_at") or ""
+            return ""
+        if run_id != original:
             return ""
         if sid:
             state = full_run.load_state(root, sid)

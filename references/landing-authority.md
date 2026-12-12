@@ -131,7 +131,10 @@ base and commit around the check reads and again after collecting the other fact
 It discards evidence when the pull request moves. For a delegated ordinary run, the
 driver posts the test record after the verified supervisor exit. The authenticated
 driver login and the GitHub creation time must match this order. Missing exit proof
-blocks the record. A run without a worker retains the association check. Release
+blocks the record. For a native retry, record the new supervisor run ID
+in `model_routes.implementation.run_id`. Keep the original session run ID.
+The host verifies the saved branch, provider session and digest of each failed
+attempt back to the original run. A run without a worker retains the association check. Release
 and Dependabot checks retain their separate rules.
 
 For a supervised run set ELVES_DRIVER_ACK_KEY to a private random driver secret

@@ -3474,6 +3474,15 @@ def _duration(value):
     return value
 
 
+def _terminal_status(state):
+    if state.get("pid") is not None and state.get("child_reaped") is not True:
+        state["outstanding_child"] = _process_identity_matches(
+            state["pid"], state.get("pid_start")) is not False
+    if _native_group_pending(state):
+        state["outstanding_child"] = True
+    return state
+
+
 def native_worker_status(repo_root: Path, run_id: str, *,
                          stale_after_seconds: float = DEFAULT_STALE_SECONDS) -> dict[str, Any]:
     state_path, log_path = native_worker_paths(repo_root, run_id)
@@ -3487,12 +3496,7 @@ def native_worker_status(repo_root: Path, run_id: str, *,
                 raise ValidationIssue("native_worker_identity_mismatch", "Unexpected run identity")
             status = state.get("status")
             if status in _NATIVE_WORKER_TERMINAL_STATUSES:
-                if state.get("pid") is not None and state.get("child_reaped") is not True:
-                    state["outstanding_child"] = _process_identity_matches(
-                        state["pid"], state.get("pid_start")) is not False
-                if _native_group_pending(state):
-                    state["outstanding_child"] = True
-                return state
+                return _terminal_status(state)
             supervisor = _process_identity_matches(state.get("supervisor_pid"), state.get("supervisor_pid_start"))
             child = _process_identity_matches(state.get("pid"), state.get("pid_start"))
             before_provider = bool(state.get("launch_id") and not state.get("pid")
@@ -3549,7 +3553,7 @@ def stop_native_worker(repo_root: Path, run_id: str, *, timeout_seconds: float =
     with _state_lock(path):
         current = read_json(path, repo_root=repo_root)
         if current.get("status") in _NATIVE_WORKER_TERMINAL_STATUSES:
-            return current
+            return _terminal_status(current)
         if current.get("launch_id") != state["launch_id"]:
             raise ValidationIssue("native_worker_identity_mismatch", "Attempt changed during stop")
         target = path.with_name("stop.json")
@@ -3562,6 +3566,38 @@ def stop_native_worker(repo_root: Path, run_id: str, *, timeout_seconds: float =
             return state
         time.sleep(0.05)
     return {**state, "stop_pending": True}
+
+
+def _follow_write(output, text, deadline):
+    try:
+        fd = output.fileno()
+    except (AttributeError, OSError):
+        output.write(text)
+        return True
+    mode = os.fstat(fd).st_mode
+    if not (stat.S_ISFIFO(mode) or stat.S_ISSOCK(mode)):
+        output.write(text)
+        return True
+    # Checking between lines cannot bound a single write to a full pipe.
+    data = memoryview(text.encode(getattr(output, "encoding", None) or "utf-8", "replace"))
+    blocking = os.get_blocking(fd)
+    with selectors.PollSelector() as selector:
+        selector.register(fd, selectors.EVENT_WRITE)
+        try:
+            os.set_blocking(fd, False)
+            while data:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or not selector.select(remaining):
+                    return False
+                try:
+                    data = data[os.write(fd, data):]
+                except BlockingIOError:
+                    continue
+                except BrokenPipeError:
+                    return False
+        finally:
+            os.set_blocking(fd, blocking)
+    return True
 
 
 def follow_native_worker(repo_root: Path, run_id: str, *, wait: bool = True, output: Any = sys.stdout,
@@ -3602,7 +3638,8 @@ def follow_native_worker(repo_root: Path, run_id: str, *, wait: bool = True, out
                         if event.get("phase")
                         else event["stream"]
                     )
-                    output.write(f"[{label}] {event['line']}\n")
+                    if not _follow_write(output, f"[{label}] {event['line']}\n", deadline):
+                        return {**state, "follow_timed_out": True, "output_blocked": True}
                 offset = handle.tell()
         state = native_worker_status(repo_root, run_id, stale_after_seconds=stale_after_seconds)
         if state["status"] in _NATIVE_WORKER_TERMINAL_STATUSES:
