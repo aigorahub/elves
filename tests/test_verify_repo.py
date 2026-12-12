@@ -718,10 +718,18 @@ class VerifyRepoUnitTests(unittest.TestCase):
                 )
             with (
                 mock.patch.object(self.verify, "_cumulative_changed_paths",
-                                  return_value=(True, changes, "local fixture")),
+                                  side_effect=[(True, changes[:1], "merge only"),
+                                               (True, changes, "mixed changes")]),
                 mock.patch.object(self.verify, "compile_scripts", return_value=(True, "ok")),
                 mock.patch.object(self.verify, "check_installed_smokes", return_value=(True, "ok")),
             ):
+                ok, message = self.verify.check_evidence_review_plan(root, execute_focused=True)
+                self.assertTrue(ok, message)
+                self.assertIn("tests.test_merge_evidence", message)
+                ran = (root / "ran").read_text().splitlines()
+                self.assertEqual(ran.count("tests.test_merge_evidence"), 1, ran)
+                self.assertEqual(len(ran), len(set(ran)), ran)
+                (root / "ran").write_text("")
                 ok, message = self.verify.check_evidence_review_plan(root, execute_focused=True)
             ran = (root / "ran").read_text().splitlines()
             self.assertEqual(ran.count("tests.test_merge_evidence"), 1, ran)

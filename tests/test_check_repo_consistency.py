@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
+import re
 import sys
 import unittest
 from contextlib import redirect_stdout
@@ -1482,21 +1483,28 @@ Cobbler
         changes = {
             "SKILL.md": [("## Discovery", "## Survey the repository"),
                          ("Default user path: one kickoff", "Start with one kickoff"),
-                         ("Work as hard as you can", "Keep working"),
-                         ("same GPT-6 Astra model at `medium`", "same GPT-6.3 Astra model at `medium`")],
+                         ("Work as hard as you can", "Keep working")],
             "CHANGELOG.md": [("Explicit delegation route identity and Grok highest-effort default",
                               "Delegation and Grok defaults")],
             ".github/workflows/repo-consistency.yml": [
                 ("Development commits verify Unreleased", "Check the development version"),
-                ("checkout@v6", "checkout@v7"), ("setup-python@v6", "setup-python@v7.0.1"),
             ],
         }
 
         def changed(path):
             text = original(path)
-            for before, after in changes.get(path.relative_to(REPO_ROOT).as_posix(), []):
-                self.assertIn(before, text)
+            label = path.relative_to(REPO_ROOT).as_posix()
+            for before, after in changes.get(label, []):
+                # Old examples may already have been replaced in the checkout.
                 text = text.replace(before, after)
+            if label == "SKILL.md":
+                text = re.sub(r"GPT-\d+(?:\.\d+)* Astra", "GPT-6.3 Astra", text)
+            if label == ".github/workflows/repo-consistency.yml":
+                text, changed_steps = re.subn(
+                    r"(uses: actions/(?:checkout|setup-python)@v)(\d+)(?:\.\d+)*",
+                    lambda m: f"{m[1]}{int(m[2]) + 1}.0.1", text,
+                )
+                self.assertGreaterEqual(changed_steps, 2)
             return text
 
         self.consistency.read_text = changed
@@ -1505,12 +1513,22 @@ Cobbler
             with redirect_stdout(output):
                 result = self.consistency.main()
             self.assertEqual(result, 0, output.getvalue())
-            changes["references/e2e-chat-to-land.md"] = [("--attempt-id", "--obsolete")]
-            output = io.StringIO()
-            with redirect_stdout(output):
-                result = self.consistency.main()
-            self.assertEqual(result, 1)
-            self.assertIn("--attempt-id", output.getvalue())
+            for label, command in (
+                ("references/e2e-chat-to-land.md", "--attempt-id"),
+                ("references/operations-guide.md", "--auto-resume"),
+                ("references/grok-open-source-worker.md", "full-run-stop --json"),
+                ("references/grok-open-source-worker.md", "--resume"),
+                ("references/grok-open-source-worker.md", "--grant-grok-auth"),
+            ):
+                with self.subTest(command=command):
+                    self.assertIn(command, original(REPO_ROOT / label))
+                    changes[label] = [(command, "--obsolete")]
+                    output = io.StringIO()
+                    with redirect_stdout(output):
+                        result = self.consistency.main()
+                    del changes[label]
+                    self.assertEqual(result, 1)
+                    self.assertIn(command, output.getvalue())
         finally:
             self.consistency.read_text = original
 

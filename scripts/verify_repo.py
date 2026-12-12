@@ -1692,8 +1692,8 @@ def check_evidence_review_plan(
             # explicit modules selected after other non-unit gates.
             def focused_units() -> tuple[bool, str]:
                 modules = _focused_unit_modules(paths, plan.focused_checks)
-                ok, summary = check_unit_test_modules(repo_root, modules)
-                return ok, f"{summary} modules={','.join(modules)}"
+                executed.append("unit-focused modules=" + ",".join(modules))
+                return check_unit_test_modules(repo_root, modules)
 
             unit_gate = ("unit-focused", focused_units)
             concrete_checks = {
