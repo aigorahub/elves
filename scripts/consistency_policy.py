@@ -243,7 +243,7 @@ FUTILE_REDRIVE_GUARD_PHRASES = {
     ],
     "references/e2e-chat-to-land.md": [
         "redrive_futile:workspace_unchanged",
-        "manufacture futility",
+        "--attempt-id",
         "do not repeat the previous approach",
     ],
     "references/glossary.md": [
@@ -301,7 +301,7 @@ CURRENT_STATE_AUDIT_PHRASES = {
 CONTINUITY_WATCHDOG_PHRASES = {
     "references/operations-guide.md": [
         "never resumes a terminal run",
-        "the OS owns the timer",
+        "--auto-resume",
         "continuity install",
     ],
     "references/glossary.md": [
@@ -2645,7 +2645,9 @@ GROK_OPEN_SOURCE_WORKER_PHRASES = {
         "full-run-await --json",
         "full-run-reconcile --json",
         "--host-tests-pass",
-        "--resume --grant-grok-auth",
+        "full-run-stop --json",
+        "--resume",
+        "--grant-grok-auth",
         "/goal resume",
         "## Qualified prewalk lane (distinct from trusted full-run)",
         "--permission-mode auto",
