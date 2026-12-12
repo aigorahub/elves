@@ -210,8 +210,8 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B10-A1] Compare PR #327 at b196345fcec0763e4beece5f0c72a9055ee74f3b with the implementation base. Reuse the landed change or coordinate an equivalent fix without duplicate commits. A local reader honors the deadline before EOF, rejects oversized output and preserves decoding and the exit result.
-- [ ] [B10-A2] Cancellation and timeout settle the owned Grok and omp process trees, retain bounded diagnostics and release their snapshots. A Devin intent precedes creation. Known sessions use supported cancellation. An ambiguous result retains a reconciliation record and cannot silently create a second task. Document cancellation for each shortcut. Use local fixtures.
+- [x] [B10-A1] Compare PR #327 at b196345fcec0763e4beece5f0c72a9055ee74f3b with the implementation base. Reuse the landed change or coordinate an equivalent fix without duplicate commits. A local reader honors the deadline before EOF, rejects oversized output and preserves decoding and the exit result.
+- [x] [B10-A2] Cancellation and timeout settle the owned Grok and omp process trees, retain bounded diagnostics and release their snapshots. A Devin intent precedes creation. Known sessions use supported cancellation. An ambiguous result retains a reconciliation record and cannot silently create a second task. Document cancellation for each shortcut. Use local fixtures.
 
 ### Batch 11 [B11]: One Manus task keeps its identity until the result is known.
 
