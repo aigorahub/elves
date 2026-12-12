@@ -1485,9 +1485,14 @@ def _grant_session_driver_authorization(session_path: Path, source: str, *, repo
             if not isinstance(session.get("plan_path"), str) or not session["plan_path"].strip():
                 report.error("session_plan_path_missing", "Missing authoritative plan path.")
             else:
-                _strict_repo_file(session["plan_path"], base=repo_root, repo_root=repo_root,
-                                  label="plan", report=report)
-        if plan is not None:
+                recorded = _strict_repo_file(session["plan_path"], base=repo_root, repo_root=repo_root,
+                                             label="plan", report=report)
+                if plan is not None:
+                    explicit = _strict_repo_file(plan, base=repo_root, repo_root=repo_root,
+                                                 label="plan", report=report)
+                    if recorded != explicit:
+                        report.error("plan_path_mismatch", "Explicit --plan must match the session.")
+        elif plan is not None:
             base = repo_root or session_path.parent
             recorded = session.get("plan_path")
             if not recorded or resolve_path(str(recorded), base) != resolve_path(plan, base):
