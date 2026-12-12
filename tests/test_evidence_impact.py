@@ -45,6 +45,14 @@ class ImpactPathTests(unittest.TestCase):
         self.assertIn("impact_path_applied", plan.reasons)
         self.assertFalse(plan.broad_gate_required)
 
+    def test_merge_evidence_plan_names_only_real_unit_consumers(self):
+        plan = plan_review(changed_paths=["scripts/cobbler_runtime/merge_evidence.py"])
+        selected = plan.impact_path[0]["selected_tests"]
+        self.assertIn("tests/test_merge_evidence.py", selected)
+        self.assertIn("unit:tests/test_merge_evidence.py", plan.focused_checks)
+        for path in selected:
+            self.assertTrue((Path(__file__).resolve().parents[1] / path).is_file(), path)
+
     def test_evidence_records_inputs_and_reuse(self) -> None:
         rec = record_evidence(
             gate_id="unit:runtime",

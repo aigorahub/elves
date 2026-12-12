@@ -1465,6 +1465,39 @@ Cobbler
             [f"{label}: stale repo-consistency workflow phrase `{stale}`"],
         )
 
+    def test_editorial_and_compatible_updates_preserve_required_commands(self):
+        original = self.consistency.read_text
+        changes = {
+            "SKILL.md": [("## Discovery", "## Survey the repository"),
+                         ("same GPT-6 Astra model at `medium`", "same GPT-6.3 Astra model at `medium`")],
+            "CHANGELOG.md": [("Explicit delegation route identity and Grok highest-effort default",
+                              "Delegation and Grok defaults")],
+            ".github/workflows/repo-consistency.yml": [("checkout@v6", "checkout@v7"),
+                                                       ("setup-python@v6", "setup-python@v7.0.1")],
+        }
+
+        def changed(path):
+            text = original(path)
+            for before, after in changes.get(path.relative_to(REPO_ROOT).as_posix(), []):
+                self.assertIn(before, text)
+                text = text.replace(before, after)
+            return text
+
+        self.consistency.read_text = changed
+        try:
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = self.consistency.main()
+            self.assertEqual(result, 0, output.getvalue())
+            changes["references/e2e-chat-to-land.md"] = [("--attempt-id", "--obsolete")]
+            output = io.StringIO()
+            with redirect_stdout(output):
+                result = self.consistency.main()
+            self.assertEqual(result, 1)
+            self.assertIn("--attempt-id", output.getvalue())
+        finally:
+            self.consistency.read_text = original
+
     def test_main_rejects_stale_repo_consistency_workflow_action_majors(self) -> None:
         label = ".github/workflows/repo-consistency.yml"
         workflow_path = self.consistency.REPO_ROOT / label

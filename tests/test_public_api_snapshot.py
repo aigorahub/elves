@@ -474,6 +474,26 @@ class PublicApiSnapshotRegressionTests(unittest.TestCase):
             self.assertTrue(result["ok"], result)
             self.assertIn("cli:cobbler_agents worker refresh", result["diff"]["compatible_changes"])
 
+    def test_positional_swap_changes_invocation_but_named_option_order_does_not(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            self._write_cli(root)
+            source = '    refresh.add_argument("source")\n'
+            target = '    refresh.add_argument("target")\n'
+            anchor = '    refresh.set_defaults(func=cmd_worker)'
+            self._replace_cli(root, anchor, source + target + anchor)
+            self._commit_baseline(root)
+            flag = '    refresh.add_argument("--json", action="store_true")\n'
+            lease = '    refresh.add_argument("--lease-id", required=True)\n'
+            self._replace_cli(root, flag + lease, lease + flag)
+            result = compatibility_gate(root, required=True, base_ref="origin/main")
+            self.assertTrue(result["ok"], result)
+            self._replace_cli(root, source + target, target + source)
+            result = compatibility_gate(root, required=True, base_ref="origin/main")
+            self.assertFalse(result["ok"], result)
+            reasons = result["diff"]["change_reasons"]["cli:cobbler_agents worker refresh"]
+            self.assertTrue(any("positional" in reason for reason in reasons), reasons)
+
     def test_changed_positional_default_is_breaking(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)

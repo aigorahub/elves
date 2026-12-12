@@ -2052,6 +2052,12 @@ class ElvesLandingCheckTests(unittest.TestCase):
             )
             self.assertFalse(report.errors)
 
+            log.write_text("Multi-batch close\n\n**Validate for B1:**\nproof\n\n"
+                           "**Validate for B2:**\nproof\n", encoding="utf-8")
+            report = self.mod.Report()
+            self.mod.check_execution_log(log, report, expected_batch_ids={1, 2})
+            self.assertFalse(report.errors)
+
     def test_evidence_dirs_required(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)

@@ -698,6 +698,39 @@ class VerifyRepoUnitTests(unittest.TestCase):
         self.assertIn("full_unittest->unit-tests:ok", message)
         self.assertIn("installed_smokes->installed-smokes:ok", message)
 
+    def test_runtime_selection_runs_merge_evidence_and_late_failure_once(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw)
+            tests = root / "tests"
+            tests.mkdir()
+            (tests / "__init__.py").touch()
+            extra = [f"test_case_{i}" for i in range(10)]
+            changes = ["scripts/cobbler_runtime/merge_evidence.py",
+                       *(f"tests/{name}.py" for name in extra)]
+            for name in ["test_architecture_evidence", "test_merge_evidence",
+                         "test_full_run_supervisor", "test_faster_goal_runs_policy",
+                         "test_joyful_runs_contract", *extra]:
+                (tests / f"{name}.py").write_text(
+                    "import unittest\nclass TestSelected(unittest.TestCase):\n"
+                    "    def test_record(self):\n"
+                    "        with open('ran', 'a') as log: print(__name__, file=log)\n"
+                    f"        self.assertNotEqual(__name__, 'tests.{extra[-1]}')\n"
+                )
+            with (
+                mock.patch.object(self.verify, "_cumulative_changed_paths",
+                                  return_value=(True, changes, "local fixture")),
+                mock.patch.object(self.verify, "compile_scripts", return_value=(True, "ok")),
+                mock.patch.object(self.verify, "check_installed_smokes", return_value=(True, "ok")),
+            ):
+                ok, message = self.verify.check_evidence_review_plan(root, execute_focused=True)
+            ran = (root / "ran").read_text().splitlines()
+            self.assertEqual(ran.count("tests.test_merge_evidence"), 1, ran)
+            self.assertEqual(len(ran), len(set(ran)), ran)
+            for name in extra:
+                self.assertIn(f"tests.{name}", ran)
+            self.assertFalse(ok, message)
+            self.assertIn(extra[-1], message)
+
     def test_runtime_review_runs_focused_modules_without_ordinary_broad_gate(self) -> None:
         cache: dict[str, tuple[bool, str]] = {}
         success = (True, "ok")
