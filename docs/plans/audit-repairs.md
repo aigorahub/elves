@@ -114,9 +114,9 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B4-A1] Only real worker progress renews liveness. Document heartbeat obligations for long calls. Devin discovery cannot mask a hang. Stale preserves a pending checkpoint. Repeated await parks until a material change.
-- [ ] [B4-A2] Persist follow failures and their reasons. Never append a heartbeat after a terminal event. The CLI result, exit code and next poll agree on wakes that require action. Keep normal progress distinct from a clean finish.
-- [ ] [B4-A3] Overlapping monitor and await calls tolerate a slow remote read and discard an obsolete result. Both review paths use only matching confidence evidence for the run and commits. Missing evidence stays unknown.
+- [x] [B4-A1] Only real worker progress renews liveness. Document heartbeat obligations for long calls. Devin discovery cannot mask a hang. Stale preserves a pending checkpoint. Repeated await parks until a material change.
+- [x] [B4-A2] Persist follow failures and their reasons. Never append a heartbeat after a terminal event. The CLI result, exit code and next poll agree on wakes that require action. Keep normal progress distinct from a clean finish.
+- [x] [B4-A3] Overlapping monitor and await calls tolerate a slow remote read and discard an obsolete result. Both review paths use only matching confidence evidence for the run and commits. Missing evidence stays unknown.
 
 ### Batch 5 [B5]: Reconstruction preserves the evidence for each criterion.
 
