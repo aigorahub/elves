@@ -256,9 +256,9 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B13-A1] A moved driver tip can return a reservation to completed only with proof of no integration and preserved history. Recheck dependencies and paths. Exact parents and tree recover a finished merge once. Preserve ambiguous reservations.
-- [ ] [B13-A2] A parked driver cannot consume a previously received message or send its acknowledgement. Store the decision before acknowledgement. Retry the same ID after loss. Allow the driver to record a proved resolution of expired, retired or unresolved delivery without claiming receipt or replaying the action.
-- [ ] [B13-A3] Verify contributor exclusion for linked and unlinked lanes, independent clones, leases and interrupted brainstorms. Record any missing contributor before work can count. A fresh independent reviewer remains eligible.
+- [x] [B13-A1] A moved driver tip can return a reservation to completed only with proof of no integration and preserved history. Recheck dependencies and paths. Exact parents and tree recover a finished merge once. Preserve ambiguous reservations.
+- [x] [B13-A2] A parked driver cannot consume a previously received message or send its acknowledgement. Store the decision before acknowledgement. Retry the same ID after loss. Allow the driver to record a proved resolution of expired, retired or unresolved delivery without claiming receipt or replaying the action.
+- [x] [B13-A3] Verify contributor exclusion for linked and unlinked lanes, independent clones, leases and interrupted brainstorms. Record any missing contributor before work can count. A fresh independent reviewer remains eligible.
 
 ### Batch 14 [B14]: Cleanup preserves active checkouts and ignored evidence.
 
