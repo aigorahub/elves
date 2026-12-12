@@ -2131,6 +2131,29 @@ class ElvesLandingCheckTests(unittest.TestCase):
             code = self.mod.main(["--session", str(session_path), "--advisory"])
             self.assertEqual(code, 0)
 
+    def test_only_the_linked_native_retry_can_prove_driver_test_order(self):
+        import hashlib
+        from cobbler_runtime.native_worker import native_worker_paths
+
+        with tempfile.TemporaryDirectory() as raw:
+            root = Path(raw).resolve()
+            session = {"branch": "fix/retry", "run_id": "original", "model_routes": {
+                "implementation": {"session_id": "exact", "run_id": "successor"}}}
+            previous, current = [native_worker_paths(root, name)[0] for name in ("original", "successor")]
+            for path in (previous, current):
+                path.parent.mkdir(parents=True, exist_ok=True)
+            shared = dict(session_id="exact", assigned_branch="fix/retry", host="codex", worktree=str(root))
+            previous.write_text(json.dumps(dict(shared, status="failed", run_id="original", exit_code=1)))
+            observed = "2026-01-01T00:00:00+00:00"
+            current.write_text(json.dumps(dict(
+                shared, status="complete", run_id="successor", original_run_id="original",
+                source_branch="fix/retry", source_run_id="original", source_session_id="exact",
+                source_state_sha256=hashlib.sha256(previous.read_bytes()).hexdigest(),
+                completed_at=observed, authority_verified=True, exit_code=0)))
+            self.assertEqual(self.mod._worker_exit(root, session), observed)
+            previous.write_text(json.dumps(dict(shared, status="failed", run_id="original", exit_code=2)))
+            self.assertEqual(self.mod._worker_exit(root, session), "")
+
     def test_missing_session_exits_2(self) -> None:
         code = self.mod.main(["--session", "/tmp/definitely-missing-elves-session.json"])
         self.assertEqual(code, 2)
