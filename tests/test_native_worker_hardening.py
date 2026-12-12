@@ -556,6 +556,16 @@ class SupervisorRobustnessTests(unittest.TestCase):
                 result = native_worker.follow_native_worker(repo, "blocked", timeout_seconds=0.2, output=output)
                 self.assertTrue(result["output_blocked"])
                 self.assertTrue(os.get_blocking(writer))
+            command = [sys.executable, str(SCRIPTS / "cobbler_agents.py"), "native-worker",
+                       "follow", "--repo-root", str(repo), "--run-id", "blocked",
+                       "--timeout", "0.2", "--json"]
+            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL) as proc:
+                try:
+                    self.assertEqual(proc.wait(timeout=10), 1)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
 
     def test_follower_skips_torn_log_lines(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

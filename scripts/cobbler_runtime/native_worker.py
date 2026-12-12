@@ -2929,7 +2929,11 @@ def launch_native_worker(
     try:
         deadline = time.monotonic() + NATIVE_IDENTITY_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
-            current = read_json(state_path, repo_root=repo_root)
+            # The supervisor replaces the state as soon as the child binds.
+            # Read under the writer lock so a retired inode is never mistaken
+            # for an unsafe state file.
+            with _state_lock(state_path):
+                current = read_json(state_path, repo_root=repo_root)
             identity_ready = current.get("pid") and (
                 not host_profile_or_none(launch_spec.host).identity_from_stream_required
                 or (current.get("observed_session_id") and
@@ -3591,7 +3595,7 @@ def _follow_write(output, text, deadline):
             os.set_blocking(fd, False)
             while data:
                 remaining = deadline - time.monotonic()
-                if remaining <= 0 or not selector.select(remaining):
+                if not selector.select(max(0, remaining)):
                     return False
                 try:
                     data = data[os.write(fd, data):]

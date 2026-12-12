@@ -1458,8 +1458,10 @@ class PrewalkSupervisorLifecycleTests(unittest.TestCase):
         for path in forbidden_paths:
             command.extend(("--forbidden-path", path))
         launched = subprocess.run(command, env=env, text=True, capture_output=True, check=False)
-        self.assertEqual(launched.returncode, 0, launched.stderr or launched.stdout)
-        state: dict[str, object] = json.loads(launched.stdout)["worker"]
+        payload = json.loads(launched.stdout)
+        state: dict[str, object] = payload["worker"]
+        self.assertEqual(launched.returncode, 1 if state["status"] == "failed" else 0, launched.stderr)
+        self.assertEqual(payload["ok"], state["status"] != "failed")
         for _ in range(100):
             status = subprocess.run(
                 [

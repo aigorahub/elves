@@ -198,6 +198,8 @@ from cobbler_runtime.prewalk import (  # noqa: E402
     probe_installed_prewalk_capabilities,
 )
 from cobbler_runtime.native_worker import (  # noqa: E402
+    DEFAULT_STALE_SECONDS as NATIVE_FOLLOW_SECONDS,
+    _follow_write,
     build_native_worker_prewalk_spec,
     build_native_worker_spec,
     follow_native_worker,
@@ -1024,6 +1026,7 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
         return _emit_json({"ok": False, "issues": [issue.to_dict()]}, exit_code=1)
     if action in {"follow", "status", "stop"}:
         timeout = {"timeout_seconds": args.timeout} if args.timeout is not None else {}
+        deadline = time.monotonic() + timeout.get("timeout_seconds", NATIVE_FOLLOW_SECONDS)
         stale = {"stale_after_seconds": args.stale_after} if args.stale_after is not None else {}
         try:
             if action == "follow":
@@ -1039,9 +1042,18 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
             state.get("stop_pending") or state.get("stop_unverified") or state.get("outstanding_child")
             or (action == "follow" and (state["status"] == "failed" or state.get("follow_timed_out")
                                        or state.get("stale"))))
-        if args.json:
+        if action == "follow":
+            # stdout can share the full pipe with stderr. The final record
+            # has the same deadline as the log bytes, even in JSON mode.
+            if args.json:
+                safe = redact_structure({"ok": ok, "worker": state}, exact_values=collect_secret_env_values())
+                if not _follow_write(sys.stdout, json.dumps(safe, indent=2, sort_keys=True) + "\n", deadline):
+                    return 1
+            elif not ok:
+                _follow_write(sys.stdout, state["status"] + "\n", deadline)
+        elif args.json:
             return _emit_json({"ok": ok, "worker": state}, exit_code=0 if ok else 1)
-        if action != "follow" or (not ok and not state.get("output_blocked")):
+        else:
             print(state["status"])
         return 0 if ok else 1
     if action == "prewalk-capabilities":
