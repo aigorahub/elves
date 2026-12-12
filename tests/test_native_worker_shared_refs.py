@@ -69,6 +69,54 @@ class SharedRefsTests(unittest.TestCase):
             return worker.launch_native_worker(repo_root=repo_root or repo, run_id=run_id, spec=spec,
                 packet=packet, cli_path=REPO_ROOT / 'scripts/cobbler_agents.py')
 
+    def test_refused_or_cancelled_supervisor_leaves_a_retryable_failure(self):
+        packet = self.root / "packet.md"
+        packet.write_text("input")
+        spec = worker.build_native_worker_spec(host="fixture", worktree=self.repo, effort="low",
+                                               requested_model="fixture", fixture_script=packet)
+        popen = subprocess.Popen
+        for run_id, refusal in (("refused", OSError), ("cancelled", KeyboardInterrupt)):
+            def start(argv, **kwargs):
+                if "_supervise" in argv:
+                    raise refusal()
+                return popen(argv, **kwargs)
+            with mock.patch.object(worker.subprocess, "Popen", side_effect=start):
+                with self.assertRaises(refusal):
+                    worker.launch_native_worker(repo_root=self.repo, run_id=run_id, spec=spec,
+                                                packet=packet, cli_path=REPO_ROOT / "scripts/cobbler_agents.py")
+            failed = json.loads(worker.native_worker_paths(self.repo, run_id)[0].read_text())
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["spawn_stage"], "not_started")
+        self.assertEqual(self.launch(self.repo, "fresh")["status"], "running")
+
+    def test_missing_identity_is_terminal_and_distinct_run_binds_source(self):
+        self.git(self.repo, "config", "--unset", "user.email")
+        script = self.root / "local.py"
+        script.write_text('print(1)\n')
+        packet = self.root / "packet.md"
+        packet.write_text("input")
+        spec = worker.NativeWorkerSpec(host="codex", profile="codex", effort="high",
+            model_policy="exact", requested_model="fixture", separate_session=True,
+            cwd=str(self.repo), argv=(sys.executable, str(script)), stdin_packet=True,
+            session_id_source="thread.started.thread_id", session_id="fixture-source")
+        def launch(run_id, **kwargs):
+            return worker.launch_native_worker(repo_root=self.repo, run_id=run_id, spec=spec,
+                packet=packet, cli_path=REPO_ROOT / "scripts/cobbler_agents.py", **kwargs)
+        first = launch("first")
+        self.assertEqual(first["failure_reason"], "full_run_git_identity_unavailable")
+        self.assertEqual(first["status"], "failed")
+        self.assertEqual(first["spawn_stage"], "not_started")
+        original = worker.native_worker_paths(self.repo, "first")[0].read_bytes()
+        self.git(self.repo, "config", "user.email", "fixed@example.invalid")
+        second = launch("continued", source_run_id="first")
+        self.assertEqual(second["source_run_id"], "first")
+        self.assertEqual(second["source_session_id"], "fixture-source")
+        self.assertEqual(second["run_id"], "continued")
+        self.assertEqual(second["assigned_branch"], "feature/a")
+        self.assertEqual(worker.follow_native_worker(self.repo, "continued", output=io.StringIO(),
+                                                     timeout_seconds=5)["status"], "complete")
+        self.assertEqual(original, worker.native_worker_paths(self.repo, "first")[0].read_bytes())
+
     def test_second_launch_from_linked_worktree_is_refused(self):
         linked = self.root / 'linked'
         self.git(self.repo, 'worktree', 'add', '-b', 'feature/b', str(linked))

@@ -343,6 +343,65 @@ class SupervisorRobustnessTests(unittest.TestCase):
                 "fugu_implementation_route_blocked",
             )
 
+    def test_status_persists_failure_but_retains_uncertain_child(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            path = self._state_file(repo, {"run_id": "lost", "status": "executing",
+                "supervisor_pid": 999999999, "supervisor_pid_start": "gone",
+                "pid": 999999998, "pid_start": "gone"})
+            with mock.patch.object(native_worker, "_process_identity_matches", side_effect=[False, False]):
+                self.assertEqual(native_worker.native_worker_status(repo, "lost")["status"], "failed")
+            self.assertEqual(json.loads(path.read_text())["failure_reason"], "supervisor_and_child_identity_lost")
+            uncertain = {"run_id": "unknown", "status": "running", "supervisor_pid": 999999999}
+            self._state_file(repo, uncertain)
+            self.assertEqual(native_worker.native_worker_status(repo, "unknown")["status"], "running")
+            self._state_file(repo, {**uncertain, "run_id": "gated", "spawn_stage": "awaiting_release",
+                                    "launch_id": "private-attempt"})
+            gated = native_worker.native_worker_status(repo, "gated")
+            self.assertEqual(gated["status"], "failed")
+            self.assertEqual(gated["spawn_stage"], "not_started")
+
+    def test_follow_deadline_and_stop_settle_a_silent_phase(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            script = repo / "quiet.py"
+            script.write_text("import time\ntime.sleep(10)\n")
+            spec = native_worker.build_native_worker_spec(
+                host="fixture", worktree=repo, effort="low", requested_model="fixture", fixture_script=script)
+            state = native_worker.launch_native_worker(
+                repo_root=repo, run_id="silent", spec=spec, packet=script, cli_path=SCRIPTS / "cobbler_agents.py")
+            self.assertTrue(state["pid"] and state["supervisor_pid"])
+            seen = native_worker.follow_native_worker(repo, "silent", timeout_seconds=0, output=io.StringIO())
+            self.assertTrue(seen["follow_timed_out"])
+            self.assertTrue(native_worker.native_worker_status(repo, "silent", stale_after_seconds=0)["stale"])
+            stopped = native_worker.stop_native_worker(repo, "silent")
+            self.assertEqual(stopped["failure_reason"], "native_worker_stopped")
+            self.assertEqual(stopped["status"], "failed")
+            self.assertTrue(stopped["child_reaped"])
+            self.assertEqual(native_worker.stop_native_worker(repo, "silent")["completed_at"], stopped["completed_at"])
+
+    def test_startup_identity_deadline_settles_child_before_return(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            packet = repo / "packet"
+            packet.write_text("input")
+            spec = native_worker.NativeWorkerSpec(
+                host="fixture", profile="fixture", effort="low", model_policy="exact",
+                requested_model="fixture", separate_session=True, cwd=str(repo),
+                argv=(sys.executable, "-c", "import time; time.sleep(10)"),
+                stdin_packet=True, session_id_source="stream")
+            with mock.patch.object(native_worker, "NATIVE_IDENTITY_TIMEOUT_SECONDS", 0.5, create=True), \
+                 mock.patch.object(native_worker, "host_profile_or_none",
+                                   return_value=mock.Mock(identity_from_stream_required=True)):
+                with self.assertRaises(ValidationIssue) as caught:
+                    native_worker.launch_native_worker(repo_root=repo, run_id="no-id", spec=spec,
+                                                       packet=packet, cli_path=SCRIPTS / "cobbler_agents.py")
+            self.assertEqual(caught.exception.code, "native_worker_identity_timeout")
+            failed = json.loads(native_worker.native_worker_paths(repo, "no-id")[0].read_text())
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["failure_reason"], "native_worker_identity_timeout")
+            self.assertTrue(failed["child_reaped"])
+
     def test_hung_git_timeout_writes_terminal_failed_state(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
