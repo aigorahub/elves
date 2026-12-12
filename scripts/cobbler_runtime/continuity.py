@@ -14,6 +14,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import plistlib
+from xml.parsers.expat import ExpatError
 import shlex
 import json
 import os
@@ -241,7 +242,7 @@ def status(repo_root: Path | str, session_id: str | None = None) -> dict[str, An
                     with open_repo_text(Path(repo_root), path) as stream:
                         argv = plistlib.loads(stream.read().encode())["ProgramArguments"]
                     interpreter, script = map(Path, argv[:2])
-                except (ValueError, IndexError, KeyError, TypeError, plistlib.InvalidFileException, StorageError):
+                except (ValueError, IndexError, KeyError, TypeError, plistlib.InvalidFileException, ExpatError, StorageError):
                     missing.append("watchdog")
                 break
         if not interpreter.is_file() or not os.access(interpreter, os.X_OK):

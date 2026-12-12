@@ -166,6 +166,8 @@ class ConfigAndTemplateTests(unittest.TestCase):
             (templates / "legacy.plist").write_bytes(plistlib.dumps({
                 "ProgramArguments": [sys.executable, str(repo / "moved/resume_watchdog.py")]}))
             self.assertIn("watchdog", ct.status(repo, "original")["missing_tools"])
+            (templates / "legacy.plist").write_text("<plist><string>A&B</string></plist>")
+            self.assertIn("watchdog", ct.status(repo, "original")["missing_tools"])
             legacy.write_text("{")
             self.assertTrue(ct.status(repo, "other")["installed"])
             ct.remove(repo, "other")
