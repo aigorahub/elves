@@ -698,15 +698,15 @@ def cmd_continuity(args: argparse.Namespace) -> int:
                     "session_id": args.session_id,
                     "branch": args.branch,
                     "start_head": args.start_head,
-                    "packet": args.packet,
+                    "packet": str(Path(args.packet).resolve()),
                     "interval_seconds": args.interval,
                     "auto_resume": bool(args.auto_resume),
                 },
             )
         elif action == "remove":
-            payload = continuity_remove(repo_root)
+            payload = continuity_remove(repo_root, args.session_id)
         else:
-            payload = continuity_status(repo_root)
+            payload = continuity_status(repo_root, args.session_id)
     except ContinuityError as exc:
         print(json.dumps({"ok": False, "code": exc.code, "error": exc.message}))
         return 1
@@ -3095,7 +3095,7 @@ def build_parser() -> argparse.ArgumentParser:
     continuity_install.add_argument(
         "--auto-resume",
         action="store_true",
-        help="Opt in to actual relaunch; default is detect-and-report (--check)",
+        help="Opt in to actual relaunch; default is read-only inspection",
     )
     continuity_install.add_argument("--json", action="store_true")
     continuity_install.set_defaults(func=cmd_continuity)
@@ -3104,6 +3104,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("remove", "Delete config and templates (log kept); idempotent"),
     ):
         _cont_item = continuity_sub.add_parser(_cont_name, help=_cont_help)
+        _cont_item.add_argument("--session-id")
         _cont_item.add_argument("--repo-root", default=None)
         _cont_item.add_argument("--json", action="store_true")
         _cont_item.set_defaults(func=cmd_continuity)

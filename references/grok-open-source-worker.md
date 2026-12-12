@@ -171,14 +171,12 @@ For API-key auth, replace `--grant-grok-auth` with `--grant-env XAI_API_KEY`. Th
 shows sanitized progress, bounded usage, terminal state, and typed errors; unknown event types are
 reported safely. Shared OAuth never exposes raw transcript text.
 
-After an interrupted run, recover the same exact identity. `full-run-prepare` revalidates the
-registered session, packet, branch, and worktree before the resumed process starts:
+After an interruption, stop the exact session and resume its stored attempt.
+Launch verifies the registered worktree, packet, original start and current
+pushed descendant. A second prepare can lose the interruption record.
 
 ```bash
-python3 scripts/cobbler_agents.py implement full-run-prepare --json \
-  --session-id <uuid> --branch <feature-branch> --start-head <start-head> \
-  --worktree <path> --packet <packet.json> --session .elves-session.json \
-  --adapter grok-build --model auto --resume
+python3 scripts/cobbler_agents.py implement full-run-stop --json --session-id <uuid>
 
 python3 scripts/cobbler_agents.py implement full-run-launch --json \
   --session-id <uuid> --resume --grant-grok-auth --grant-github-push

@@ -3945,6 +3945,17 @@ def prepare_full_run(
     elif not model:
         model = "auto" if adapter_name == "grok-build" else DEFAULT_MODEL
 
+    if not create and repo_regular_file_exists(Path(repo_root), full_run_root(repo_root, sid) / "state.json"):
+        previous = load_state(repo_root, sid)
+        if previous.pid or previous.pgid or previous.fingerprint or previous.status == "healthy":
+            raise ValidationIssue("full_run_resume_prepare_live", "Stop the existing worker first")
+        if previous.status in {"complete", "failed", "blocked"}:
+            raise ValidationIssue("full_run_resume_prepare_terminal", "Review the existing terminal result")
+        if (previous.launched_at or previous.closed_process_identity or previous.resume_parent
+                or previous.interruption_evidence or previous.status == "stopped"):
+            raise ValidationIssue("full_run_resume_requires_launch",
+                                  "Use full-run-launch --resume to keep the original attempt and packet")
+
     git_metadata = _validate_full_run_git_contract(
         Path(repo_root),
         worktree=worktree,
@@ -4499,6 +4510,7 @@ def _archive_and_reset_resume_attempt(
     state: FullRunState,
     *,
     checkpoint_head: str,
+    inspect_only: bool = False,
 ) -> None:
     root = full_run_root(repo_root, state.session_id)
     archive = root / "attempts" / f"attempt-{state.attempt:04d}"
@@ -4522,23 +4534,27 @@ def _archive_and_reset_resume_attempt(
     if not state.resume_archive:
         if archive.exists() or archive.is_symlink():
             raise conflict
-        state.resume_archive = {
+        intent = {
             "head": checkpoint_head,
             "files": {n: _archive_digest(repo_root, root / n) for n in names
                       if repo_regular_file_exists(repo_root, root / n)},
         }
-        save_state(repo_root, state)
-    intent = state.resume_archive
+        if not inspect_only:
+            state.resume_archive = intent
+            save_state(repo_root, state)
+    else:
+        intent = state.resume_archive
     if intent["head"] != checkpoint_head or set(intent["files"]) - set(names):
         raise conflict
-    ensure_private_dir(archive, repo_root=Path(repo_root))
-    if set(item.name for item in archive.iterdir()) - {"state.json", *intent["files"]}:
+    if not inspect_only:
+        ensure_private_dir(archive, repo_root=Path(repo_root))
+    if archive.is_symlink() or archive.exists() and set(item.name for item in archive.iterdir()) - {"state.json", *intent["files"]}:
         raise conflict
     archived = archive / "state.json"
     if repo_regular_file_exists(repo_root, archived):
         if read_json(archived, repo_root=repo_root) != state.to_dict():
             raise conflict
-    else:
+    elif not inspect_only:
         atomic_write_json(archived, state.to_dict(), repo_root=repo_root)
     moves = []
     for name in names:
@@ -4550,6 +4566,8 @@ def _archive_and_reset_resume_attempt(
             raise conflict
         if copies[0] == source:
             moves.append((source, dest))
+    if inspect_only:
+        return
     for source, dest in moves:
         move_repo_regular_file(repo_root, source, dest, replace=False)
     proof = dict(state.carried_checkpoints)
@@ -4868,10 +4886,11 @@ def _prepare_resume_attempt(repo_root: Path, state: FullRunState, *, inspect_onl
         )
     if retry and checkpoint != state.head:
         raise ValidationIssue("full_run_resume_checkpoint_invalid", "Prepared retry checkpoint changed")
-    if inspect_only:
-        return checkpoint
     if retry:
         staged = root / "supervisor.fingerprint.json"
+        if any(repo_regular_file_exists(repo_root, root / name)
+               for name in ("exit_record.json", STOP_REQUEST_NAME)):
+            raise ValidationIssue("full_run_stale_exit_artifact", "Unresolved pending supervisor")
         if repo_regular_file_exists(repo_root, staged):
             # An unlaunched successor cannot have released its start pipe.
             # Only discard matching metadata after verifying process absence.
@@ -4883,11 +4902,35 @@ def _prepare_resume_attempt(repo_root: Path, state: FullRunState, *, inspect_onl
                     or repo_regular_file_exists(repo_root, root / "exit_record.json")
                     or repo_regular_file_exists(repo_root, root / STOP_REQUEST_NAME)):
                 raise ValidationIssue("full_run_stale_exit_artifact", "Unresolved pending supervisor")
-            _remove_failed_launch_artifacts(repo_root, root)
-        _initialize_resume_files(repo_root, state)
+            if not inspect_only:
+                _remove_failed_launch_artifacts(repo_root, root)
+        if not inspect_only:
+            _initialize_resume_files(repo_root, state)
     else:
-        _archive_and_reset_resume_attempt(repo_root, state, checkpoint_head=checkpoint)
+        _archive_and_reset_resume_attempt(repo_root, state, checkpoint_head=checkpoint,
+                                          inspect_only=inspect_only)
     return checkpoint
+
+
+def inspect_full_run_resume(repo_root: Path, *, session_id: str, branch: str,
+                            start_head: str, packet: str) -> dict[str, Any]:
+    """Read the same interruption and checkpoint that launch will consume."""
+    state = load_state(repo_root, session_id)
+    if (state.branch != branch or state.start_head != start_head
+            or Path(state.packet_path) != (repo_root / packet).resolve()):
+        raise ValidationIssue("full_run_watchdog_identity_mismatch", "Timer does not match the stored run")
+    if state.status in {"complete", "failed", "blocked"}:
+        raise ValidationIssue("full_run_resume_prepare_terminal", "Run has a terminal result")
+    if state.pid or state.pgid or state.fingerprint or state.status == "healthy":
+        if state.pid and state.fingerprint and verify_fingerprint(
+                state.fingerprint, expected_session_id=session_id)[0]:
+            raise ValidationIssue("full_run_resume_prepare_live", "Supervisor is live")
+        raise ValidationIssue("full_run_resume_identity_not_retired", "Stop must verify process absence")
+    _revalidate_staged_packet_binding(repo_root, state)
+    checkpoint = _prepare_resume_attempt(repo_root, state, inspect_only=True)
+    if state.to_dict() != load_state(repo_root, session_id).to_dict():
+        raise ValidationIssue("full_run_resume_changed", "The attempt changed during inspection")
+    return {"checkpoint": checkpoint, "attempt": state.attempt, "adapter": state.adapter}
 
 
 @_locked_full_run

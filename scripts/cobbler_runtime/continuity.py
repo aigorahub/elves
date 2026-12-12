@@ -1,17 +1,7 @@
-"""Continuity resume watchdog support (v2.24).
+"""Session-specific timer templates, claims and logs.
 
-Elves is not a scheduler: the **OS owns the timer** (launchd / systemd user
-units), and Elves ships only templates, a manager CLI, and a thin stateless
-watchdog that delegates every safety decision to the existing full-run
-machinery. `implement full-run-prepare --resume` is the single authority —
-a possibly-live run refuses (`full_run_resume_prepare_live`), a terminal or
-unverifiable run refuses byte-for-byte unchanged (v2.23 semantics), and only
-a genuinely resumable run proceeds. Default posture is **detect-and-report**
-(`--check` dry validation + notification); actually relaunching requires the
-explicit ``auto_resume`` opt-in in the config. Claim-before-act: a
-non-blocking flock makes overlapping timer fires safe. A coalesced or
-delayed OS timer is still a full check because every fire is stateless;
-launchd StartInterval coalescing after sleep has not been live-trialed.
+The OS owns scheduling. The watchdog inspects the stored full-run attempt.
+Only explicit automatic recovery can invoke authenticated launch.
 
 Design adapted, with attribution and without vendored code, from
 prime-agent's daemon continuity and claim-before-deliver scheduling (MIT).
@@ -22,6 +12,9 @@ readiness authority.
 from __future__ import annotations
 
 import fcntl
+import hashlib
+import plistlib
+import shlex
 import json
 import os
 import sys
@@ -29,9 +22,13 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterator
 
+from .storage import (StorageError, atomic_write_json, guard_repo_path, open_repo_text,
+                      read_json, repo_regular_file_exists)
+
 CONTINUITY_SCHEMA = 1
 DEFAULT_INTERVAL_SECONDS = 900
 LOG_FILE_NAME = "watchdog-log.jsonl"
+# Rotate to bound unattended disk use without dropping the latest result.
 LOG_MAX_BYTES = 256 * 1024
 CLAIM_FILE_NAME = "claim.lock"
 CONFIG_FILE_NAME = "config.json"
@@ -45,107 +42,111 @@ class ContinuityError(RuntimeError):
         self.message = message
 
 
-def continuity_dir(repo_root: Path | str) -> Path:
-    return Path(repo_root) / ".elves" / "runtime" / "continuity"
-
-
-def config_path(repo_root: Path | str) -> Path:
-    return continuity_dir(repo_root) / CONFIG_FILE_NAME
-
-
-def _slug(raw: str) -> str:
-    return "".join(ch if ch.isalnum() or ch in "-_" else "-" for ch in raw) or "run"
-
-
 def label_for(session_id: str) -> str:
-    return f"dev.elves.continuity.{_slug(session_id)}"
+    # Timer labels and paths must distinguish IDs with identical sanitized text.
+    return "dev.elves.continuity." + hashlib.sha256(session_id.encode()).hexdigest()
+
+
+def _read(repo_root, path):
+    try:
+        return read_json(path, repo_root=Path(repo_root))
+    except StorageError as exc:
+        raise ContinuityError("continuity_config_invalid", "Cannot read watchdog configuration") from exc
+
+
+def continuity_dir(repo_root: Path | str, session_id: str | None = None) -> Path:
+    repo = Path(repo_root).resolve()
+    base = guard_repo_path(repo, repo / ".elves" / "runtime" / "continuity")
+    legacy = base / CONFIG_FILE_NAME
+    if session_id is None:
+        configs = list(base.glob("dev.elves.continuity.*/config.json"))
+        if legacy.is_file():
+            configs.append(legacy)
+        if len(configs) > 1:
+            raise ContinuityError("continuity_ambiguous", "Select one watchdog with --session-id")
+        return guard_repo_path(repo, configs[0].parent) if configs else base
+    if legacy.is_file() and _read(repo, legacy).get("session_id") == session_id:
+        return base
+    return guard_repo_path(repo, base / label_for(session_id))
+
+
+def config_path(repo_root: Path | str, session_id: str | None = None) -> Path:
+    return continuity_dir(repo_root, session_id) / CONFIG_FILE_NAME
+
+
+def _validate(repo_root, data, session_id=None):
+    for key in REQUIRED_CONFIG_KEYS:
+        value = data.get(key)
+        if not isinstance(value, str) or not value.strip() or "\0" in value:
+            raise ContinuityError("continuity_config_invalid", f"Invalid configuration field {key}")
+    interval = data.get("interval_seconds", DEFAULT_INTERVAL_SECONDS)
+    if (not isinstance(data.get("auto_resume", False), bool)
+            or type(interval) is not int or interval <= 0
+            or data.get("schema", CONTINUITY_SCHEMA) != CONTINUITY_SCHEMA
+            or Path(data["repo_root"]).resolve() != Path(repo_root).resolve()
+            or (session_id is not None and session_id != data["session_id"])):
+        raise ContinuityError("continuity_config_invalid", "Check timer identity, interval and auto_resume")
+    for key in ("python", "watchdog"):
+        if key in data and (not isinstance(data[key], str) or not data[key] or "\0" in data[key]):
+            raise ContinuityError("continuity_config_invalid", f"Invalid tool path {key}")
+
+
+def _script():
+    return Path(__file__).resolve().parent.parent / "resume_watchdog.py"
 
 
 def write_config(repo_root: Path | str, config: dict[str, Any]) -> Path:
-    for key in REQUIRED_CONFIG_KEYS:
-        if not str(config.get(key, "")).strip():
-            raise ContinuityError(
-                "continuity_config_invalid", f"config requires non-empty `{key}`"
-            )
     payload = {
         "schema": CONTINUITY_SCHEMA,
         "interval_seconds": DEFAULT_INTERVAL_SECONDS,
         "auto_resume": False,
         "python": sys.executable,
+        "watchdog": str(_script()),
         **config,
     }
-    if not isinstance(payload["auto_resume"], bool):
-        raise ContinuityError(
-            "continuity_config_invalid", "auto_resume must be a boolean"
-        )
-    path = config_path(repo_root)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    _validate(repo_root, payload)
+    payload["repo_root"] = str(Path(repo_root).resolve())
+    path = config_path(repo_root, payload["session_id"])
+    atomic_write_json(path, payload, repo_root=Path(repo_root))
     return path
 
 
-def read_config(repo_root: Path | str) -> dict[str, Any]:
-    path = config_path(repo_root)
+def read_config(repo_root: Path | str, session_id: str | None = None) -> dict[str, Any]:
+    path = config_path(repo_root, session_id)
     if not path.is_file():
-        raise ContinuityError(
-            "continuity_not_installed",
-            f"{path} does not exist; run `continuity install` first",
-        )
-    data = json.loads(path.read_text(encoding="utf-8"))
-    for key in REQUIRED_CONFIG_KEYS:
-        if not str(data.get(key, "")).strip():
-            raise ContinuityError(
-                "continuity_config_invalid", f"stored config lacks `{key}`"
-            )
-    if not isinstance(data.get("auto_resume", False), bool):
-        # Fail closed on hand-edited configs: a string like "false" is truthy
-        # in Python, which would silently invert the operator's intent for the
-        # single most safety-relevant knob this module owns.
-        raise ContinuityError(
-            "continuity_config_invalid",
-            "auto_resume must be a JSON boolean (true/false), not a string",
-        )
+        raise ContinuityError("continuity_not_installed", f"No timer configuration at {path}")
+    data = _read(repo_root, path)
+    _validate(repo_root, data, session_id)
+    if config_path(repo_root, data["session_id"]) != path:
+        raise ContinuityError("continuity_config_invalid", "Timer identity does not match its path")
     return data
 
 
 def watchdog_argv(config: dict[str, Any]) -> list[str]:
-    scripts_dir = Path(__file__).resolve().parent.parent
     return [
         str(config.get("python") or sys.executable),
-        str(scripts_dir / "resume_watchdog.py"),
+        str(config.get("watchdog") or _script()),
         "--repo-root",
         str(config["repo_root"]),
+        "--session-id",
+        config["session_id"],
     ]
 
 
 def render_launchd_plist(config: dict[str, Any]) -> str:
-    argv = watchdog_argv(config)
-    args_xml = "\n".join(f"      <string>{arg}</string>" for arg in argv)
-    log_dir = continuity_dir(config["repo_root"])
-    return f"""<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN"
-  "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-  <dict>
-    <key>Label</key>
-    <string>{label_for(config["session_id"])}</string>
-    <key>ProgramArguments</key>
-    <array>
-{args_xml}
-    </array>
-    <key>StartInterval</key>
-    <integer>{int(config.get("interval_seconds", DEFAULT_INTERVAL_SECONDS))}</integer>
-    <key>RunAtLoad</key>
-    <false/>
-    <key>StandardOutPath</key>
-    <string>{log_dir / "launchd-stdout.log"}</string>
-    <key>StandardErrorPath</key>
-    <string>{log_dir / "launchd-stderr.log"}</string>
-  </dict>
-</plist>
-"""
+    directory = continuity_dir(config["repo_root"], config["session_id"])
+    return plistlib.dumps({
+        "Label": label_for(config["session_id"]), "ProgramArguments": watchdog_argv(config),
+        "StartInterval": config.get("interval_seconds", DEFAULT_INTERVAL_SECONDS),
+        "RunAtLoad": False, "StandardOutPath": str(directory / "launchd-stdout.log"),
+        "StandardErrorPath": str(directory / "launchd-stderr.log"),
+    }).decode()
+
+
+def _systemd_argument(value):
+    # systemd expands percent specifiers inside quotes. ExecStart's colon prefix
+    # disables dollar expansion while retaining quoted argument boundaries.
+    return json.dumps(value, ensure_ascii=False).replace("%", "%%")
 
 
 def render_systemd_units(config: dict[str, Any]) -> dict[str, str]:
@@ -154,11 +155,11 @@ def render_systemd_units(config: dict[str, Any]) -> dict[str, str]:
     interval = int(config.get("interval_seconds", DEFAULT_INTERVAL_SECONDS))
     service = (
         "[Unit]\n"
-        f"Description=Elves continuity watchdog ({config['session_id']}); "
+        f"Description=Elves continuity watchdog ({label}) "
         "operator-owned OS timer; never resumes a terminal run\n\n"
         "[Service]\n"
         "Type=oneshot\n"
-        f"ExecStart={' '.join(argv)}\n"
+        f"ExecStart=:{' '.join(map(_systemd_argument, argv))}\n"
     )
     timer = (
         "[Unit]\n"
@@ -181,28 +182,30 @@ def install(repo_root: Path | str, config: dict[str, Any]) -> dict[str, Any]:
     """
 
     path = write_config(repo_root, config)
-    stored = read_config(repo_root)
-    templates_dir = continuity_dir(repo_root) / "templates"
+    stored = read_config(repo_root, config["session_id"])
+    templates_dir = guard_repo_path(Path(repo_root), path.parent / "templates")
     templates_dir.mkdir(parents=True, exist_ok=True)
     label = label_for(stored["session_id"])
     plist_path = templates_dir / f"{label}.plist"
-    plist_path.write_text(render_launchd_plist(stored), encoding="utf-8")
+    with open_repo_text(Path(repo_root), plist_path, mode="w") as handle:
+        handle.write(render_launchd_plist(stored))
     units = render_systemd_units(stored)
     service_path = templates_dir / f"{label}.service"
     timer_path = templates_dir / f"{label}.timer"
-    service_path.write_text(units["service"], encoding="utf-8")
-    timer_path.write_text(units["timer"], encoding="utf-8")
+    for target, key in ((service_path, "service"), (timer_path, "timer")):
+        with open_repo_text(Path(repo_root), target, mode="w") as handle:
+            handle.write(units[key])
     return {
         "installed": True,
         "config": str(path),
         "templates": [str(plist_path), str(service_path), str(timer_path)],
         "activation": {
             "darwin": [
-                f"cp {plist_path} ~/Library/LaunchAgents/",
+                f"cp {shlex.quote(str(plist_path))} ~/Library/LaunchAgents/",
                 f"launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/{label}.plist",
             ],
             "linux": [
-                f"cp {service_path} {timer_path} ~/.config/systemd/user/",
+                f"cp {shlex.quote(str(service_path))} {shlex.quote(str(timer_path))} ~/.config/systemd/user/",
                 f"systemctl --user enable --now {label}.timer",
             ],
             "note": (
@@ -213,21 +216,35 @@ def install(repo_root: Path | str, config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def status(repo_root: Path | str) -> dict[str, Any]:
-    directory = continuity_dir(repo_root)
-    cfg = config_path(repo_root)
+def status(repo_root: Path | str, session_id: str | None = None) -> dict[str, Any]:
+    directory = continuity_dir(repo_root, session_id)
+    cfg = directory / CONFIG_FILE_NAME
+    missing = []
+    if cfg.is_file():
+        stored = read_config(repo_root, session_id)
+        interpreter, script = map(Path, watchdog_argv(stored)[:2])
+        if not interpreter.is_file() or not os.access(interpreter, os.X_OK):
+            missing.append("python")
+        if not script.is_file() or script.resolve() != _script():
+            missing.append("watchdog")
+        if not (script.parent / "notify.sh").is_file():
+            missing.append("notify.sh")
     log_path = directory / LOG_FILE_NAME
     last = None
-    if log_path.is_file():
-        lines = [ln for ln in log_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    if not log_path.is_file() or not log_path.stat().st_size:
+        log_path = directory / (LOG_FILE_NAME + ".1")
+    if repo_regular_file_exists(Path(repo_root), log_path):
+        with open_repo_text(Path(repo_root), log_path) as handle:
+            lines = [ln for ln in handle if ln.strip()]
         if lines:
             try:
                 last = json.loads(lines[-1])
             except ValueError:
                 last = {"malformed_tail": True}
-    templates_dir = directory / "templates"
+    templates_dir = guard_repo_path(Path(repo_root), directory / "templates")
     return {
         "installed": cfg.is_file(),
+        "missing_tools": missing,
         "config": str(cfg) if cfg.is_file() else None,
         "templates": sorted(str(p) for p in templates_dir.glob("*")) if templates_dir.is_dir() else [],
         "last_fire": last,
@@ -235,14 +252,14 @@ def status(repo_root: Path | str) -> dict[str, Any]:
     }
 
 
-def remove(repo_root: Path | str) -> dict[str, Any]:
-    directory = continuity_dir(repo_root)
+def remove(repo_root: Path | str, session_id: str | None = None) -> dict[str, Any]:
+    directory = continuity_dir(repo_root, session_id)
     removed: list[str] = []
-    cfg = config_path(repo_root)
+    cfg = directory / CONFIG_FILE_NAME
     if cfg.is_file():
         cfg.unlink()
         removed.append(str(cfg))
-    templates_dir = directory / "templates"
+    templates_dir = guard_repo_path(Path(repo_root), directory / "templates")
     if templates_dir.is_dir():
         for item in sorted(templates_dir.glob("*")):
             item.unlink()
@@ -251,27 +268,20 @@ def remove(repo_root: Path | str) -> dict[str, Any]:
     return {"removed": removed, "log_kept": str(directory / LOG_FILE_NAME)}
 
 
-def append_log(repo_root: Path | str, record: dict[str, Any]) -> None:
-    directory = continuity_dir(repo_root)
-    directory.mkdir(parents=True, exist_ok=True)
+def append_log(repo_root: Path | str, record: dict[str, Any], session_id: str | None = None) -> None:
+    directory = continuity_dir(repo_root, session_id)
     path = directory / LOG_FILE_NAME
-    with open(path, "a", encoding="utf-8") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
-        try:
-            if path.stat().st_size <= LOG_MAX_BYTES:
-                handle.write(json.dumps(record, sort_keys=True) + "\n")
-        finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    if repo_regular_file_exists(Path(repo_root), path) and path.stat().st_size >= LOG_MAX_BYTES:
+        os.replace(path, directory / (LOG_FILE_NAME + ".1"))
+    with open_repo_text(Path(repo_root), path, mode="a") as handle:
+        handle.write(json.dumps(record, sort_keys=True) + "\n")
 
 
 @contextmanager
-def claim(repo_root: Path | str) -> Iterator[bool]:
-    """Non-blocking single-flight claim; yields False when another fire holds it."""
-
-    directory = continuity_dir(repo_root)
-    directory.mkdir(parents=True, exist_ok=True)
-    handle = open(directory / CLAIM_FILE_NAME, "w", encoding="utf-8")
-    try:
+def claim(repo_root: Path | str, session_id: str | None = None) -> Iterator[bool]:
+    """Overlapping fires share one session claim through notification and log rotation."""
+    directory = continuity_dir(repo_root, session_id)
+    with open_repo_text(Path(repo_root), directory / CLAIM_FILE_NAME, mode="a") as handle:
         try:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -281,5 +291,3 @@ def claim(repo_root: Path | str) -> Iterator[bool]:
             yield True
         finally:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    finally:
-        handle.close()
