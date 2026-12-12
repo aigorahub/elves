@@ -280,7 +280,9 @@ def _absolute_index(lines: list[str], body_target: int) -> int:
     body = 0
     for index, line in enumerate(lines):
         if not _digest_interior(index, span) and body == body_target:
-            return index
+            # A new digest can put the old coordinate on its end marker.
+            # Inserting before that line would erase the entry at regeneration.
+            return index + 1 if span and index == span[1] else index
         if _digest_interior(index, span):
             continue
         body += 1
@@ -603,8 +605,9 @@ def apply_edits(
                     )
             applied: list[dict[str, Any]] = []
             lines = list(doc.lines)
+            trailing = doc.trailing_newline
             for edit in edits:
-                doc = parse_text(_serialize(lines, doc.trailing_newline))
+                doc = parse_text(_serialize(lines, trailing))
                 lines = list(doc.lines)
                 newline = _newline(lines)
                 _validate_edit(edit, doc)
@@ -664,6 +667,10 @@ def apply_edits(
                         after["added_section"] = lines[length:]
                     destination = parse_text(_serialize(lines, True))
                     insert_at = _section_insert_index(destination, RETIRED_HEADING)
+                    if end == len(doc.lines) and insert_at < len(lines):
+                        # Moving the final bullet up exposes a previously internal
+                        # line. Its own terminator still belongs to that line.
+                        trailing = bool(_ending(lines[-1]))
                     lines[insert_at:insert_at] = _lines(after["line"] + (before["ending"] or newline))
                 applied.append({
                     "action": action,
@@ -672,7 +679,7 @@ def apply_edits(
                     "after": after,
                 })
             lines = _regenerate_digest(lines)
-            new_text = _serialize(lines, doc.trailing_newline)
+            new_text = _serialize(lines, trailing)
             _history_capacity_check(path, len(applied))
             record_id = f"h{int(time.time() * 1000)}-{os.getpid()}-{next(_RECORD_SEQ)}"
             rows = []
@@ -701,22 +708,27 @@ def apply_edits(
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
 
 
+def _require_entry(doc: ParsedDoc, key: str, snapshot: dict[str, Any]) -> Entry:
+    entry = doc.entries.get(int(key[1:]))
+    if entry and entry.section == snapshot["section"]:
+        current = "".join(doc.lines[entry.line_index:entry.end_index]).rstrip("\r\n")
+        if current == snapshot["line"]:
+            return entry
+    raise LedgerError("learnings_rollback_conflict",
+                      f"Cannot verify the complete entry {key} in its recorded section.")
+
+
 def _remove_entry(doc: ParsedDoc, lines: list[str], target: dict[str, Any]) -> int:
     after = target["after"]
-    entry = doc.entries.get(int(target["id"][1:]))
-    if entry and entry.section == after["section"]:
-        current = "".join(lines[entry.line_index:entry.end_index]).rstrip("\r\n")
-        if current == after["line"]:
-            del lines[entry.line_index:entry.end_index]
-            # Remove only the unchanged empty heading and blanks added by retire.
-            added = after.get("added_section")
-            if added and entry.line_index == len(lines) and lines[-len(added):] == added:
-                generated = [line.rstrip("\r\n") for line in added]
-                if generated in ([f"## {RETIRED_HEADING}", ""], ["", f"## {RETIRED_HEADING}", ""]):
-                    del lines[-len(added):]
-            return entry.line_index
-    raise LedgerError("learnings_rollback_conflict",
-                      "The entry or its section changed. Resolve the conflict before rollback.")
+    entry = _require_entry(doc, target["id"], after)
+    del lines[entry.line_index:entry.end_index]
+    # Remove only the unchanged empty heading and blanks added by retire.
+    added = after.get("added_section")
+    if added and entry.line_index == len(lines) and lines[-len(added):] == added:
+        generated = [line.rstrip("\r\n") for line in added]
+        if generated in ([f"## {RETIRED_HEADING}", ""], ["", f"## {RETIRED_HEADING}", ""]):
+            del lines[-len(added):]
+    return entry.line_index
 
 
 def _rollback_target(path: Path) -> dict[str, Any]:
@@ -762,6 +774,7 @@ def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
             lines = list(doc.lines)
             after = target.get("after") or {}
             before = target.get("before") or None
+            trailing = doc.trailing_newline
             position = _remove_entry(doc, lines, target)
             if before and before.get("line"):
                 # An update never moves its entry. Keep its current position
@@ -794,11 +807,16 @@ def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
                     # content-safe, section-end placement.
                     doc_now = parse_text(_serialize(lines, doc.trailing_newline))
                     insert_at = _section_insert_index(doc_now, before["section"])
+                if insert_at == len(lines) and "ending" in before:
+                    trailing = bool(before["ending"])
                 restored = before["line"] + before.get("ending", _newline(lines))
                 lines[insert_at:insert_at] = _lines(restored)
             lines = _regenerate_digest(lines)
+            new_text = _serialize(lines, trailing)
+            if before:
+                _require_entry(parse_text(new_text), target["id"], before)
             return _commit(
-                path, text, _serialize(lines, doc.trailing_newline),
+                path, text, new_text,
                 [
                     {
                         "schema": LEDGER_SCHEMA,
