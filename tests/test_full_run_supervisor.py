@@ -7550,6 +7550,17 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertIsNone(load_state(self.repo, self.session).interruption_evidence)
         self.assertEqual(json.loads((root / "report.json").read_text()), report)
 
+    def test_lost_supervisor_cannot_abandon_a_journaled_detached_child(self):
+        state = self._lost_supervisor()
+        root = full_run_root(self.repo, self.session)
+        tracked = str(os.getpid())
+        journal = {"session_id": self.session, "attempt": state.attempt,
+                   "processes": {tracked: full_run_module._process_start_time(os.getpid())}}
+        (root / "supervised.json").write_text(json.dumps(journal))
+        with self.assertRaisesRegex(ValidationIssue, tracked):
+            stop_full_run(self.repo, session_id=self.session)
+        self.assertIsNone(load_state(self.repo, self.session).interruption_evidence)
+
     def test_lost_supervisor_requires_absent_domain_and_preserves_failed_stop(self):
         state = self._lost_supervisor()
         with mock.patch.object(full_run_module, "_supervised_alive", return_value={123}):
@@ -7616,7 +7627,11 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertEqual(state.acknowledged_high_risk_checkpoints, ["proof"])
         self.assertIsNone(state.report_provenance)
         retry = load_state(self.repo, self.session)
+        # A launcher died before saving the PID or releasing the start pipe.
+        staged = root / "supervisor.fingerprint.json"
+        staged.write_text(json.dumps(closed["fingerprint"]))
         m._prepare_resume_attempt(self.repo, retry)
+        self.assertFalse(staged.exists())
         self.assertEqual(retry.attempt, 2)
         self.assertEqual(retry.start_head, self.start_head)
         self.assertEqual(json.loads((root / "attempts/attempt-0001/events.jsonl").read_text()), event)
