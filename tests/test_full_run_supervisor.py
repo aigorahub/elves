@@ -7586,7 +7586,8 @@ class FullRunLifecycleTests(unittest.TestCase):
         state.grok_auth_strategy = "oauth_shared_file"
         m.save_state(self.repo, state)
         (root / "events.jsonl").write_text(json.dumps(event) + "\n")
-        with mock.patch.object(m, "_pid_alive", return_value=True):
+        with mock.patch.object(m, "_pid_alive", return_value=True), \
+                mock.patch.object(m, "verify_fingerprint", return_value=(True, "fixture")):
             monitor_full_run(self.repo, session_id=self.session)
             monitor_full_run(self.repo, session_id=self.session, acknowledge_high_risk_checkpoint="proof")
         state = load_state(self.repo, self.session)
