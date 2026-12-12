@@ -368,6 +368,20 @@ class SupervisorRobustnessTests(unittest.TestCase):
             self.assertEqual(gated["status"], "failed")
             self.assertEqual(gated["spawn_stage"], "not_started")
 
+    def test_loss_before_pid_publication_does_not_start_provider(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            path, _ = native_worker.native_worker_paths(repo, "gate")
+            state = {"run_id": "gate", "status": "running", "launch_id": "bound",
+                     "supervisor_pid": 999999999}
+            marker = repo / "ran"
+            command = [sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(marker)]
+            with self.assertRaises(InterruptedError):
+                with native_worker._bound_native_child(path, state, command):
+                    raise InterruptedError("lost before publication")
+            self.assertFalse(marker.exists())
+            self.assertEqual(native_worker.native_worker_status(repo, "gate")["spawn_stage"], "not_started")
+
     def test_follow_deadline_and_stop_settle_a_silent_phase(self):
         with tempfile.TemporaryDirectory() as raw:
             repo = Path(raw)

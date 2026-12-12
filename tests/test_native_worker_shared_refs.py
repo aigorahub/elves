@@ -95,7 +95,7 @@ class SharedRefsTests(unittest.TestCase):
         script = self.root / "local.py"
         def provider(session):
             event = json.dumps({"type": "thread.started", "thread_id": session})
-            script.write_text(f"print({event!r})\\n")
+            script.write_text(f"print({event!r})\n")
         provider("fixture-source")
         packet = self.root / "packet.md"
         packet.write_text("input")
