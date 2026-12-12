@@ -63,8 +63,6 @@ RELEASE_LABEL = "release"
 RELEASE_CHECKS: tuple[str, ...] = ("release-gate", "full-tests")
 REQUIRED_CHECK_OK_BUCKETS = frozenset({"pass", "skipping"})
 MERGE_STATE_OK = frozenset({"CLEAN", "HAS_HOOKS", "UNSTABLE"})
-NO_REQUIRED_CHECKS_MESSAGE = "no required checks reported"
-NO_CHECKS_MESSAGE = "no checks reported"
 _BOM = chr(0xFEFF)
 GH_TIMEOUT_SECONDS = 60
 PR_URL_RE = re.compile(r"^https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)$")
@@ -365,32 +363,75 @@ def _pages(raw: Any) -> list[Any]:
     return raw if isinstance(raw, list) else []
 
 
-def _checks(
-    run: GhRunner,
-    extra: Sequence[str],
-    number: str,
-    repo: str,
-    repo_root: Path,
-    empty_messages: Sequence[str],
-) -> list[Any] | None:
-    """``gh pr checks --json``: a list, ``[]`` when none exist, ``None`` if unread.
+_CHECKS_QUERY = """
+query($owner: String!, $repo: String!, $head: GitObjectID!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    object(oid: $head) {
+      ... on Commit {
+        oid
+        statusCheckRollup {
+          contexts(first: 100, after: $endCursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              ... on CheckRun {
+                name status conclusion isRequired(pullRequestNumber: $number)
+                checkSuite { workflowRun { workflow { name } } }
+              }
+              ... on StatusContext { context state isRequired(pullRequestNumber: $number) }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
 
-    gh exits 1 on failed checks and 8 on pending ones while still printing
-    JSON, and exits 1 with a message on stderr when no checks exist. With
-    ``--required`` it says "no required checks reported", or "no checks
-    reported" when the pull request has no checks at all.
-    """
 
-    _, out, err = run(
-        ["pr", "checks", number, "--repo", repo, *extra, "--json", "name,bucket,workflow"],
-        repo_root,
-    )
-    if out.strip():
-        parsed = _json(out)
-        return parsed if isinstance(parsed, list) else None
-    if any(message in err for message in empty_messages):
-        return []
-    return None
+def _checks(run, number, repo, repo_root, head):
+    # The PR can change heads and change back between reads. Each page must
+    # identify the actual commit. GitHub permits up to 100 contexts per page.
+    owner, name = repo.split("/", 1)
+    code, out, _ = run([
+        "api", "graphql", "--paginate", "--slurp", "-f", f"query={_CHECKS_QUERY}",
+        "-f", f"owner={owner}", "-f", f"repo={name}", "-f", f"head={head}",
+        "-F", f"number={number}",
+    ], repo_root)
+    pages = _pages(_json(out)) if not code else []
+    if not pages:
+        return None, None
+    required, checks = [], []
+    try:
+        for index, page in enumerate(pages):
+            commit = page["data"]["repository"]["object"]
+            if page.get("errors") or commit["oid"] != head:
+                return None, None
+            rollup = commit["statusCheckRollup"]
+            if rollup is None and len(pages) == 1:
+                return [], []
+            contexts = rollup["contexts"]
+            if contexts["pageInfo"]["hasNextPage"] is not (index + 1 < len(pages)):
+                return None, None
+            for row in contexts["nodes"]:
+                if not isinstance(row["isRequired"], bool):
+                    return None, None
+                if "context" in row:
+                    label, result, workflow = row["context"], row["state"], ""
+                else:
+                    label = row["name"]
+                    result = row["conclusion"] if row["status"] == "COMPLETED" else "PENDING"
+                    run_info = (row.get("checkSuite") or {}).get("workflowRun") or {}
+                    workflow = (run_info.get("workflow") or {}).get("name") or ""
+                bucket = {"SUCCESS": "pass", "PENDING": "pending", "EXPECTED": "pending",
+                          "NEUTRAL": "skipping", "SKIPPED": "skipping",
+                          "CANCELLED": "cancel"}.get(result, "fail")
+                item = {"name": label, "bucket": bucket, "workflow": workflow}
+                checks.append(item)
+                if row["isRequired"]:
+                    required.append(item)
+    except (TypeError, KeyError, AttributeError):
+        return None, None
+    return required, checks
 
 
 def _suite_inventory(
@@ -483,15 +524,7 @@ def fetch_pr_snapshot(
     if not isinstance(default_branch, str) or not default_branch:
         return None, "default_branch_unavailable"
 
-    # The latest result per check on the head, as GitHub shows it on the PR.
-    # Results belong to the commit, as they do for branch protection.
-    required = _checks(
-        run, ["--required"], number, repo, repo_root,
-        (NO_REQUIRED_CHECKS_MESSAGE, NO_CHECKS_MESSAGE),
-    )
-    if not same_pull_request():
-        return None, "pull_request_changed"
-    checks = _checks(run, [], number, repo, repo_root, (NO_CHECKS_MESSAGE,))
+    required, checks = _checks(run, number, repo, repo_root, head)
     if not same_pull_request():
         return None, "pull_request_changed"
 

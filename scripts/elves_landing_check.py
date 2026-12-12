@@ -1361,6 +1361,13 @@ def _worker_exit(root, session):
         if sid:
             state = full_run.load_state(root, sid)
             record = full_run.read_exit_record(full_run.full_run_root(root, sid), repo_root=root)
+            if state.pid is None and state.closed_process_identity:
+                if full_run.verified_closed_exit(state) != record:
+                    return ""
+                if (record and state.status == "complete" and state.branch == session["branch"]
+                        and record.get("exit_code") == 0):
+                    return record.get("completed_at") or ""
+                return ""
             if (record and state.branch == session["branch"] and state.status == "complete"
                     and record.get("exit_code") == 0
                     and full_run.verified_closed_exit(state) == record):
