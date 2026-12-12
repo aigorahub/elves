@@ -1345,7 +1345,7 @@ class PrewalkSupervisorLifecycleTests(unittest.TestCase):
             "    raise SystemExit(7)\n"
             "if scenario == 'recovery_no_initial_id' and phase == 'prewalk': raise SystemExit(7)\n"
             "if scenario == 'recovery_success' and phase == 'prewalk': raise SystemExit(7)\n"
-            "if scenario in {'clean_fallback','recovery_exit_no_end'}: raise SystemExit(7)\n"
+            "if scenario in {'clean_fallback','recovery_exit_no_end','fallback_wrong_id'}: raise SystemExit(7)\n"
             "if scenario == 'post_edit_failure':\n"
             "    pathlib.Path('product.txt').write_text('uncheckpointed guide edit\\n')\n"
             "    raise SystemExit(7)\n"
@@ -1375,6 +1375,9 @@ class PrewalkSupervisorLifecycleTests(unittest.TestCase):
             "count_path.write_text(str(attempt))\n"
             "(record / 'execution.json').write_text(json.dumps({'input': received, 'phase': os.environ['ELVES_NATIVE_WORKER_PHASE']}))\n"
             "(record / ('execution-' + str(attempt) + '.json')).write_text(json.dumps({'input': received, 'phase': os.environ['ELVES_NATIVE_WORKER_PHASE']}))\n"
+            "if scenario == 'fallback_wrong_id':\n"
+            "    print(json.dumps({'type':'thread.started','thread_id':'foreign'}), flush=True)\n"
+            "    raise SystemExit(0)\n"
             "if scenario in {'clean_fallback','recovery_exit_no_end'}:\n"
             "    pathlib.Path('product.txt').write_text('single phase fallback edit\\n')\n"
             "    raise SystemExit(0)\n"
@@ -1384,6 +1387,9 @@ class PrewalkSupervisorLifecycleTests(unittest.TestCase):
             "if scenario != 'execution_no_id':\n"
             "    event = {'type':'system','subtype':'init','session_id':sid} if scenario == 'claude_session_id' else {'type':'thread.started','thread_id':sid}\n"
             "    print(json.dumps(event), flush=True)\n"
+            "if scenario == 'quota_stop':\n"
+            "    print('weekly quota exceeded', file=sys.stderr, flush=True)\n"
+            "    raise SystemExit(7)\n"
             "if scenario == 'transient_recovery' and attempt == 1:\n"
             "    print('provider overloaded: 503 temporarily unavailable', file=sys.stderr, flush=True)\n"
             "    raise SystemExit(7)\n"
@@ -1627,6 +1633,11 @@ class PrewalkSupervisorLifecycleTests(unittest.TestCase):
             self.assertEqual(recovered["status"], "complete", recovered.get("failure_reason"))
             self.assertEqual(recovered["mode"], "single_phase_fallback")
 
+        with self.subTest(phase="fallback"):
+            wrong, _, _ = self._launch(scenario="fallback_wrong_id", mode="auto")
+            self.assertEqual(wrong["status"], "failed")
+            self.assertEqual(wrong["failure_reason"], "native_worker_session_mismatch")
+
     def test_transient_execution_failure_backs_off_and_resumes_same_route(self) -> None:
         state, _repo, record = self._launch(scenario="transient_recovery")
         self.assertEqual(state["status"], "complete")
@@ -1644,6 +1655,13 @@ class PrewalkSupervisorLifecycleTests(unittest.TestCase):
         self.assertEqual(state["packet"]["sent_count"], 1)
         statuses = [entry["status"] for entry in state["status_history"]]
         self.assertIn("execution_backoff", statuses)
+
+        quota, _, record = self._launch(scenario="quota_stop", mode="auto")
+        self.assertEqual(quota["failure_class"], "provider_quota")
+        self.assertEqual(quota["status"], "failed")
+        self.assertEqual(quota["session_id"], quota["observed_session_id"])
+        self.assertEqual(quota["packet"]["sent_count"], 1)
+        self.assertEqual((record / "execution-count.txt").read_text(), "1")
 
     def test_orphaned_childless_backoff_state_fails_status_instead_of_hanging(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1855,6 +1873,12 @@ class AutomaticPrewalkQualificationTests(unittest.TestCase):
                 self.assertEqual(command("auto")[1]["prewalk"]["actual"], "off")
                 self.assertEqual(command("required", "--prewalk-capability-evidence", str(cache_path))[0], 1)
                 self.assertEqual(len(calls), 4)
+
+            with mock.patch("cobbler_runtime.prewalk.shutil.which", return_value=None), \
+                 mock.patch.object(cli, "launch_native_worker", return_value={}) as task:
+                code, _ = command("auto", "--prewalk-capability-evidence", str(cache_path))
+                self.assertEqual(code, 1)
+                task.assert_not_called()
 
     def test_required_canary_failure_stops_with_private_attempt_evidence(self) -> None:
         advertised = self._advertised()

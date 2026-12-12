@@ -6310,9 +6310,14 @@ class FullRunLifecycleTests(unittest.TestCase):
         capture = {**event, "type": "devin_capture_failed", "timestamp": full_run_module._utc_now()}
         del capture["checkpoint_id"]
         (root / "events.jsonl").write_text(json.dumps(event) + "\n" + json.dumps(capture) + "\n")
+        (root / "transcript.log").write_text(
+            json.dumps(dict(type="error", message="HTTP 429")) + "\n" +
+            json.dumps(dict(type="error", session_id="another", message="network error")) + "\n")
         with mock.patch.object(full_run_module, "_pid_alive", return_value=True):
             stale = monitor_full_run(self.repo, session_id=self.session)
             self.assertEqual(stale["state"], "stale", stale)
+            self.assertIn("provider_quota", stale["blocker"])
+            self.assertTrue(stale["check_summary"]["alive"])
             self.assertFalse(stale["ok"])
             self.assertEqual(stale["pending_high_risk_checkpoint"], "review")
             parked = await_full_run(self.repo, session_id=self.session, timeout_seconds=0, quiet=True)
