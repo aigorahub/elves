@@ -7795,7 +7795,8 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertTrue(stopped["ok"])
         self.assertFalse(stopped["signaled"])
 
-    def test_exit_class_survives_monitor_and_await(self):
+    @mock.patch.object(full_run_module, "_process_group_alive", return_value=False)
+    def test_exit_class_survives_monitor_and_await(self, group_alive):
         m = full_run_module
         for message, cause in (("quota exceeded", "provider_quota"),
                                ("connection reset", "provider_transport")):
@@ -7813,6 +7814,8 @@ class FullRunLifecycleTests(unittest.TestCase):
                     provider_executable=state.executable), repo_root=self.repo)
                 failed = monitor_full_run(self.repo, session_id=self.session)
                 self.assertEqual(failed["state"], "failed", failed)
+                group_alive.assert_called_with(state.pgid)
+                self.assertEqual(failed["check_summary"]["exit_code"], 7)
                 self.assertIn(cause, failed["blocker"])
                 self.assertNotIn("private text", json.dumps(failed))
                 transcript.write_text("")
