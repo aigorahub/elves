@@ -1260,8 +1260,9 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
             if isinstance(issue, ValidationIssue):
                 return _emit_json({"ok": False, "issues": [issue.to_dict()]}, exit_code=1)
             return _emit_json({"ok": False, "issues": [{"code": "native_worker_launch_failed", "message": str(issue)}]}, exit_code=1)
+        started = state.get("spawn_stage") != "not_started"
         payload = {
-            "ok": True,
+            "ok": started,
             "worker": state,
             "prewalk": {
                 "requested": args.prewalk,
@@ -1274,7 +1275,7 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
                 ),
                 "fallback_reason": prewalk_fallback,
             },
-            "model_calls_made": args.host != "fixture",
+            "model_calls_made": started and args.host != "fixture",
         }
     else:
         payload = {
@@ -1294,8 +1295,8 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
             },
             "model_calls_made": False,
         }
-    if args.json:
-        return _emit_json(payload, exit_code=0)
+    if args.json or not payload["ok"]:
+        return _emit_json(payload, exit_code=0 if payload["ok"] else 1)
     if action == "launch":
         print(payload["worker"]["watcher_command"])
     else:

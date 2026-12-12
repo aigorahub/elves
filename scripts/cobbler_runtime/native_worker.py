@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -1648,7 +1649,7 @@ def _check_shared_refs_active_run(
     ):
         status = other.get("status")
         if status in _NATIVE_WORKER_TERMINAL_STATUSES:
-            if (not other.get("child_reaped") and other.get("pid") is not None
+            if (other.get("child_reaped") is not True and other.get("pid") is not None
                     and _process_identity_matches(other["pid"], other.get("pid_start")) is not False):
                 raise ValidationIssue("native_worker_shared_refs_active_run",
                                       "A recorded terminal worker still has an unresolved child")
@@ -2497,6 +2498,10 @@ def _run_worker_phase(
                                 bound_session_id = expected_session_id or state.get("session_id")
                                 if bound_session_id and observed != bound_session_id:
                                     session_mismatch = True
+                                if not state.get("observed_session_id"):
+                                    state["observed_session_id"] = observed
+                                    if state.get("session_id"):
+                                        _publish_phase(state_path, state)
                                 if not state.get("session_id"):
                                     state["session_id"] = observed
                                     if is_prewalk_run:
@@ -2712,14 +2717,15 @@ def launch_native_worker(
         if source_run_id:
             prior_path, _ = native_worker_paths(repo_root, source_run_id)
             prior = native_worker_status(repo_root, source_run_id)
-            if (source_run_id == run_id or prewalk_spec or prior["status"] != "failed"
+            if (source_run_id == run_id or prior.get("run_id") != source_run_id
+                    or prewalk_spec or prior.get("status") != "failed"
                     or not launch_spec.session_id or prior.get("session_id") != launch_spec.session_id
                     or prior.get("host") != launch_spec.host
                     or prior.get("assigned_branch") != git_contract["assigned_branch"]
                     or prior.get("worktree") != launch_spec.cwd
                     or prior.get("outstanding_child")
-                    or (prior.get("start_head") and not _is_ancestor(
-                        worktree, prior["start_head"], git_contract["start_head"]))):
+                    or not prior.get("start_head") or not git_contract["start_head"]
+                    or not _is_ancestor(worktree, prior["start_head"], git_contract["start_head"])):
                 raise ValidationIssue("native_worker_resume_mismatch",
                                       "Previous attempt does not match this session and branch")
             source = {"source_run_id": source_run_id, "source_session_id": prior["session_id"],
@@ -2845,6 +2851,8 @@ def launch_native_worker(
                         stdout=supervisor_output, stderr=subprocess.STDOUT,
                         start_new_session=True, close_fds=True,
                     )
+                # API callers can outlive the supervisor. Reap it even after launch returns.
+                threading.Thread(target=supervisor.wait, daemon=True).start()
                 state.update(supervisor_pid=supervisor.pid,
                              supervisor_pid_start=_process_start(supervisor.pid),
                              supervisor_log=str(supervisor_log), spawn_stage="awaiting_release")
@@ -2861,7 +2869,9 @@ def launch_native_worker(
         while time.monotonic() < deadline:
             current = read_json(state_path, repo_root=repo_root)
             identity_ready = current.get("pid") and (
-                current.get("session_id") or not host_profile_or_none(launch_spec.host).identity_from_stream_required
+                not host_profile_or_none(launch_spec.host).identity_from_stream_required
+                or (current.get("observed_session_id") and
+                    current["observed_session_id"] == current.get("session_id"))
             )
             if identity_ready or current.get("status") in _NATIVE_WORKER_TERMINAL_STATUSES:
                 return current
@@ -2905,11 +2915,18 @@ def _supervise_single_phase(
         positional_input=bool(state.get("positional_input")),
         input_file_prefix=state.get("input_file_prefix"),
     )
+    failure = None
+    if result.session_mismatch:
+        failure = "native_worker_session_mismatch"
+    elif (result.exit_code == 0 and not result.observed_session_ids
+          and host_profile_or_none(state["host"]).identity_from_stream_required):
+        failure = "native_worker_identity_missing"
     return _terminalize_native_worker(
         state_path=state_path,
         state=state,
         worktree=Path(state["worktree"]).resolve(),
         exit_code=result.exit_code,
+        failure_reason=failure,
     )
 
 
@@ -3400,7 +3417,7 @@ def native_worker_status(repo_root: Path, run_id: str, *,
                 raise ValidationIssue("native_worker_identity_mismatch", "Unexpected run identity")
             status = state.get("status")
             if status in _NATIVE_WORKER_TERMINAL_STATUSES:
-                if state.get("pid") and not state.get("child_reaped"):
+                if state.get("pid") is not None and state.get("child_reaped") is not True:
                     state["outstanding_child"] = _process_identity_matches(
                         state["pid"], state.get("pid_start")) is not False
                 return state
@@ -3410,7 +3427,7 @@ def native_worker_status(repo_root: Path, run_id: str, *,
                                    and state.get("spawn_stage") in {"parent_pending", "awaiting_release"})
             # Older records with a missing child PID have no start barrier. Only
             # an explicit between-phase state proves that there is no writer.
-            childless = before_provider or state.get("child_reaped") or (
+            childless = before_provider or state.get("child_reaped") is True or (
                 status in {"transition_ready", "execution_backoff"} and not state.get("pid"))
             parent_lost = before_provider and state["spawn_stage"] == "parent_pending"
             if (status in _NATIVE_WORKER_ACTIVE_STATUSES and (parent_lost or supervisor is False)

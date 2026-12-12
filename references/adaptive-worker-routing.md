@@ -266,7 +266,9 @@ to inspect a stalled attempt.
 For exact recovery after failure, keep `--session-id` and the assigned branch.
 Give `native-worker launch` a distinct `--run-id` and the failed `--source-run-id`.
 The host checks the source record and stores its digest, original run ID, source
-session and branch in the new record. The old attempt remains available for review.
+session and branch in the new record. Codex and omp must confirm the session
+on the provider stream. A different session fails the attempt. The old attempt
+remains available for review.
 
 ### What the built-in redaction filter does *not* cover
 
