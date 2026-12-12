@@ -204,7 +204,8 @@ review, strict grants and the check after cleanup.
 - **Parallel lanes (Parallelves):** serial default; `worker.parallel=auto` is recommend-only and
   nothing auto-launches (`references/parallelves.md`; SKILL.md Parallel lanes)
 - **Prewalk:** exact-session guide→execution continuity only; a cold packet handoff is not prewalk,
-  and post-edit cold fallback is forbidden (`references/prewalk.md`; SKILL.md Exact-session prewalk)
+  and post-edit cold fallback is forbidden. See `references/prewalk.md` and SKILL.md
+  Exact-session prewalk for execution proof and driver handling of compaction.
 - **Worktree lifecycle:** One run owns one branch and one checkout; staging records
   `worktree_path`; post-merge teardown uses the separate gc helper
   (`./scripts/preflight.sh --gc-worktrees`)

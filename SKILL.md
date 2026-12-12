@@ -477,8 +477,10 @@ same-worktree execution-route resume with only `Continue.`. The packet is sent o
 with a copied packet or summary is not prewalk; post-edit cold fallback is forbidden. `off`, `auto`,
 `required`, and `experimental` are deterministic routing requests. `required` automatically runs a
 bounded live qualification canary before task launch when matching cached proof is absent.
-Successful proof is bound to the installed version/build and exact guide/execution routes, then
-reused by `auto`; failure stops with private evidence. `experimental` accepts only the remaining
+Proof binds the installed version/build and the execution model and effort.
+The guide may change because the execution route must retain its instructions.
+`auto` reuses matching proof. The driver records compaction and withdraws
+retention claims. Failed qualification stops with private evidence. `experimental` accepts only the remaining
 qualification uncertainty and never relaxes live trajectory or authority checks. The evidence
 schema can report `pruned`, `turn_scoped`, `retained_safe`, or `unsupported`; the persisted
 cooperative guide instruction activates normally only for proven `retained_safe`. Static help proves

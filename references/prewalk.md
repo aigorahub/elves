@@ -112,6 +112,9 @@ session, and the model that resumes retains the guide phase's instructions acros
 Because neither property belongs to the guide route, the same proof covers any guide model and any
 guide effort, and covers no other execution route. An upgrade, or a change of execution model or
 execution level, triggers a new canary under `required`; `auto` falls back instead of spending.
+An obsolete implicit record counts as a cache miss. A required launch runs
+one replacement canary. Auto mode spends no call on qualification. An explicit
+invalid proof blocks both modes.
 Guide-phase quality is never assumed from a canary: the transition kernel checks the guide's TODO,
 checkpoint, meaningful edit, session identity, and worktree binding on every run.
 
@@ -274,23 +277,18 @@ changes the file to an unknown second value. The continuation receives only `Con
 return both the retained guide fact and the new worktree value on the execution route. Structured
 events must bind the same exact session in both phases. The host records booleans, route/version
 identity, hashes, bounded redacted diagnostics, and packet count. It never stores model output or
-the random facts. The real prewalk lifecycle checks the same trajectory properties again against
-the task worktree.
+the random facts. Only the canary tests recall of that fact. The task supervisor
+checks session identity, worktree, packet count, transition artifacts, edits
+and Git authority. An unsuccessful turn can exit before Grok reports its end
+event. A conflicting ID still fails continuity.
 
-## Compaction de-qualification (P4)
+## The driver records compaction.
 
-A **compaction event** (manual `/compact`, host auto-compact, or equivalent summary
-boundary) inside a **qualified exact-session prewalk** invalidates that session's
-`retained_safe` guide-fact guarantees for the remainder of the trajectory.
-
-After such a compaction:
-
-1. Treat continuation as **packet semantics** (cold facts from run docs), not as
-   proven retained guide instructions.
-2. Do **not** claim exact-session prewalk success for later batches on that session id
-   unless the pair is **re-qualified** with a fresh canary bound to the post-compact
-   session state.
-3. Record `prewalk_fallback: prewalk_dequalified_by_compaction` (or equivalent) in
-   route evidence.
+The driver checks for manual or automatic compaction on the worker session.
+The runtime cannot detect it or prove that the worker retained instructions
+afterward. Record `prewalk_fallback: prewalk_dequalified_by_compaction` in the
+route evidence. Use the packet and run documents for facts. Keep the exact
+session after edits and do not claim retained instructions. A fresh canary
+tests a separate session. It cannot certify memory on the compacted session.
 
 This rule is normative for Claude Code, Codex, Grok Build, and Oh My Pi hosts.

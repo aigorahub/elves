@@ -202,7 +202,7 @@ from cobbler_runtime.native_worker import (  # noqa: E402
     launch_native_worker,
     native_worker_status,
     native_worker_profiles,
-    prewalk_qualification_cache_path,
+    matching_prewalk_cache,
     qualify_installed_prewalk_transport,
     stop_native_worker,
     supervise_native_worker,
@@ -1143,16 +1143,13 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
                 and not args.prewalk_capability_evidence
                 and args.prewalk in {"auto", "required"}
             ):
-                cache_path = prewalk_qualification_cache_path(
-                    capabilities,
-                    execution_model=execution_model,
-                    execution_effort=execution_effort,
+                cached = matching_prewalk_cache(
+                    advertised=capabilities, host=args.host,
+                    guide_model=args.guide_model, guide_effort=args.guide_effort,
+                    execution_model=execution_model, execution_effort=execution_effort,
                 )
-                if cache_path.is_file():
-                    capabilities = probe_installed_prewalk_capabilities(
-                        args.host,
-                        behavioral_evidence=cache_path,
-                    )
+                if cached is not None:
+                    capabilities = cached
                 elif action == "launch" and args.prewalk == "required":
                     capabilities = qualify_installed_prewalk_transport(
                         host=args.host,

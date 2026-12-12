@@ -55,6 +55,11 @@ consent, and prohibition are separate facts.
 
 ## Saved Codex usage resets
 
+The driver runs the Lantern checks and records the decision. The Elves
+runtime does not request resets or select a replacement seat. For a failed
+native attempt use `--source-run-id` with the same `--session-id` and branch
+and a new `--run-id`. Send only the recovery instructions in the new packet.
+
 Lantern manages saved Codex usage resets for a registered native Herdr team.
 The owner's saved Lantern team file sets `usage_resets.max_per_run`.
 An absent setting grants one reset per run. A cap of zero disables spending.

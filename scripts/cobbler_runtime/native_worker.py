@@ -485,7 +485,7 @@ def build_native_worker_prewalk_spec(
     ):
         raise ValidationIssue(
             "prewalk_route_change_unqualified",
-            "Behavioral qualification does not match the requested guide/execution routes",
+            "Behavioral qualification does not match the requested execution route",
             hint=capabilities.evidence_source,
         )
     guide = build_native_worker_spec(
@@ -800,6 +800,29 @@ def _load_cached_qualification(
     )
 
 
+def matching_prewalk_cache(
+    *, advertised: PrewalkCapabilities, host: str, guide_model: str, guide_effort: str,
+    execution_model: str, execution_effort: str, cache_root: Path | None = None,
+) -> PrewalkCapabilities | None:
+    """Only an implicit cache can miss. Caller-supplied proof must validate directly."""
+    path = prewalk_qualification_cache_path(
+        advertised, execution_model=execution_model, execution_effort=execution_effort,
+        cache_root=cache_root,
+    )
+    if not path.is_file():
+        return None
+    try:
+        proof = _load_cached_qualification(host=host, path=path)
+    except ValidationIssue:
+        return None
+    if proof.qualified() and proof.route_matches(
+        guide_model=guide_model, guide_effort=guide_effort,
+        execution_model=execution_model, execution_effort=execution_effort,
+    ):
+        return proof
+    return None
+
+
 @contextmanager
 def _capture_qualification_failure(diagnostics: list[str]) -> Any:
     """Convert unexpected canary failures into persisted attempt evidence."""
@@ -848,22 +871,12 @@ def qualify_installed_prewalk_transport(
         execution_effort=execution_effort,
         cache_root=cache_root,
     )
-    if cache_path.is_file():
-        try:
-            cached = _load_cached_qualification(host=host, path=cache_path)
-        except ValidationIssue:
-            cached = None
-        if (
-            cached is not None
-            and cached.qualified()
-            and cached.route_matches(
-                guide_model=guide_model,
-                guide_effort=guide_effort,
-                execution_model=execution_model,
-                execution_effort=execution_effort,
-            )
-        ):
-            return cached
+    cached = matching_prewalk_cache(
+        advertised=advertised, host=host, guide_model=guide_model, guide_effort=guide_effort,
+        execution_model=execution_model, execution_effort=execution_effort, cache_root=cache_root,
+    )
+    if cached is not None:
+        return cached
 
     runner = phase_runner or _run_bounded_qualification_phase
     memory_fact = secrets.token_hex(16)
@@ -2608,7 +2621,9 @@ def _terminalize_native_worker(
         _set_status(state, "failed")
         state["failure_reason"] = failure_reason
         if failure_reason.startswith("prewalk_"):
-            phase = "execution" if "execution" in prior_status else "prewalk"
+            phase = "execution" if prior_status in {
+                "launching_execution", "executing", "execution_backoff"
+            } else "prewalk"
             if prior_status == "transition_ready":
                 phase = "transition"
             state["failure"] = {
@@ -3199,7 +3214,9 @@ def _supervise_prewalk(
             positional_input=resumed_guide.positional_input,
             input_file_prefix=resumed_guide.input_file_prefix,
         )
-        if recovery.session_mismatch or session_id not in recovery.observed_session_ids:
+        if recovery.session_mismatch or (
+            recovery.exit_code == 0 and session_id not in recovery.observed_session_ids
+        ):
             return _terminalize_native_worker(
                 state_path=state_path,
                 state=state,
@@ -3279,7 +3296,9 @@ def _supervise_prewalk(
         child_env=child_env,
         session_id=session_id,
     )
-    if execution.session_mismatch or session_id not in execution.observed_session_ids:
+    if execution.session_mismatch or (
+        execution.exit_code == 0 and session_id not in execution.observed_session_ids
+    ):
         return _terminalize_native_worker(
             state_path=state_path,
             state=state,

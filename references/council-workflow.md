@@ -246,7 +246,10 @@ Rules:
   recovery/fallback when it is not met.
 - A required phase without an explicit `required_quorum` still requires at least one valid report.
   Zero reports block the phase.
-- Required lane failures block even if optional peers succeeded.
+- When both counts apply, two distinct reports meet a required count of two.
+  A target of three still reduces confidence and removes the verified label.
+  Each execution ID counts once.
+- A required lane failure blocks synthesis and clears verification at any count.
 
 ### Council command result contract
 

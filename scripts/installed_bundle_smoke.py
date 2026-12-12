@@ -85,7 +85,7 @@ REPO_ONLY_HELPER_PATHS = (
     "scripts/installed_bundle_smoke.py",
 )
 REPO_ONLY_COMMAND_RE = re.compile(
-    r"python3\s+(?:\./)?scripts/(?:"
+    r"""python3\s+["']?(?:\./|\$(?:ELVES_SKILL_ROOT|\{ELVES_SKILL_ROOT\})/)?scripts/(?:""""
     + "|".join(re.escape(Path(path).name) for path in REPO_ONLY_HELPER_PATHS)
     + r")\b"
 )
