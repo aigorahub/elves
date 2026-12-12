@@ -2281,9 +2281,15 @@ def respond(req, **kwargs):
             Path("reading").touch()
             time.sleep(0.6)
         data = {"status": "waiting" if case == "waiting" or (case == "race" and not first) else "stopped"}
+        if case.startswith("waiting-"): data = {"status": "waiting"}
+        if case.startswith("error-"): data = {"status": "error"}
+        if case == "other-detail": data = {"data": {"task": {"id": "foreign", **data}}}
     elif path == "/task.listMessages":
         if case == "timeout": signal.raise_signal(signal.SIGALRM)
         row = {"id": "a", "status": "uncertain", "report": "evidence"}
+        if case == "two" and not first: row["id"] = "b"
+        if case == "coerced": row = {"id": 1, "status": "complete", "report": ["bad"]}
+        if case == "stale" and first: row["status"] = "failed"
         if case == "complete": row["status"] = "complete"
         if case == "wrong": row["id"] = "b"
         if case == "failed": row["status"] = "failed"
@@ -2292,6 +2298,10 @@ def respond(req, **kwargs):
         if case == "race": row = None
         data = {"messages": [{"assistant_message": {"content": "prose"},
                               "structured_output_result": {"success": True, "value": row}}]}
+        if case == "other-list": data = {"data": {"task_id": "foreign", **data}}
+        if case == "other-entry": data["messages"][0]["task_id"] = "foreign"
+        if case.endswith("-empty"): data = {"data": []}
+        if case.endswith("-timeout"): signal.raise_signal(signal.SIGALRM)
     elif path == "/file.upload":
         data = {"file": {"id": "attachment"}, "upload_url": "file://fixture/put"}
     elif path == "/file.detail": data = {"status": "uploaded"}
@@ -2333,6 +2343,75 @@ urllib.request.urlopen = respond
         self.assertEqual(calls.count("/task.create"), 2, calls)
         self.assertEqual(json.loads(self.manifest.read_text())["fanout_tasks"]["a"]["id"], "t1")
 
+    def test_waiting_item_does_not_hide_another_v1_pending_read(self):
+        (self.root / "items").write_text('["a","b"]')
+        first = self.invoke("two", "--fanout", *self.args, wait="0")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        saved = json.loads(self.manifest.read_text())
+        saved["state"] = "timed_out"
+        saved["fanout_tasks"]["a"]["status"] = "waiting"
+        saved["fanout_tasks"]["b"]["status"] = "stopped"
+        self.manifest.write_text(json.dumps(saved))
+        self.assertEqual(self.invoke("waiting").returncode, 3)
+        retry = self.invoke("two")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        calls = (self.root / "calls").read_text()
+        self.assertIn("/task.listMessages?task_id=t2&", calls)
+        self.assertEqual(json.loads(self.manifest.read_text())["fanout_tasks"]["b"]["id"], "t2")
+        self.assertEqual(calls.count("/task.create"), 3, calls)
+
+    def test_v1_coerced_result_must_be_read_again_before_synthesis(self):
+        (self.root / "items").write_text('["1"]')
+        first = self.invoke("coerced", "--fanout", *self.args, wait="0")
+        self.assertEqual(first.returncode, 0, first.stderr)
+        saved = json.loads(self.manifest.read_text())
+        saved["state"] = "complete"
+        saved["fanout_tasks"]["1"].update(status="stopped", structured={
+            "id": "1", "report": "['bad']", "status": "complete",
+        })
+        self.manifest.write_text(json.dumps(saved))
+        retry = self.invoke("coerced")
+        calls = (self.root / "calls").read_text()
+        self.assertIn("/task.listMessages?task_id=t1&", calls)
+        self.assertNotIn("/file.upload", calls)
+        self.assertEqual(retry.returncode, 4, retry.stderr)
+
+    def test_task_identity_mismatch_cannot_supply_a_matching_row(self):
+        for case in ("other-detail", "other-list", "other-entry"):
+            with self.subTest(case=case):
+                self.args[3] = str(self.manifest.with_name(case + ".json"))
+                result = self.invoke(case, "--fanout", *self.args)
+                self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertNotIn("/file.upload", (self.root / "calls").read_text())
+
+    def test_known_waiting_and_error_do_not_require_messages(self):
+        for case in ("waiting-timeout", "waiting-empty", "error-empty", "error-timeout"):
+            with self.subTest(case=case):
+                self.args[3] = str(self.manifest.with_name(case + ".json"))
+                result = self.invoke(case, "--fanout", *self.args)
+                self.assertEqual(result.returncode, 3 if case.startswith("waiting") else 4, result.stderr)
+        self.assertNotIn("/task.listMessages", (self.root / "calls").read_text())
+        retry = self.invoke("fixed", "--resume", self.args[3])
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+
+    def test_repaired_item_invalidates_the_old_synthesis(self):
+        first = self.invoke("failed", "--fanout", *self.args)
+        self.assertEqual(first.returncode, 4, first.stderr)
+        saved = json.loads(self.manifest.read_text())
+        saved["state"] = "complete"
+        saved["fanout_tasks"]["a"].pop("messages_read")
+        saved["synthesis_task"] = {
+            "id": "old", "status": "stopped", "messages_read": True,
+            "structured": {"items": [{"id": "a", "report": "obsolete", "status": "complete"}]},
+        }
+        self.manifest.write_text(json.dumps(saved))
+        retry = self.invoke("stale")
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertEqual(json.loads(retry.stdout)["items"][0]["report"], "evidence")
+        saved = json.loads(self.manifest.read_text())
+        self.assertEqual(saved["synthesis_task"]["id"], "t3")
+        self.assertIn("old", [task["id"] for task in saved["failed_task_attempts"]])
+
     def test_two_resumes_cannot_create_the_same_repair(self):
         from concurrent.futures import ThreadPoolExecutor
 
@@ -2344,7 +2423,8 @@ urllib.request.urlopen = respond
             while not (self.root / "reading").exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue((self.root / "reading").exists())
-            other = self.invoke("race")
+            alias = self.manifest.with_name("TEST.json")
+            other = self.invoke("race", "--resume", str(alias if alias.exists() else self.manifest))
             self.assertEqual(owner.result().returncode, 3)
         calls = (self.root / "calls").read_text()
         self.assertEqual(calls.count("/task.create"), 2, calls)
