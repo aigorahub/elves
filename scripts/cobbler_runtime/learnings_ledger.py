@@ -91,7 +91,30 @@ def history_path(path: Path) -> Path:
 
 
 def _lock_path(path: Path) -> Path:
-    return path.with_name(f".{path.name}.lock")
+    # Every extension sharing <stem>-history.jsonl must serialize on the
+    # same stable inode. Keep the original lock name for Markdown files.
+    return path.with_name(f".{path.stem}.md.lock")
+
+
+def _fenced_lines(lines: list[str]) -> set[int]:
+    """Markdown examples are opaque to every ledger scanner."""
+    fenced = set()
+    close = None
+    for index, raw in enumerate(lines):
+        line = raw.rstrip("\r\n")
+        if close is not None:
+            fenced.add(index)
+            if close.fullmatch(line):
+                close = None
+            continue
+        opening = re.fullmatch(r" {0,3}(`{3,}|~{3,})(.*)", line)
+        if opening:
+            marker, info = opening.groups()
+            if marker[0] == "`" and "`" in info:
+                continue
+            close = re.compile(r" {0,3}" + marker[0] + "{%d,}" % len(marker) + r"[ \t]*")
+            fenced.add(index)
+    return fenced
 
 
 def _digest_span(lines: list[str]) -> tuple[int, int] | None:
@@ -104,7 +127,10 @@ def _digest_span(lines: list[str]) -> tuple[int, int] | None:
 
     begins: list[int] = []
     ends: list[int] = []
+    fenced = _fenced_lines(lines)
     for index, line in enumerate(lines):
+        if index in fenced:
+            continue
         if line.rstrip("\r\n") == DIGEST_BEGIN:
             begins.append(index)
         elif line.rstrip("\r\n") == DIGEST_END:
@@ -136,10 +162,12 @@ def _newline(lines: list[str]) -> str:
     return next((end for line in lines if (end := _ending(line))), "\n")
 
 
-def _entry_end(lines: list[str], start: int) -> int:
+def _entry_end(lines: list[str], start: int, fenced: set[int]) -> int:
     # Blank lines belong to a bullet only between its indented paragraphs.
     end = start + 1
     for index in range(end, len(lines)):
+        if index in fenced:
+            break
         line = lines[index]
         if not line.strip():
             continue
@@ -164,7 +192,10 @@ def parse_text(text: str) -> ParsedDoc:
     current_section = ""
     freehand = 0
     span = _digest_span(lines)
+    fenced = _fenced_lines(lines)
     for index, raw in enumerate(lines):
+        if index in fenced:
+            continue
         line = raw.rstrip("\r\n")
         if line in (DIGEST_BEGIN, DIGEST_END):
             continue
@@ -186,7 +217,7 @@ def parse_text(text: str) -> ParsedDoc:
                     f"duplicate learning id L{entry_id} at lines "
                     f"{entries[entry_id].line_index + 1} and {index + 1}",
                 )
-            end = _entry_end(lines, index)
+            end = _entry_end(lines, index, fenced)
             entries[entry_id] = Entry(
                 entry_id=entry_id,
                 line_index=index,
@@ -226,7 +257,7 @@ def validate_file(path: Path) -> dict[str, Any]:
         "sections": doc.sections,
         "legacy_mode": not doc.entries,
         "history_path": str(history_path(path)),
-        "recovery_pending": _pending_path(path).exists(),
+        "recovery_pending": _pending_path(path).exists() or _results_path(path).exists(),
         "history_records": _history_record_count(path),
     }
 
@@ -261,13 +292,14 @@ def _section_at(lines: list[str], index: int) -> str:
     """
 
     span = _digest_span(lines)
+    fenced = _fenced_lines(lines)
     section = ""
     for position, line in enumerate(lines):
         if position >= index:
             break
         if line.rstrip("\r\n") in (DIGEST_BEGIN, DIGEST_END):
             continue
-        if _digest_interior(position, span):
+        if position in fenced or _digest_interior(position, span):
             continue
         heading = HEADING_RE.match(line)
         if heading:
@@ -327,6 +359,10 @@ def _pending_path(path: Path) -> Path:
     return path.with_name(f".{path.name}.pending.json")
 
 
+def _results_path(path: Path) -> Path:
+    return path.with_name(f".{path.name}.recovered.json")
+
+
 def _hash(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
@@ -345,7 +381,7 @@ def _with_rows(history: str, records: list[dict[str, Any]]) -> str:
 
 
 def _append_history_rows(path: Path, records: list[dict[str, Any]]) -> None:
-    # Replace the bounded file under the document lock so an interrupted
+    # Replace the bounded file under the shared history lock so an interrupted
     # multi-edit append cannot leave a partial row or half a batch.
     _atomic_write(history_path(path), _with_rows(_history_text(path), records))
 
@@ -354,6 +390,7 @@ def _commit(path: Path, before: str, after: str, rows: list[dict[str, Any]],
             request: str, result: dict[str, Any]) -> dict[str, Any]:
     history = _history_text(path)
     pending = _pending_path(path)
+    rows = [dict(row, document=path.name) for row in rows]
     intent = {
         "before": _hash(before), "after": _hash(after),
         "history": _hash(history), "appended": _hash(_with_rows(history, rows)),
@@ -366,27 +403,62 @@ def _commit(path: Path, before: str, after: str, rows: list[dict[str, Any]],
     return result
 
 
-def _recover(path: Path, request: str | None = None) -> dict[str, Any] | None:
-    """Under the document lock, finish exactly the rows for the installed bytes."""
+def _finish_pending(path: Path) -> None:
     pending = _pending_path(path)
-    if not pending.exists():
-        return None
     intent = json.loads(pending.read_bytes())
+    if any(row.get("document", path.name) != path.name for row in intent["rows"]):
+        raise LedgerError("learnings_recovery_conflict", f"Wrong document for {pending}")
     current = hashlib.sha256(path.read_bytes()).hexdigest()
     history = _history_text(path)
     state = (current, _hash(history))
     if state == (intent["before"], intent["history"]):
         # No replacement took effect. A retry can start from the original bytes.
         pending.unlink()
-        return None
+        return
     if (state == (intent["after"], intent["history"])
             and _hash(_with_rows(history, intent["rows"])) == intent["appended"]):
         _append_history_rows(path, intent["rows"])
+        history = _history_text(path)
     elif state != (intent["after"], intent["appended"]):
         raise LedgerError("learnings_recovery_conflict",
                           f"Text or history changed. Preserve {pending} for reconciliation.")
+
+    # A different writer can finish this transaction, but only the matching
+    # retry can consume its result. Save it before releasing the journal.
+    saved = _results_path(path)
+    results = json.loads(saved.read_bytes()) if saved.exists() else {}
+    results[intent["request"]] = {"result": intent["result"], "length": len(history),
+                                   "prefix": intent["appended"]}
+    _atomic_write(saved, json.dumps(results, sort_keys=True))
     pending.unlink()
-    return intent["result"] if request == intent["request"] else None
+
+
+def _recover(path: Path, request: str | None = None) -> dict[str, Any] | None:
+    """Finish any interrupted append before changing the shared history."""
+    # Existing journals use the full file name. A second extension must
+    # finish the first writer's rows before it can advance the history.
+    suffix = ".pending.json"
+    for pending in path.parent.iterdir():
+        if pending.name.startswith("." + path.stem) and pending.name.endswith(suffix):
+            name = pending.name[1:-len(suffix)]
+            if name and Path(name).stem == path.stem:
+                _finish_pending(path.with_name(name))
+
+    saved = _results_path(path)
+    if request is None or not saved.exists():
+        return None
+    results = json.loads(saved.read_bytes())
+    if request not in results:
+        return None
+    receipt = results.pop(request)
+    if _hash(_history_text(path)[:receipt["length"]]) != receipt["prefix"]:
+        raise LedgerError("learnings_recovery_conflict",
+                          f"History changed. Preserve {saved} for reconciliation.")
+    if results:
+        _atomic_write(saved, json.dumps(results, sort_keys=True))
+    else:
+        saved.unlink()
+    return receipt["result"]
 
 
 def _render_created_line(
@@ -403,8 +475,11 @@ def _ensure_section_heading(lines: list[str], section: str) -> list[str]:
     """Append ``## section`` at EOF when missing (never reorders existing content)."""
 
     span = _digest_span(lines)
+    fenced = _fenced_lines(lines)
     for index, line in enumerate(lines):
-        if not _digest_interior(index, span) and (heading := HEADING_RE.match(line)):
+        if index in fenced or _digest_interior(index, span):
+            continue
+        if heading := HEADING_RE.match(line):
             if heading.group(1) == section:
                 return lines
     result = list(lines)
@@ -431,7 +506,12 @@ def _section_insert_index(doc: ParsedDoc, section: str) -> int:
     heading_index = None
     last_content = None
     boundary = len(doc.lines)
+    fenced = _fenced_lines(doc.lines)
     for index, line in enumerate(doc.lines):
+        if index in fenced:
+            if in_section:
+                last_content = index
+            continue
         if line.rstrip("\r\n") in (DIGEST_BEGIN, DIGEST_END):
             if in_section:
                 last_content = index
@@ -516,13 +596,15 @@ def ensure_digest_block(lines: list[str]) -> list[str]:
 
     if _digest_span(lines) is not None:
         return lines
+    fenced = _fenced_lines(lines)
     try:
-        anchor = next(i for i, line in enumerate(lines) if line.rstrip("\r\n") == "---") + 1
+        anchor = next(i for i, line in enumerate(lines)
+                      if i not in fenced and line.rstrip("\r\n") == "---") + 1
     except StopIteration:
         # aigorahub/elves#249: no separator — place the digest right after the
         # title/intro block (before the first `##` section) instead of at EOF.
         anchor = next(
-            (i for i, line in enumerate(lines) if line.startswith("## ")),
+            (i for i, line in enumerate(lines) if i not in fenced and line.startswith("## ")),
             len(lines),
         )
     block = ["", f"## {DIGEST_HEADING}", "", DIGEST_BEGIN, DIGEST_END]
@@ -749,6 +831,13 @@ def _rollback_target(path: Path) -> dict[str, Any]:
             continue
         if row.get("record_id") in rolled_back:
             continue
+        if "document" in row:
+            if row["document"] != path.name:
+                continue
+        elif any(other.stem == path.stem and other != path and other.is_file()
+                 for other in path.parent.iterdir()):
+            raise LedgerError("learnings_rollback_conflict",
+                              "Legacy history has no document name. Verify which file owns this row.")
         target = row
         break
     if target is None:
@@ -798,8 +887,10 @@ def rollback_last(path: Path, *, run_id: str | None = None) -> dict[str, Any]:
                     ):
                         candidate = None
                     if candidate is not None:
-                        remaining = parse_text(_serialize(lines, doc.trailing_newline))
-                        if any(e.line_index < candidate < e.end_index for e in remaining.entries.values()):
+                        # A new digest can shift the coordinate into a freehand
+                        # paragraph or a code example in the same section.
+                        fenced = _fenced_lines(lines)
+                        if candidate in fenced or _entry_end(lines, candidate - 1, fenced) > candidate:
                             candidate = None
                     insert_at = candidate
                 if insert_at is None:
@@ -869,8 +960,9 @@ def migrate_file(path: Path) -> dict[str, Any]:
             next_id = max(doc.entries, default=0) + 1
             assigned = 0
             current_section = ""
+            fenced = _fenced_lines(lines)
             for index, line in enumerate(lines):
-                if _digest_interior(index, span):
+                if index in fenced or _digest_interior(index, span):
                     continue
                 heading = HEADING_RE.match(line)
                 if heading:

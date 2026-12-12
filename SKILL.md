@@ -994,13 +994,15 @@ evidence pointer (execution-log entry or commit) and may record an `(expect: …
 note; retire moves entries under Retired Learnings (creating that section at EOF when missing),
 never deletes; every applied edit appends before/after to the tracked `learnings-history.jsonl`
 sidecar with inverse-edit rollback (**one history row per edit** — one `rollback` undoes only
-the latest reversible row). The ledger locks selection and writing together. It treats indented
+the latest reversible row for this file). Files that share a history use one lock.
+The ledger ignores fenced Markdown examples. It treats indented
 continuations as part of an entry and preserves line endings. Read the bounded `## Digest` first
 at orient, then pull full entries on demand. Freehand dated learnings stay valid. Migration is
 explicit and idempotent. The ledger never reflows, reorders, or rewrites content it did not edit.
 
 If `learnings validate` reports `recovery_pending`, retry the interrupted command with the same
-arguments. Keep the adjacent pending file until recovery finishes. See
+arguments and run ID. Preserve the pending file and any recovered result until
+the matching retry collects it. See
 [learning recovery](references/learnings-template.md#ledger-ids-history-rollback-digest).
 
 ## v2.24 run tools (host-neutral)

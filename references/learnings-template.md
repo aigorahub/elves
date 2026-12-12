@@ -61,7 +61,12 @@ Id-tagged entries are managed by the learnings ledger
   edit with `rollback_of` provenance.
 - **Rollback is per history row, not per apply batch.** A multi-edit `learnings apply` writes one
   history row per edit; one `learnings rollback` undoes only the most recent non-rolled-back row.
-  Repeat rollback to walk further back.
+  Repeat rollback to walk further back in that file. Files such as `notes.md` and
+  `notes.txt` share `notes-history.jsonl` and one lock. Each new row records its
+  `document` name. Use the current helper for shared histories. For older rows
+  without a name, verify which document owns the row before resolving ambiguity.
+- The ledger ignores fenced examples, including their headings, bullets and digest
+  markers. Adding the first digest preserves indented freehand paragraphs during undo.
 - Indent continuation lines under the bullet. Update and retire include the whole entry,
   including blank lines between indented paragraphs. Rollback checks the full text and section
   before restoring the saved entry. It accepts older single-line history. Use the current
@@ -71,9 +76,11 @@ Id-tagged entries are managed by the learnings ledger
   installs the complete history. `learnings validate` reports `recovery_pending` without
   changing either file. After a stop, retry the same command with the original arguments
   and run ID. The next writer checks both files. It discards an uninstalled edit, completes
-  missing history or recognizes rows already present. A matching retry returns the saved
-  result. If either file has diverged, keep all three files and reconcile the changes before
-  retrying. Do not commit the pending file.
+  missing history or recognizes rows already present. If a different writer finishes the
+  entry, `.learnings.md.recovered.json` retains the result. The matching retry verifies
+  the history prefix and collects that result once, even after a later edit or digest.
+  If the evidence conflicts, preserve all files and reconcile before retrying. Keep the
+  pending and recovered files local.
 - A bounded `## Digest` block (at most 40 one-line entries) is regenerated only between its
   HTML-comment markers. Read the digest first at orient; pull full entries on demand.
 - Freehand dated bullets (`- [YYYY-MM-DD] …`) remain fully valid. Ledger edit verbs refuse on an
