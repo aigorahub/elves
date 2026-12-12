@@ -3886,14 +3886,28 @@ def resolve_worker_effort(
     )
 
 
-def _check_checkpoint_capacity(count: int, adapter: str) -> None:
-    # Devin discovery also records the session ID in the event log.
-    capacity = MAX_HIGH_RISK_CHECKPOINTS - (1 if adapter == "devin-cli" else 0)
-    if count > capacity:
+def _check_checkpoint_capacity(checkpoints, adapter: str, session_id: str, branch: str) -> None:
+    # Reserve a bounded line for each host event, including the first
+    # discovery failure and the later successful Devin receipt. Repeated
+    # preparation and discovery do not consume another slot.
+    discovery = 2 if adapter == "devin-cli" else 0
+    capacity = MAX_HIGH_RISK_CHECKPOINTS - discovery
+    if len(checkpoints) > capacity:
         raise ValidationIssue(
             "full_run_high_risk_checkpoints_invalid",
             f"At most {capacity} checkpoint rows fit alongside the required host events",
         )
+    # Every checkpoint repeats the exact branch and session. Count their
+    # JSON bytes, including escapes and the newline, before publishing state.
+    envelope = {"timestamp": _utc_now(), "session_id": session_id, "branch": branch,
+                "head": "0" * 40, "batch": 1, "type": "high_risk_checkpoint",
+                "summary": "", "checkpoint_id": ""}
+    row = len(json.dumps(envelope, separators=(",", ":"))) + 1
+    sizes = [row + len(json.dumps(key)) - 2 for key in checkpoints]
+    if (max(sizes, default=0) > MAX_EVENT_LINE_BYTES
+            or sum(sizes) + (2 + discovery) * MAX_EVENT_LINE_BYTES > MAX_EVENT_FILE_BYTES):
+        raise ValidationIssue("full_run_high_risk_checkpoints_invalid",
+                              "Required checkpoint records exceed the event byte budget")
 
 
 @_locked_full_run
@@ -4017,7 +4031,7 @@ def prepare_full_run(
             "Full-run packet contains duplicate stable acceptance definitions",
             path=str(packet_path),
         )
-    _check_checkpoint_capacity(len(staged_high_risk_checkpoints), adapter_name)
+    _check_checkpoint_capacity(staged_high_risk_checkpoints, adapter_name, sid, branch)
     if len(staged_high_risk_checkpoints) != len(set(staged_high_risk_checkpoints)):
         raise ValidationIssue(
             "full_run_high_risk_checkpoints_invalid",
@@ -4303,6 +4317,15 @@ def _append_event(
     )
     if errors:
         raise ValidationIssue("full_run_event_invalid", "; ".join(errors))
+    # Only one preparation and the first discovery failure
+    # belong to this attempt. A restart without launch keeps the same log.
+    if event["type"] in {"run_started", "devin_capture_failed"}:
+        prior, _ = _read_events(
+            events_path, expected_session_id=event["session_id"], expected_branch=event["branch"],
+            repo_root=repo_root, allow_partial_final=True,
+        )
+        if any(item.get("type") == event["type"] for item in prior):
+            return
     payload = json.dumps(dict(event), separators=(",", ":")) + "\n"
     with open_repo_text(repo_root, events_path, mode="a") as handle:
         handle.write(payload)
@@ -5026,7 +5049,8 @@ def launch_full_run(
 
     # Old preparations may have used the entire log for checkpoints.
     _check_checkpoint_capacity(
-        len(set(state.planned_high_risk_checkpoints) - set(state.carried_checkpoints)), state.adapter
+        set(state.planned_high_risk_checkpoints) - set(state.carried_checkpoints),
+        state.adapter, state.session_id, state.branch,
     )
     # This is intentionally the last packet source used before launch. The
     # worker consumes only the private staged copy; source or copy drift blocks

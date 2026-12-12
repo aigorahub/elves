@@ -6092,6 +6092,8 @@ class WorkerEffortAuthorityTests(unittest.TestCase):
             self.assertEqual(resumed.effort, "low")
             self.assertTrue(resumed.effort_explicit)
             self.assertFalse(resumed.create_session)
+            log = full_run_root(repo, resumed.session_id) / "events.jsonl"
+            self.assertEqual(len(log.read_bytes().splitlines()), 1)
 
     def test_flagless_resume_prepare_over_default_stays_default(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -6796,6 +6798,18 @@ class FullRunLifecycleTests(unittest.TestCase):
                 prepare_full_run(self.repo, **kwargs)
                 state = load_state(self.repo, session)
                 self.assertEqual(len(state.planned_high_risk_checkpoints), count)
+
+    def test_long_branch_cannot_fit_all_checkpoint_rows(self):
+        branch = "/".join(["a" * 180] * 3)
+        subprocess.run(["git", "branch", "-m", branch], cwd=self.repo, check=True)
+        self.packet.write_text("# packet\n\n" + "".join(
+            f"- High-risk checkpoint: c{n}\n" for n in range(full_run_module.MAX_EVENT_LINES - 2)))
+        with self.assertRaises(ValidationIssue) as ctx:
+            prepare_full_run(
+                self.repo, session_id=self.session, branch=branch, start_head=self.start_head,
+                worktree=self.repo, packet_path=self.packet, adapter="fixture", fixture_script=self.worker,
+            )
+        self.assertEqual(ctx.exception.code, "full_run_high_risk_checkpoints_invalid")
 
     def test_packet_can_stage_more_than_64_unique_checkpoints(self):
         checkpoints = [f"check-{n}" for n in range(65)]
@@ -9856,6 +9870,20 @@ class FullRunLifecycleTests(unittest.TestCase):
         self.assertEqual(outside.read_text(encoding="utf-8"), "leave-me-alone\n")
         self.assertFalse(target.is_symlink())
         self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+
+    def test_repeated_devin_discovery_preserves_room_for_the_receipt(self):
+        log = full_run_root(self.repo, self.session) / "events.jsonl"
+        log.parent.mkdir(parents=True, exist_ok=True)
+        event = dict(timestamp=full_run_module._utc_now(), session_id=self.session,
+                     branch=self.branch, head=self.start_head, batch=0,
+                     type="devin_capture_failed", summary="No listing")
+        for _ in range(3):
+            full_run_module._append_event(log, event, repo_root=self.repo)
+        full_run_module._append_event(
+            log, dict(event, type="devin_session_captured", summary="Found session",
+                      provider_session_id="devin-sess-123", candidate_count=1), repo_root=self.repo)
+        self.assertEqual([json.loads(line)["type"] for line in log.read_bytes().splitlines()],
+                         ["devin_capture_failed", "devin_session_captured"])
 
     def test_devin_host_capture_event_may_follow_worker_terminal_event(self) -> None:
         base = {

@@ -79,7 +79,7 @@ class PreflightWorktreeTests(unittest.TestCase):
             "initial",
         )
         remote = self.root / "remote.git"
-        self.run_git(self.root, "init", "--bare", str(remote))
+        self.run_git(self.root, "init", "--bare", "--initial-branch=main", str(remote))
         self.run_git(repo, "remote", "add", "origin", str(remote))
         if push_main:
             self.run_git(repo, "push", "-u", "origin", "main")
