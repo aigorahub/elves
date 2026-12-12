@@ -226,7 +226,9 @@ try:
             except (ShortcutCancelled, subprocess.TimeoutExpired) as exc:
                 # A blocked output pipe can interrupt delivery before the
                 # captured provider diagnostics reach the user.
-                exc.stderr = (proc.stderr or "").encode("utf-8")[-DIAGNOSTIC_TAIL_BYTES:]
+                # Capture already has a byte budget. Redact the whole value
+                # before clipping or a partial credential can survive.
+                exc.stderr = (proc.stderr or "").encode("utf-8")
                 raise
 
         proc = run_bounded(
