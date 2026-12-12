@@ -1826,6 +1826,8 @@ class FullRunReportValidationTests(unittest.TestCase):
                     )
                 report_path.write_bytes(b"{}")
                 self.assertIn("missing report field: run_id", attempt()["refused_reasons"])
+                report_path.write_text(json.dumps(dict(prior, acceptance=None)))
+                self.assertIn("acceptance must be a list", attempt()["refused_reasons"])
                 report_path.write_text(json.dumps(prior))
                 self.assertFalse(attempt()["acceptance"][0]["met"])
                 prior["acceptance"] = []
@@ -1841,6 +1843,12 @@ class FullRunReportValidationTests(unittest.TestCase):
                 )
                 self.assertFalse(unproved["ok"])
                 self.assertFalse(unproved["acceptance"][0]["met"])
+                def lose_response(repo, session, value):
+                    report_path.write_text(json.dumps(value))
+                    raise OSError("host stopped before state save")
+                with mock.patch.object(full_run_module, "write_report", side_effect=lose_response):
+                    with self.assertRaisesRegex(OSError, "host stopped"):
+                        attempt()
                 result = reconstruct_missing_report(
                     repo,
                     session_id=state.session_id,
