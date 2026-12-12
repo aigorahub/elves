@@ -81,6 +81,22 @@ def monitor_full_run(
         with ExitStack() as locks:
             locks.enter_context(_full_run_lock(repo_root, session_id))
 
+            def commit_ack(state):
+                nonlocal acknowledge_high_risk_checkpoint, acknowledge_remote_ref_delta
+                # Reconciliation reloads state after dropping this lock. Publish
+                # both decisions with their replay markers before releasing it.
+                persisted = load_state(repo_root, session_id)
+                if acknowledge_high_risk_checkpoint is not None:
+                    persisted.acknowledged_high_risk_checkpoints = state.acknowledged_high_risk_checkpoints
+                    persisted.pending_high_risk_checkpoint = state.pending_high_risk_checkpoint
+                if acknowledge_remote_ref_delta is not None:
+                    persisted.protected_refs = state.protected_refs
+                    persisted.pending_remote_ref_delta = None
+                persisted.accepted_facts = list(state.accepted_facts)
+                save_state(repo_root, persisted)
+                # A later overlapping read can retry the observation, never the grant.
+                acknowledge_high_risk_checkpoint = acknowledge_remote_ref_delta = None
+
             def observe(call, *args, **kwargs):
                 # Network reads can outlast the writer lock budget. Compare the exact
                 # durable state, including attempt and acknowledgements, on return.
@@ -96,7 +112,7 @@ def monitor_full_run(
             try:
                 return _monitor_once(repo_root, session_id, stale_after_seconds,
                                      acknowledge_high_risk_checkpoint, acknowledge_remote_ref_delta,
-                                     depth, force_full, observe)
+                                     depth, force_full, observe, commit_ack)
             except _PollChanged:
                 if acknowledge_high_risk_checkpoint or acknowledge_remote_ref_delta:
                     raise ValidationIssue("full_run_ack_changed", "Recheck the current pending fact")
@@ -104,7 +120,7 @@ def monitor_full_run(
 
 
 def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_risk_checkpoint,
-                  acknowledge_remote_ref_delta, depth, force_full, observe):
+                  acknowledge_remote_ref_delta, depth, force_full, observe, commit_ack):
     _refresh_helpers()
     state = load_state(repo_root, session_id)
     if state.resume_archive:
@@ -528,7 +544,8 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
                         key=key,
                         payload={
                             "confidence": event_signal["confidence"],
-                            "unsure_about": list(event_signal["unsure_about"] or []),
+                            "unsure_about": event_signal["unsure_about"],
+                            "unsure_about_count": event_signal["unsure_about_count"],
                             "has_confidence": event_signal["confidence"] is not None,
                             "has_unsure_answer": (
                                 event_signal["unsure_about"] is not None
@@ -724,13 +741,9 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
             else:
                 rebaselined[ref] = row["after"]
         state.protected_refs = rebaselined
-        # Reconcile later in this poll reads the state file, so the acknowledged
-        # baseline is written now, apart from this poll's other changes.
-        persisted = load_state(repo_root, session_id)
-        persisted.protected_refs = rebaselined
-        persisted.accepted_facts = list(state.accepted_facts)
-        save_state(repo_root, persisted)
         remote_delta = {}
+    if acknowledge_high_risk_checkpoint is not None or acknowledge_remote_ref_delta is not None:
+        commit_ack(state)
     remote_read_ok = remote_delta is not None
     if remote_read_ok:
         cache["last_remote_audit_at"] = _utc_now()
@@ -854,6 +867,9 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
                     hb_dt = datetime.fromisoformat(hb.replace("Z", "+00:00"))
                     age = (datetime.now(timezone.utc) - hb_dt).total_seconds()
                     if age > max(0, stale_after_seconds):
+                        if (event_signature is not None
+                                and event_signature != _event_log_signature(Path(repo_root), events_path)):
+                            raise _PollChanged
                         state.status = "stale"
                         state.next_action = "driver_wake_stale_heartbeat"
                 except ValueError:
@@ -1118,8 +1134,7 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
         "chat_update_policy": PARKED_MONITOR_UPDATE_POLICY,
         "chat_update_recommended": chat_update_recommended,
         "unchanged_healthy_poll_silent": unchanged_healthy_poll_silent,
-        "material_transition": material_state_change or state.status not in {"healthy", "stale"}
-        or (state.status == "healthy" and state.next_action != "parked_monitor"),
+        "material_transition": material_state_change or state.status not in {"healthy", "stale"},
         "monitor_depth": resolved_depth,
         "remote_all_ref_audit": audit_remote,
         "remote_ref_delta": state.pending_remote_ref_delta,
@@ -1324,10 +1339,7 @@ def await_full_run(
                     return result
             except Exception:  # noqa: BLE001 — non-security display remains best-effort
                 pass
-        material = bool(
-            observed.get("material_transition")
-            or (observed.get("state") != "stale" and not observed.get("unchanged_healthy_poll_silent"))
-        )
+        material = bool(observed.get("material_transition"))
         if material:
             result = dict(observed)
             result["awaited"] = True

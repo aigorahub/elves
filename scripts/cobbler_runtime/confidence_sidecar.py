@@ -109,6 +109,9 @@ def write_confidence_sidecar(
         "source": str(payload.get("source") or "unknown")[:64],
         "authority": "triage_only",
     }
+    if payload.get("unsure_about") is None and payload.get("unsure_about_count") is not None:
+        body.pop("unsure_about")
+        body["unsure_about_count"] = payload["unsure_about_count"]
     from .storage import atomic_write_json
     atomic_write_json(path, body, repo_root=repo_root)
     return path

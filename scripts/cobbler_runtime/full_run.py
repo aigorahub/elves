@@ -1066,7 +1066,10 @@ def build_worker_confidence_review_context(
                 ),
             )
 
+    proved_heads = {final_head, *_report_commit_shas(report)}
     for event in events:
+        if event.get("head") not in proved_heads and (event_evidence_partial or "head" in event):
+            continue
         if event.get("type") not in {"batch_complete", "run_complete"}:
             continue
         batch_value = event.get("batch")
@@ -1101,9 +1104,12 @@ def build_worker_confidence_review_context(
                     if not isinstance(data, Mapping):
                         continue
                     if (data.get("session_id") != session_id
-                            or data.get("head") not in {final_head, *_report_commit_shas(report)}):
+                            or data.get("head") not in proved_heads):
                         continue
                     label = str(data.get("key") or path.stem)
+                    number = _batch_number_from_label(label)
+                    if number is not None:
+                        label = report_label_by_number.get(number, label)
                     if not data.get("has_unsure_answer"):
                         data = {k: v for k, v in data.items() if k != "unsure_about"}
                     candidate = _confidence_candidate(
