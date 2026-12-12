@@ -399,6 +399,10 @@ print(json.dumps(reply))
 
         with patch.object(self.adapter, "call", side_effect=protocol):
             self.assertEqual(self.adapter.checkpoint("before-review")["unresolved"], ["m1"])
+            with self.assertRaises(ValidationIssue) as unknown:
+                self.adapter.reconcile("typo", "consumed")
+            self.assertEqual(unknown.exception.code, "team_callback_message_missing")
+            self.assertEqual(self.adapter.status()["inbox"], [])
             with self.assertRaises(ValidationIssue):
                 self.adapter.reconcile("m1", "consumed")
         restarted = CallbackAdapter(self.config, self.root / "runtime")

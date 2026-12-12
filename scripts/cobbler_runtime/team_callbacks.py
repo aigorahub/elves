@@ -212,6 +212,11 @@ class CallbackAdapter:
                 else:
                     db.execute('INSERT INTO inbox VALUES (?,?,?,NULL)', (mid,encoded,'received'))
             unresolved = set(payload.get('unresolved', []))
+            # A lost receive reply leaves only the transport's unresolved
+            # IDs. A typo must not create a decision that can never settle.
+            for mid in unresolved:
+                if isinstance(mid, str) and mid:
+                    db.execute("INSERT OR IGNORE INTO metadata VALUES (?,?)", ('claim:' + mid, mid))
             ready = [json.loads(row[0]) for row in db.execute("SELECT message FROM inbox WHERE status='received' ORDER BY rowid LIMIT 20") if json.loads(row[0])['message_id'] not in unresolved]
         for mid, receipt in acknowledgements:
             self._ack(mid, receipt)
@@ -257,6 +262,9 @@ class CallbackAdapter:
                     return {'message_id': mid, 'status': 'consumed', 'duplicate': True}
                 decision = json.dumps({'outcome': outcome, 'source': 'reconcile'}, sort_keys=True)
                 if row is None:
+                    known = db.execute("SELECT value FROM metadata WHERE key=?", ('claim:' + mid,)).fetchone()
+                    if known != (mid,):
+                        raise fail('team_callback_message_missing', 'Checkpoint the unresolved claim before reconciliation')
                     # Receive may have claimed the ID without returning its
                     # body. Record the decision without inventing a receipt.
                     db.execute("INSERT INTO inbox VALUES (?,?,'decided',?)",
@@ -270,6 +278,7 @@ class CallbackAdapter:
                 raise fail('team_callback_receipt', 'Expected confirmation for the reconciled message')
             with self.db() as db:
                 db.execute("UPDATE inbox SET status='consumed' WHERE id=? AND status='decided'", (mid,))
+                db.execute("DELETE FROM metadata WHERE key=?", ('claim:' + mid,))
         return reply
 
     def status(self):

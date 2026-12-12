@@ -190,8 +190,8 @@ the acknowledgement. A parked driver cannot consume or reconcile. The
 inspect actual effects with
 `team inspect --message-id ID` and the relevant external tool. Use `team reconcile
 --message-id ID --outcome consumed` or `retry` only after that inspection. The consumed outcome stores
-the local decision first. If the receive reply was lost, the inbox records
-only the ID and decision. Retry the same reconciliation after a lost reply.
+the local decision first. If the receive reply was lost, run a checkpoint to confirm the unresolved ID.
+The inbox then records only that ID and the decision. Retry the same reconciliation after a lost reply.
 A matching confirmation closes that inbox row.
 A missing or mismatched confirmation leaves the decision pending. Never
 repeat a launch, PR action, permission response, or integration because a prompt
