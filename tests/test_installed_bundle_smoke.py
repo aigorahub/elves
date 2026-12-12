@@ -207,6 +207,10 @@ class InstalledBundleSmokeTests(unittest.TestCase):
                     failures, _ = self.smoke._validate_installed_document_contract(bundle)
                     self.assertTrue(any("sync_installed_skills.py" in failure for failure in failures))
 
+            doc.write_text('bash "$ELVES_SKILL_ROOT/scripts/unshipped.sh"')
+            failures, _ = self.smoke._validate_installed_document_contract(bundle)
+            self.assertTrue(any("unshipped.sh" in failure for failure in failures))
+
     def test_installed_document_contract_rejects_repo_only_command(self) -> None:
         contract = "\n".join(self.smoke.INSTALLED_PATH_CONTRACT_PHRASES)
         with tempfile.TemporaryDirectory() as tmpdir:
