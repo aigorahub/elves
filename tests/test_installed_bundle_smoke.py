@@ -203,6 +203,9 @@ class InstalledBundleSmokeTests(unittest.TestCase):
             doc.parent.mkdir()
             for token in ('$ELVES_SKILL_ROOT', '${ELVES_SKILL_ROOT}'):
                 with self.subTest(token=token):
+                    doc.write_text(f'python3 "{token}"/scripts/sync_installed_skills.py --apply --target omp')
+                    failures, _ = self.smoke._validate_installed_document_contract(bundle)
+                    self.assertTrue(any("sync_installed_skills.py" in failure for failure in failures))
                     doc.write_text(f'python3 "{token}/scripts/sync_installed_skills.py" --apply --target omp')
                     failures, _ = self.smoke._validate_installed_document_contract(bundle)
                     self.assertTrue(any("sync_installed_skills.py" in failure for failure in failures))

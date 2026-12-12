@@ -162,6 +162,18 @@ class TransientFailureScopingTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 7)
         self.assertFalse(result.transient_transport_failure)
 
+    def test_quota_signal_belongs_to_the_active_provider(self):
+        self.assertEqual(native_worker.provider_error_class(
+            {"type": "error", "errorType": "rate_limit"}), "provider_quota")
+        with tempfile.TemporaryDirectory() as raw:
+            _, result = _phase_worker(
+                Path(raw), preset_session_id="active",
+                script_body="""
+                print('{"type":"error","thread_id":"other","message":"quota exceeded"}')
+                raise SystemExit(7)
+                """)
+            self.assertFalse(result.transient_transport_failure)
+
     def test_single_phase_retains_provider_stop_and_exact_session(self):
         for message, cause in [("weekly usage limit reached", "provider_quota"),
                                ("insufficient_quota", "provider_quota"),

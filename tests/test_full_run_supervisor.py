@@ -7819,7 +7819,8 @@ class FullRunLifecycleTests(unittest.TestCase):
                 root = full_run_root(self.repo, self.session)
                 transcript = root / "transcript.log"
                 transcript.write_text(json.dumps(dict(type="error", message=message, detail="private text")) +
-                                      "\n" + json.dumps(dict(type="log", message="quota exceeded")) + "\n")
+                                      "\n" + json.dumps(dict(type="log", message="quota exceeded")) + "\n" +
+                                      json.dumps(dict(type="error", message="stream disconnected")) + "\n")
                 m.write_exit_record(root, dict(session_id=self.session, attempt=state.attempt,
                     pid=state.pid, pgid=state.pgid, fingerprint=state.fingerprint, exit_code=7,
                     supervision_marker=m._descendant_supervision_marker(state), descendants_absent=True,

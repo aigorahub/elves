@@ -2250,6 +2250,10 @@ class StaleQualificationEvidenceTests(unittest.TestCase):
 
     def test_recorded_route_evidence_must_be_internally_honest(self) -> None:
         dishonest = [
+            self._payload(route_change_evidence=[]),
+            self._payload(route_change_evidence="observed_effective_model",
+                          observed_execution_route={"model": "different", "effort": None,
+                                                    "source": "codex_resume_model_notice"}),
             # An unobserved tier naming a model it never observed.
             self._payload(
                 observed_execution_route={
