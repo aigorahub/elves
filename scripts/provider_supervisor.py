@@ -282,8 +282,28 @@ def current_records():
         return {}, set(), None
     return records, marked, scanner_pid
 
+def save_descendants():
+    # Preserve observed detached children if the supervisor dies before its
+    # exit record. This is a liveness veto, never permission to send a signal.
+    tmp = ".supervised.%s.%s" % (os.getpid(), time.time_ns())
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=runtime_fd)
+    try:
+        with os.fdopen(fd, "w") as stream:
+            json.dump({"session_id": session_id, "attempt": attempt,
+                       "processes": known_identities}, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, "supervised.json", src_dir_fd=runtime_fd, dst_dir_fd=runtime_fd)
+    finally:
+        try:
+            os.unlink(tmp, dir_fd=runtime_fd)
+        except FileNotFoundError:
+            pass
+
+
 def scan_alive():
     global supervision_error
+    previous = known_identities.copy()
     records, marked, scanner_pid = current_records()
     if supervision_error is not None:
         return set()
@@ -322,6 +342,11 @@ def scan_alive():
             continue
         known_identities[pid] = started
         historical_pids.add(pid)
+    if previous != known_identities:
+        try:
+            save_descendants()
+        except OSError:
+            supervision_error = "descendant_journal_unavailable"
     return {
         pid for pid, started in known_identities.items()
         if pid in records and records[pid][2] != "Z" and records[pid][4] == started

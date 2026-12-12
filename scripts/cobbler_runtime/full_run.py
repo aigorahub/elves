@@ -2114,9 +2114,10 @@ def _process_start_time(pid: int) -> str | None:
     try:
         stat_path = Path(f"/proc/{pid}/stat")
         if stat_path.is_file():
-            fields = stat_path.read_text().split()
-            if len(fields) >= 22:
-                return fields[21]
+            # A Linux comm field can include spaces and closing parentheses.
+            fields = stat_path.read_text().rsplit(")", 1)[-1].split()
+            if len(fields) >= 20:
+                return fields[19]
     except OSError:
         pass
     try:
@@ -4493,7 +4494,7 @@ def _archive_and_reset_resume_attempt(
 ) -> None:
     root = full_run_root(repo_root, state.session_id)
     archive = root / "attempts" / f"attempt-{state.attempt:04d}"
-    names = ("events.jsonl", "report.json", "exit_record.json", "supervisor.fingerprint.json",
+    names = ("events.jsonl", "report.json", "exit_record.json", "supervisor.fingerprint.json", "supervised.json",
              "worker.fingerprint.json", "worker.pid", "worker.pgid", "transcript.log", STOP_REQUEST_NAME)
     conflict = ValidationIssue("full_run_attempt_archive_exists", f"Conflicting attempt archive: {archive}")
     if state.driver_ack_verifier and not hmac.compare_digest(
@@ -4810,7 +4811,7 @@ def _prepare_resume_attempt(repo_root: Path, state: FullRunState, *, inspect_onl
             "full_run_resume_identity_not_retired",
             "Resume requires prior PID/PGID/fingerprint retirement",
         )
-    lingering = _supervised_alive(state)
+    lingering = _supervised_alive(state) | _recorded_survivors(repo_root, state)
     if not retry and (_pid_alive(int(closed.get("pid") or 0)) or _process_group_alive(closed.get("pgid"))):
         raise ValidationIssue("full_run_resume_process_alive", "Previous process identity is in use")
     if lingering:
@@ -4859,6 +4860,19 @@ def _prepare_resume_attempt(repo_root: Path, state: FullRunState, *, inspect_onl
     if inspect_only:
         return checkpoint
     if retry:
+        staged = root / "supervisor.fingerprint.json"
+        if repo_regular_file_exists(repo_root, staged):
+            # An unlaunched successor cannot have released its start pipe.
+            # Only discard matching metadata after verifying process absence.
+            saved = read_json(staged, repo_root=repo_root)
+            pid, pgid = saved.get("pid"), saved.get("pgid")
+            if (saved.get("session_id") != state.session_id or type(pid) is not int or pid <= 0
+                    or pgid != pid or not saved.get("start_time") or not saved.get("executable")
+                    or _pid_alive(pid) or _process_group_alive(pgid)
+                    or repo_regular_file_exists(repo_root, root / "exit_record.json")
+                    or repo_regular_file_exists(repo_root, root / STOP_REQUEST_NAME)):
+                raise ValidationIssue("full_run_stale_exit_artifact", "Unresolved pending supervisor")
+            _remove_failed_launch_artifacts(repo_root, root)
         _initialize_resume_files(repo_root, state)
     else:
         _archive_and_reset_resume_attempt(repo_root, state, checkpoint_head=checkpoint)
@@ -5409,6 +5423,26 @@ def _settle_recorded_supervisor_exit(
         if time.monotonic() >= deadline:
             return pid_alive, group_alive
         time.sleep(0.01)
+
+
+def _recorded_survivors(repo_root, state):
+    path = full_run_root(repo_root, state.session_id) / "supervised.json"
+    if not repo_regular_file_exists(repo_root, path):
+        return set()
+    data = read_json(path, repo_root=repo_root)
+    if (data.get("session_id") != state.session_id or data.get("attempt") != state.attempt
+            or not isinstance(data.get("processes"), dict)):
+        raise ValidationIssue("full_run_supervision_unverified", "Cannot verify descendant journal")
+    live = set()
+    for key, started in data["processes"].items():
+        if not key.isdecimal() or not 0 < int(key) <= 2**31 - 1 or not isinstance(started, str) or not started:
+            raise ValidationIssue("full_run_supervision_unverified", "Invalid process identity in journal")
+        pid = int(key)
+        if _pid_alive(pid):
+            current = _process_start_time(pid)
+            if not current or " ".join(current.split()) == " ".join(started.split()):
+                live.add(pid)
+    return live
 
 
 def _supervised_alive(state: FullRunState) -> set[int]:
@@ -6583,6 +6617,8 @@ def stop_full_run(
 
     pid_alive = bool(pid and _pid_alive(pid))
     supervised_pids = _supervised_alive(state)
+    if not pid_alive:
+        supervised_pids.update(_recorded_survivors(repo_root, state))
     if not pid_alive and not supervised_pids:
         if exit_record_errors or _process_group_alive(pgid):
             raise ValidationIssue("full_run_fingerprint_mismatch",
