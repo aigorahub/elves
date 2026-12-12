@@ -1171,6 +1171,8 @@ def load_prewalk_capability_evidence(
         "packet_replayed": False,
         "stream_identity_verified": True,
     }
+    if advertised.installed_build_commit is not None:
+        required["installed_build_commit"] = advertised.installed_build_commit
     for key, expected in required.items():
         if data.get(key) != expected:
             raise ValidationIssue(
@@ -1214,6 +1216,7 @@ def load_prewalk_capability_evidence(
         host=advertised.host,
         transport=advertised.transport,
         installed_version=installed_version,
+        installed_build_commit=advertised.installed_build_commit,
         advertised_exact_resume=advertised.advertised_exact_resume,
         advertised_route_override_on_resume=advertised.advertised_route_override_on_resume,
         behaviorally_verified_session_continuity=True,

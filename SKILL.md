@@ -458,7 +458,10 @@ Follow its wait and fallback order. Resume the same worker only when the helper 
 recovery. If the Lantern setup or grant is absent, report the usage block under the existing
 recovery rule. See [saved Codex usage resets](references/adaptive-worker-routing.md#saved-codex-usage-resets).
 Before consuming the re-drive budget for a **substantive** failure, run the deterministic futile
-re-drive guard (`cobbler_agents.py redrive record-failure|evaluate|status`): a re-drive candidate
+re-drive guard (`cobbler_agents.py redrive record-failure|evaluate|status`).
+Use `evaluate --attempt-id` once per failure. Reuse the ID on a lost reply.
+The first failure sets the baseline. Reserve `record-failure` for a prior
+attempt as described in `references/e2e-chat-to-land.md`. A re-drive candidate
 whose worktree fingerprint is identical to the previous substantive failure of the same batch is
 classified `redrive_futile:workspace_unchanged` — it still consumes one unit of the re-drive
 budget, the identical packet is never relaunched, and the driver escalates (split the batch,

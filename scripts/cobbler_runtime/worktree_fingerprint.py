@@ -13,14 +13,13 @@ batch / host-native takeover / hard stop).
 
 Fail-closed asymmetry (locked product decision): any capture error and any
 over-cap tree degrade to ``changed`` — a fingerprint failure can never
-manufacture futility. Transient provider failures never reach this guard;
-their escalating-backoff retries stay budget-exempt.
+manufacture futility. Transient provider failures leave the comparison baseline and budget intact.
 
 The fingerprint is content-addressed and mtime-independent:
 
 - ``git status --porcelain=v1 -z -uall --no-renames`` (operational paths
   excluded) digested as the tree-shape component;
-- ``git diff --binary HEAD`` digested as the tracked-change component;
+- the exact HEAD and its binary diff as the tracked-change component;
 - untracked file contents and symlink targets digested individually in
   sorted order, subject to a total byte cap.
 
@@ -36,8 +35,11 @@ import json
 import os
 import subprocess
 from dataclasses import dataclass, field
+from functools import wraps
 from pathlib import Path
 from typing import Any
+
+from .storage import directory_lock
 
 FINGERPRINT_SCHEMA = 1
 DEFAULT_EXCLUDE_PREFIXES: tuple[str, ...] = (".elves/runtime/",)
@@ -141,11 +143,9 @@ def _hash_untracked(
                         over_cap = True
                         break
                     hasher.update(chunk)
-        except OSError:
-            # A file that disappears or refuses reads mid-capture is material
-            # state we cannot attest; mark it distinctly so the fingerprint
-            # differs from a clean capture of the same tree.
-            hasher.update(b"unreadable")
+        except OSError as exc:
+            # Repeated unreadable files cannot prove identical work.
+            raise FingerprintError(f"Cannot read untracked file {rel}") from exc
         if over_cap:
             break
     return hasher.hexdigest(), total, over_cap
@@ -161,6 +161,7 @@ def capture(
 
     root = Path(repo_root)
     try:
+        head = _run_git(root, ["rev-parse", "--verify", "HEAD"]).strip()
         status_raw = _run_git(
             root,
             ["status", "--porcelain=v1", "-z", "-uall", "--no-renames"],
@@ -180,8 +181,9 @@ def capture(
                 untracked.append(rel)
         status_digest = hashlib.sha256(b"\0".join(sorted(kept))).hexdigest()
 
-        diff_raw = _run_git(root, ["diff", "--binary", "HEAD"])
-        diff_digest = hashlib.sha256(diff_raw).hexdigest()
+        diff_raw = _run_git(root, ["diff", "--binary", head.decode("ascii")])
+        # Two clean commits have an empty diff. Pre-upgrade digests compare as changed.
+        diff_digest = hashlib.sha256(head + b"\0" + diff_raw).hexdigest()
         bytes_hashed = len(diff_raw)
         over_cap = bytes_hashed > byte_cap
 
@@ -192,6 +194,8 @@ def capture(
             )
             bytes_hashed += untracked_bytes
 
+        if head != _run_git(root, ["rev-parse", "--verify", "HEAD"]).strip():
+            return WorktreeFingerprint(error="HEAD moved during capture")
         return WorktreeFingerprint(
             status_digest=status_digest,
             diff_digest=diff_digest,
@@ -310,6 +314,23 @@ def _append_event(repo_root: Path, record: dict[str, Any]) -> None:
             fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
+def _serialized_failure(operation):
+    @wraps(operation)
+    def locked(repo_root, **kwargs):
+        root = Path(repo_root).resolve()
+        # A second delivery can arrive while the first charge is still in flight.
+        with directory_lock(_redrive_dir(root), repo_root=root):
+            return operation(root, **kwargs)
+    return locked
+
+
+def _transient(failure_class: str) -> bool:
+    return failure_class in {"provider_quota", "provider_transport", "transient", "quota"} or (
+        failure_class.startswith("transient:")
+    )
+
+
+@_serialized_failure
 def record_failure(
     repo_root: Path | str,
     *,
@@ -317,8 +338,10 @@ def record_failure(
     failure_class: str,
     fingerprint: WorktreeFingerprint | None = None,
 ) -> dict[str, Any]:
-    """Record a substantive failure's fingerprint for later evaluation."""
+    """Seed an earlier baseline for a later, distinct attempt."""
 
+    if _transient(failure_class):
+        return {"recorded": False, "batch": batch, "failure_class": failure_class}
     root = Path(repo_root)
     current = fingerprint if fingerprint is not None else capture(root)
     state = _load_state(root, batch)
@@ -339,6 +362,7 @@ def record_failure(
     return {"recorded": True, "batch": batch, "fingerprint": current.to_dict()}
 
 
+@_serialized_failure
 def evaluate_redrive(
     repo_root: Path | str,
     *,
@@ -346,19 +370,28 @@ def evaluate_redrive(
     failure_class: str,
     budget: int,
     fingerprint: WorktreeFingerprint | None = None,
+    attempt_id: str | None = None,
 ) -> RedriveDecision:
-    """Classify the next re-drive candidate for ``batch``.
-
-    Every evaluation of a substantive failure consumes one attempt. A futile
-    classification (identical tree, same failure class) forbids relaunching
-    the identical packet and requires escalation regardless of remaining
-    budget; a changed/unavailable tree allows a normal re-drive while budget
-    remains.
-    """
-
+    """Establish the first baseline, then charge each distinct substantive retry."""
     root = Path(repo_root)
-    current = fingerprint if fingerprint is not None else capture(root)
     state = _load_state(root, batch)
+    used = int(state.get("attempts_used", 0))
+    if _transient(failure_class):
+        return RedriveDecision(
+            batch=batch, classification=failure_class, comparison="not_evaluated",
+            attempts_used=used, budget=budget, budget_remaining=max(0, budget - used),
+            relaunch_identical_forbidden=True, escalation_required=False, failure_class=failure_class,
+            gap_packet_line="Verify recovery and resume only the same provider session.",
+        )
+    if attempt_id is not None:
+        if not attempt_id.strip():
+            raise ValueError("A retry receipt needs an exact attempt ID")
+        receipt = state.setdefault("decisions", {}).get(attempt_id)
+        if receipt is not None:
+            if (receipt["batch"], receipt["failure_class"], receipt["budget"]) != (batch, failure_class, budget):
+                raise ValueError("The recorded attempt has a different batch, failure class or budget")
+            return RedriveDecision(**receipt)
+    current = fingerprint if fingerprint is not None else capture(root)
     previous = state.get("last_failure") or {}
     previous_fp = (
         WorktreeFingerprint.from_dict(previous.get("fingerprint", {}))
@@ -374,19 +407,20 @@ def evaluate_redrive(
     same_class = bool(previous) and previous.get("failure_class") == failure_class
     futile = comparison == "identical" and same_class
 
-    attempts = int(state.get("attempts_used", 0)) + 1
+    attempts = used + int(previous_fp is not None)
     state["attempts_used"] = attempts
     state["last_failure"] = {
         "failure_class": failure_class,
         "fingerprint": current.to_dict(),
     }
-    _save_state(root, batch, state)
 
     budget_remaining = max(0, budget - attempts)
     classification = FUTILE_CLASSIFICATION if futile else f"redrive_allowed:{comparison}"
     escalation = futile or attempts >= budget
 
-    if futile:
+    if comparison == "no_prior_failure":
+        gap_line = "First substantive failure. State the proposed correction."
+    elif futile:
         gap_line = (
             "workspace unchanged since the previous failed attempt — do not repeat "
             "the previous approach"
@@ -416,6 +450,9 @@ def evaluate_redrive(
         log_snippet=snippet,
         gap_packet_line=gap_line,
     )
+    if attempt_id is not None:
+        state["decisions"][attempt_id] = decision.to_dict()
+    _save_state(root, batch, state)
     _append_event(root, {"event": "redrive_evaluated", **decision.to_dict()})
     return decision
 

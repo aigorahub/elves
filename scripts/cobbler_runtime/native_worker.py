@@ -1154,6 +1154,7 @@ def qualify_installed_prewalk_transport(
             "host": advertised.host,
             "transport": advertised.transport,
             "installed_version": advertised.installed_version,
+            "installed_build_commit": advertised.installed_build_commit,
             "session_id": session_id,
             "create_exit_code": 0,
             "resume_exit_code": 0,

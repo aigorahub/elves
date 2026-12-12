@@ -473,11 +473,12 @@ def cmd_redrive(args: argparse.Namespace) -> int:
                 batch=args.batch,
                 failure_class=args.failure_class,
                 budget=args.budget,
+                attempt_id=args.attempt_id,
             )
             payload = decision.to_dict()
         else:
             payload = redrive_guard_status(repo_root, batch=args.batch)
-    except OSError as exc:
+    except (OSError, ValueError, StorageError) as exc:
         print(json.dumps({"ok": False, "error": f"redrive state unavailable: {exc}"}))
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True))
@@ -2988,7 +2989,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     redrive_sub = redrive.add_subparsers(dest="redrive_action", required=True)
     for _redrive_name, _redrive_help in (
-        ("record-failure", "Record the current worktree fingerprint for a substantive failure"),
+        ("record-failure", "Seed an earlier failure for comparison with the next attempt"),
         ("evaluate", "Classify the next re-drive candidate against the recorded failure"),
         ("status", "Read-only guard state for one batch"),
     ):
@@ -3000,10 +3001,13 @@ def build_parser() -> argparse.ArgumentParser:
         _redrive_item.add_argument(
             "--failure-class",
             default="substantive",
-            help="Failure class label (transient failures never reach this guard)",
+            help="Failure class label. provider_quota and provider_transport preserve the retry budget",
         )
         _redrive_item.add_argument("--json", action="store_true")
         if _redrive_name == "evaluate":
+            _redrive_item.add_argument(
+                "--attempt-id", help="Stable attempt identity for retrying a lost evaluation response"
+            )
             _redrive_item.add_argument(
                 "--budget", type=int, default=3, help="Re-drive budget (default 3)"
             )

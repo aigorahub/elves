@@ -42,7 +42,8 @@ per-host slash surfaces for them** — do not invent top-level Codex or Grok com
 workflow contracts that mandate them (SKILL.md worker-failure recovery, labor completeness,
 Skill Memory) apply to all four hosts unchanged. Usage is filled only by
 `usage aggregate --records-file`; close and reconcile do not write `usage_observed`.
-See the guide's "v2.24 run tools" section.
+See the guide's "v2.24 run tools" section and `references/e2e-chat-to-land.md`
+for the retry guard and attempt IDs.
 
 The `board` verb uses the same host-neutral CLI for run messages and owner questions.
 See [the run message board contract](references/message-board.md).
