@@ -1858,12 +1858,10 @@ class FullRunReportValidationTests(unittest.TestCase):
                 with mock.patch.object(full_run_module, "write_report", side_effect=lose_response):
                     with self.assertRaisesRegex(OSError, "host stopped"):
                         attempt()
-                result = reconstruct_missing_report(
-                    repo,
-                    session_id=state.session_id,
-                    host_tests_pass=True,
-                    available_facts={"acceptance": {"B1-A1": "host saw expected behavior at tip"}},
-                )
+                with self.assertRaisesRegex(ValidationIssue, "packet binding"):
+                    attempt()
+                with mock.patch.object(full_run_module, "_revalidate_staged_packet_binding"):
+                    result = attempt()
                 self.assertEqual([p.read_bytes() for p in root.glob("report.worker-*.json")], [original])
                 self.assertIn("host_reconstructed", result["review_context"]["review_prompt_block"])
                 self.assertIn("unknown", result["review_context"]["review_prompt_block"])
