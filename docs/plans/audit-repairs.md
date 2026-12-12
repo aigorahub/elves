@@ -130,8 +130,8 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B5-A1] A rejected report fails with its diagnostics. A partial or missing report requires independent proof for each reconstructed row. Unproved or contested rows stay unmet. Keep the original bytes before any replacement. Identify the source and unknown facts in the review prompt.
-- [ ] [B5-A2] A valid omp or Devin report without a captured session ID stays intact and requires identity recovery. A torn final event has one classification across reconcile, await, logs and a fresh monitor. Clean reconstruction still requires ancestry, origin, checkpoints and host test proof.
+- [x] [B5-A1] A rejected report fails with its diagnostics. A partial or missing report requires independent proof for each reconstructed row. Unproved or contested rows stay unmet. Keep the original bytes before any replacement. Identify the source and unknown facts in the review prompt.
+- [x] [B5-A2] A valid omp or Devin report without a captured session ID stays intact and requires identity recovery. A torn final event has one classification across reconcile, await, logs and a fresh monitor. Clean reconstruction still requires ancestry, origin, checkpoints and host test proof.
 
 ### Batch 6 [B6]: An interrupted attempt can resume exactly once.
 
