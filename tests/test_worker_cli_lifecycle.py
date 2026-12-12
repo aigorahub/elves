@@ -260,6 +260,10 @@ class WorkerCliLifecycleTests(unittest.TestCase):
             self.assertEqual(LeaseStore(host).get("repeat").state, LeaseState.EXPORTED)
             denied, _ = self._cli(host, "worker", "import", *args)
             self.assertNotEqual(denied.returncode, 0)
+            other = Path(tmp) / "different-output"
+            denied, _ = self._cli(host, *export[:-1], str(other))
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertFalse(other.exists())
             patch = Path(body["patches"][0])
             original = patch.read_bytes()
             patch.write_bytes(original + b"changed")
@@ -296,10 +300,17 @@ class WorkerCliLifecycleTests(unittest.TestCase):
                 with self.assertRaises(InterruptedError):
                     cobbler_agents.main([*export, str(out)])
             identity = (out / "chain.json").stat().st_ino
+            other = Path(tmp) / "other"
+            denied, _ = self._cli(host, *export, str(other))
+            self.assertNotEqual(denied.returncode, 0)
+            self.assertFalse(other.exists())
+            with mock.patch.object(LeaseStore, "mark_apply_checked", side_effect=InterruptedError):
+                with self.assertRaises(InterruptedError):
+                    cobbler_agents.main([*export, str(out), "--host-apply-check"])
+            self.assertEqual(LeaseStore(host).get("interrupted").state, LeaseState.EXPORTED)
             done, body = self._cli(host, *export, str(out), "--host-apply-check")
             self.assertEqual(done.returncode, 0, body)
             self.assertEqual((out / "chain.json").stat().st_ino, identity)
-            other = Path(tmp) / "other"
             denied, _ = self._cli(host, *export, str(other))
             self.assertNotEqual(denied.returncode, 0)
             self.assertFalse(other.exists())
