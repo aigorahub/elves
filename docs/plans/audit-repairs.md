@@ -334,8 +334,8 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B18-A1] The skill, host adapter, templates, guide and versioned release notes agree. Installed bundles resolve their actual dependencies. Existing installations retain supported records and migrations. No paid call or service activation is needed for proof.
-- [ ] [B18-A2] Trace each open issue and audit finding to its batch, changed paths, exact proof and remaining limitations. Account for PR #327 once. Confirm the existing ancestry check for #326 remains active. Reconcile the draft against the current base before final review.
+- [x] [B18-A1] The skill, host adapter, templates, guide and versioned release notes agree. Installed bundles resolve their actual dependencies. Existing installations retain supported records and migrations. No paid call or service activation is needed for proof.
+- [x] [B18-A2] Trace each open issue and audit finding to its batch, changed paths, exact proof and remaining limitations. Account for PR #327 once. Confirm the existing ancestry check for #326 remains active. Reconcile the draft against the current base before final review.
 
 ## Master Acceptance
 
