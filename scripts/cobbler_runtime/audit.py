@@ -2969,6 +2969,15 @@ def audit_lease_turn(
     )._seal()
 
 
+def _check_export_path(lease: WriterLease, output_dir: Path) -> None:
+    if lease.exported_patch_dir is None:
+        if lease.state.value in {"exported", "apply_checked"}:
+            raise ValidationIssue("export_path_missing", "The exported patch directory is unknown")
+        return
+    if _normalize_export_directory_path(output_dir) != Path(lease.exported_patch_dir):
+        raise ValidationIssue("export_path_immutable", "Use the original patch export directory")
+
+
 def export_binary_patches(
     lease: WriterLease,
     *,
@@ -2976,12 +2985,14 @@ def export_binary_patches(
     chain: Sequence[CommitInfo] | None = None,
     require_audited_pass: bool = True,
     audit_evidence: dict[str, Any] | None = None,
+    lease_store: LeaseStore | None = None,
 ) -> list[Path]:
     """Export binary-safe per-commit patches via format-patch.
 
     When ``require_audited_pass`` is true (default), the lease must already be in
     ``AUDITED_PASS`` (or later export states). Export never implicitly promotes
-    audit state. The export directory must be exclusive and empty.
+    audit state. A first export requires an exclusive empty directory.
+    Retries verify the original manifest and patch bytes in place.
     """
     if require_audited_pass and lease.state.value not in {
         "audited_pass",
@@ -2993,6 +3004,7 @@ def export_binary_patches(
             f"Export refused from lease state `{lease.state.value}`",
             path=f"leases.{lease.lease_id}.state",
         )
+    _check_export_path(lease, output_dir)
     persisted_evidence: dict[str, Any] | None = None
     if require_audited_pass:
         persisted_evidence = LeaseStore(
@@ -3027,6 +3039,9 @@ def export_binary_patches(
                 "export_stale_audit_evidence",
                 "Caller audit evidence does not match persisted lease authority",
             )
+
+    if lease.state.value in {"exported", "apply_checked"}:
+        return verify_patch_manifest(lease, output_dir=output_dir)
 
     worker = Path(lease.worker_checkout)
     if persisted_evidence is not None:
@@ -3102,10 +3117,20 @@ def export_binary_patches(
         # only already-verified bytes cross the held directory-fd boundary.
         assert_audited_git_surfaces(worker, persisted_evidence)
 
-    out, out_fd, out_identity = _prepare_exclusive_export_directory(Path(output_dir))
+    try:
+        out, out_fd, out_identity = _prepare_exclusive_export_directory(Path(output_dir))
+    except ValidationIssue as exc:
+        # A crash after chain.json but before the EXPORTED transition leaves
+        # a complete bundle. Never patch up a partial or altered directory.
+        if exc.code == "export_dir_not_empty" and lease.exported_patch_dir:
+            return verify_patch_manifest(lease, output_dir=output_dir)
+        raise
 
     created_names: list[str] = []
     try:
+        if lease_store is not None and lease.exported_patch_dir is None:
+            lease = lease_store.reserve_export(lease, out)
+
         def write_one(name: str, data: bytes) -> None:
             try:
                 _write_export_file(out_fd, name, data)
@@ -3199,6 +3224,7 @@ def _read_verified_patch_bundle(
     expected_directory_identity: tuple[int, int] | None = None,
 ) -> VerifiedPatchBundle:
     """Verify and retain one immutable ordered export from descriptor reads."""
+    _check_export_path(lease, output_dir)
     persisted_evidence = LeaseStore(
         Path(lease.host_checkout)
     )._read_verified_audit_evidence(lease)
@@ -3299,6 +3325,7 @@ def _read_verified_patch_bundle(
         match = _PATCH_NAME_RE.fullmatch(name)
         if (
             match is None
+            or name != f"{index:04d}-{commit.sha[:12]}.patch"
             or int(match.group("order")) != index
             or Path(name).name != name
         ):
@@ -3328,6 +3355,8 @@ def _read_verified_patch_bundle(
                 "Patch header does not match the audited commit order",
                 path=str(path),
             )
+    if manifest_bytes != (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        raise ValidationIssue("patch_manifest_bytes_mismatch", "Expected the original chain.json bytes")
     return VerifiedPatchBundle(
         output_dir=out,
         directory_identity=directory_identity,

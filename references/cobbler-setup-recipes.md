@@ -125,6 +125,15 @@ checks the stored proof and the live worker before returning an accepted
 audit. A failed retry leaves that evidence intact. A new audit failure can
 reject only the revision it claimed.
 
+Use the same `worker export --lease-id ID --output-dir PATH` after a lost
+reply. The host binds the path before writing patches. A retry verifies the
+complete ordered bundle in place. Keep any partial or changed directory for
+host inspection. Add `--host-apply-check` to prove the cumulative tree in a
+disposable checkout. An `exported` lease alone cannot import. After
+`apply_checked`, `worker import` still requires a clean host at the original
+base. Check the index and tree after a lost import reply. The host owns the
+integration commit and `worker refresh --new-tip SHA`.
+
 ## Recipe: Sakana / codex-fugu only (experimental)
 
 - planning/review: `codex-fugu` or `codex-fugu-planning`

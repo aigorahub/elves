@@ -1753,6 +1753,14 @@ class LeaseStore:
         lease.audit_evidence_digest = evidence_digest
         return self._save(lease, expected_revision=expected_revision, evidence=verified)
 
+    def reserve_export(self, lease: WriterLease, directory: Path) -> WriterLease:
+        """Bind the first destination before publishing any bytes or granting import."""
+        current = self.get(lease.lease_id)
+        if current.state != LeaseState.AUDITED_PASS or current.exported_patch_dir is not None:
+            raise ValidationIssue("export_path_immutable", "A patch directory is already reserved")
+        current.exported_patch_dir = str(directory)
+        return self.save(current, expected_revision=lease.revision)
+
     def mark_exported(self, lease_id: str, patch_dir: str) -> WriterLease:
         lease = self.get(lease_id)
         # Export is legal only from AUDITED_PASS — never implicitly promote.
@@ -1762,32 +1770,13 @@ class LeaseStore:
                 f"Export refused from state `{lease.state.value}`; require audited_pass",
                 path=f"leases.{lease_id}.state",
             )
-        self._read_verified_audit_evidence(lease)
-        candidate = Path(patch_dir).expanduser()
-        # Verify the caller-visible path first so a symlink leaf is rejected,
-        # then persist only the canonical real directory identity.
-        from .audit import verify_patch_manifest  # noqa: PLC0415
+        from .audit import _read_verified_patch_bundle  # noqa: PLC0415
 
-        verify_patch_manifest(lease, output_dir=candidate)
-        try:
-            canonical_patch_dir = candidate.resolve(strict=True)
-        except OSError as exc:
-            raise ValidationIssue(
-                "patch_manifest_dir_missing",
-                "Patch export directory cannot be resolved",
-                path=str(candidate),
-            ) from exc
-        if (
-            lease.state == LeaseState.EXPORTED
-            and lease.exported_patch_dir
-            and Path(lease.exported_patch_dir) != canonical_patch_dir
-        ):
-            raise ValidationIssue(
-                "export_path_immutable",
-                "An exported lease cannot be rebound to a different patch directory",
-            )
+        bundle = _read_verified_patch_bundle(lease, output_dir=Path(patch_dir))
+        if lease.state == LeaseState.EXPORTED:
+            return lease
         lease.state = transition_lease_state(lease.state, LeaseState.EXPORTED)
-        lease.exported_patch_dir = str(canonical_patch_dir)
+        lease.exported_patch_dir = str(bundle.output_dir)
         return self.save(lease)
 
     def mark_apply_checked(

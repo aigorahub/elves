@@ -258,7 +258,7 @@ lifecycle and host-owned authority; Devin CLI, OpenCode, and other adapters when
 legacy bounded batches. Host owns packets, protected refs, final gates, PR, and merge. Trusted
 full-run worker owns internal batches and feature-branch progress while the host stays **parked**.
 Untrusted lease writers remain detached with host import only. The host verifies process
-exit and owns [prepared lease recovery and audit retries](references/cobbler-setup-recipes.md#recipe-advanced-untrusted-grok-writer-lease). Oh My Pi as a **main driver** (`omp`
+exit and owns [prepared lease recovery, audit and export retries](references/cobbler-setup-recipes.md#recipe-advanced-untrusted-grok-writer-lease). Oh My Pi as a **main driver** (`omp`
 host) is separate from optional **`omp-cli` / `/omp` worker** routes under other hosts; neither is
 required for Claude/Codex/Grok native runs (`references/omp-worker.md`).
 

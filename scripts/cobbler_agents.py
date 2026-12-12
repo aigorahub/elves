@@ -2215,16 +2215,18 @@ def cmd_worker(args: argparse.Namespace) -> int:
                 for c in chain
                 if isinstance(c, dict)
             ]
-            # Do not mark EXPORTED until patch export and optional apply-check succeed.
-            patches = export_binary_patches(
+            export_binary_patches(
                 lease,
                 output_dir=out,
                 chain=commit_objs,
                 audit_evidence=evidence,
+                lease_store=store,
             )
             # Re-open and verify the complete directory immediately before any
             # host apply-check. Producer-side hashes are not authority until a
             # separate consumer rejects tampering, extras, and reorderings.
+            if lease.state == LeaseState.AUDITED_PASS:
+                lease = store.mark_exported(args.lease_id, str(out))
             patches = verify_patch_manifest(lease, output_dir=out)
             apply_result = None
             if args.host_apply_check:
@@ -2240,14 +2242,13 @@ def cmd_worker(args: argparse.Namespace) -> int:
                 if not apply_result.get("ok"):
                     raise ValidationIssue(
                         "export_apply_check_failed",
-                        "Host apply-check failed; refusing EXPORTED state: "
+                        "Host apply-check failed; refusing APPLY_CHECKED state: "
                         + str(apply_result.get("error") or apply_result.get("reasons") or apply_result),
                     )
-            store.mark_exported(args.lease_id, str(out))
-            if apply_result is not None and apply_result.get("ok"):
-                lease2 = store.get(args.lease_id)
-                if lease2.state.value == "exported":
+                if lease.state == LeaseState.EXPORTED:
                     store.mark_apply_checked(args.lease_id, evidence=apply_result)
+                elif store._canonical_evidence_digest(apply_result) != lease.apply_check_evidence_digest:
+                    raise ValidationIssue("apply_check_evidence_mismatch", "Host proof changed on retry")
             payload = {
                 "ok": True,
                 "patches": [str(p) for p in patches],
