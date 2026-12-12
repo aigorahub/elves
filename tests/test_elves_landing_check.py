@@ -1291,6 +1291,11 @@ class ElvesLandingCheckTests(unittest.TestCase):
             result = self.mod.run_checks(args)
             self.assertEqual(result.errors, [])
             self.assertTrue(result.landing["ready"])
+            subprocess.run(["git", "rm", "-q", ".elves/session.json"], cwd=root, check=True)
+            subprocess.run(["git", "commit", "-qm", "cleanup"], cwd=root, check=True)
+            cleanup = self.mod.parse_args(["--repo-root", str(root), "--session", str(session_path),
+                                           "--cleanup-of", head])
+            self.assertTrue(self.mod.run_checks(cleanup).landing["ready"])
 
     def test_grant_and_output_use_explicit_root_and_reject_identity_drift(self):
         with tempfile.TemporaryDirectory() as raw:
@@ -1321,6 +1326,8 @@ class ElvesLandingCheckTests(unittest.TestCase):
             commit()
             self.assertEqual(json.loads(invoke(command).stdout)["session"], str(target))
             self.assertNotEqual(invoke([*grant, "--plan", "other.md"]).returncode, 0)
+            self.assertNotEqual(invoke([*grant, "--merge-evidence-only"]).returncode, 0)
+            self.assertNotEqual(invoke([*grant, "--record-readiness"]).returncode, 0)
             result = invoke([*grant, "--plan", "plan.md"])
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout)["session"], str(target))
@@ -1514,6 +1521,13 @@ class ElvesLandingCheckTests(unittest.TestCase):
             session_path.write_bytes(original)
             review = self._review(root, head)
             recording = self.mod.parse_args([*command, "--record-readiness", str(review)])
+            def register_during_check(*args):
+                session_path.write_bytes(original + b"\n")
+            with mock.patch("cobbler_runtime.teams.readiness_check", side_effect=register_during_check):
+                changed = self.mod.run_checks(recording)
+            self.assertFalse(changed.landing["ready"])
+            self.assertFalse(Path(changed.landing["receipt"]).exists())
+            session_path.write_bytes(original)
             report = self.mod.run_checks(recording)
             self.assertEqual(report.errors, [])
             self.assertTrue(report.landing["ready"])
