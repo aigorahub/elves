@@ -2777,12 +2777,33 @@ class ShortcutChildren:
 
             self.record = _darwin_process_record
             self.send = _darwin_signal_audit_token
-            self.children = ctypes.CDLL(None, use_errno=True).proc_listchildpids
+            lib = ctypes.CDLL(None, use_errno=True)
+            self.children = lib.proc_listchildpids
+            self.group = lib.proc_listpgrppids
         elif sys.platform == "linux":
             # PR_SET_CHILD_SUBREAPER keeps detached grandchildren waitable even
             # for probes outside the lane's PID namespace. Only the CLI owns it.
             if ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0):
                 raise ValidationIssue("shortcut_supervision", "Cannot adopt shortcut descendants")
+
+    @staticmethod
+    def _pids(query, pid):
+        size = query(pid, None, 0)
+        if size < 0:
+            raise OSError("cannot size shortcut process list")
+        ids = (ctypes.c_int * (size + 1))()
+        count = query(pid, ids, ctypes.sizeof(ids))
+        if count < 0 or count == len(ids):
+            raise OSError("incomplete shortcut process list")
+        return ids[:count]
+
+    def exited(self, pid: int) -> bool:
+        if sys.platform == "darwin":
+            leader = self.record(pid)
+            if leader is None:
+                raise ValidationIssue("shortcut_cleanup_unverified", "Lost shortcut leader identity")
+            return leader.zombie
+        return bool(os.waitid(os.P_PID, pid, os.WEXITED | os.WNOHANG | os.WNOWAIT))
 
     def observe(self, leader: int) -> None:
         if sys.platform != "darwin":
@@ -2796,12 +2817,7 @@ class ShortcutChildren:
             if not parent or parent.zombie or (pid != leader and parent.start_identity != self.known[pid]):
                 self.known.pop(pid, None)
                 continue
-            size = self.children(pid, None, 0)
-            ids = (ctypes.c_int * (size + 1))()
-            count = self.children(pid, ids, ctypes.sizeof(ids))
-            if count < 0 or size < 0:
-                raise OSError("cannot enumerate shortcut children")
-            for child in ids[:count]:
+            for child in self._pids(self.children, pid):
                 if child in self.known:
                     continue
                 info = self.record(child)
@@ -2820,7 +2836,18 @@ class ShortcutChildren:
                 self.observe(proc.pid)
             finally:
                 try:
-                    os.killpg(proc.pid, signal.SIGKILL)
+                    # Darwin refuses killpg on a group of zombies. Enumerate
+                    # even after the leader exits to include reparented members.
+                    live = not self.exited(proc.pid) if sys.platform == "darwin" else True
+                    if sys.platform == "darwin":
+                        for pid in self._pids(self.group, proc.pid):
+                            if pid != proc.pid:
+                                member = self.record(pid)
+                                if member and member.pgid == proc.pid and not member.zombie:
+                                    self.known[pid] = member.start_identity
+                                    live = True
+                    if live:
+                        os.killpg(proc.pid, signal.SIGKILL)
                 except ProcessLookupError:
                     pass
                 proc.wait(timeout=5)

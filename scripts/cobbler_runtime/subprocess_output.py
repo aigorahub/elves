@@ -276,9 +276,16 @@ def run_bounded(argv: Sequence[str], *, timeout: float, cwd: str | None = None,
     proc = subprocess.Popen(list(argv), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             start_new_session=True, bufsize=0)
+
+    next_scan = 0.0
+
     def monitor():
-        children.observe(proc.pid)
+        nonlocal next_scan
         check_cancel()
+        now = time.monotonic()
+        if now >= next_scan:
+            children.observe(proc.pid)
+            next_scan = now + 0.02
 
     try:
         try:
@@ -294,7 +301,7 @@ def run_bounded(argv: Sequence[str], *, timeout: float, cwd: str | None = None,
             if children:
                 # A leader may close both pipes, signal the runner, then exit
                 # successfully. Keep its PID pinned through group settlement.
-                while not os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                while not children.exited(proc.pid):
                     monitor()
                     if time.monotonic() >= deadline:
                         raise subprocess.TimeoutExpired(proc.args, timeout)
