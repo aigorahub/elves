@@ -19,10 +19,10 @@ The user owns merge authorization. Workers never receive protected-ref, PR, merg
 
 ## Main driver (host)
 
-Install Elves for omp:
+Set `ELVES_SOURCE` to the Elves source checkout. Run the installer from that checkout.
 
 ```bash
-python3 "$ELVES_SKILL_ROOT/scripts/sync_installed_skills.py" --apply --target omp
+python3 "$ELVES_SOURCE/scripts/sync_installed_skills.py" --apply --target omp
 # root: ~/.omp/agent/skills/elves
 ```
 

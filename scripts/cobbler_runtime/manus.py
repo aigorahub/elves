@@ -16,6 +16,7 @@ if str(_scripts) not in sys.path:
 
 import argparse
 from contextlib import contextmanager
+import hashlib
 import json
 import math
 import os
@@ -30,6 +31,8 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+from cobbler_runtime.storage import StorageError, directory_lock
 
 try:
     from .context import SECRET_FILE_NAMES as _SHARED_SECRET_FILE_NAMES
@@ -265,6 +268,15 @@ def _runtime_manifest_path(
                 0o600,
                 dir_fd=current_fd,
             )
+        if sys.platform == "darwin":
+            # Use the volume's spelling for the lock and for os.replace. The
+            # same case or Unicode alias must still work after an inode change.
+            identity = os.fstat(leaf_fd)
+            with os.scandir(current_fd) as entries:
+                names = [e.name for e in entries if e.inode() == identity.st_ino]
+            if len(names) != 1:
+                raise ManusError("Manus manifest was replaced or has multiple links.")
+            candidate = candidate.with_name(names[0])
     except ManusError:
         raise
     except FileExistsError as exc:
@@ -284,6 +296,18 @@ def _runtime_manifest_path(
         if current_fd >= 0:
             os.close(current_fd)
     return candidate
+
+
+@contextmanager
+def _manifest_lock(path: Path):
+    # The manifest inode changes on every replace. Keep a stable lock for the
+    # entire read, remote decision and publication, including the first run.
+    name = hashlib.sha256(os.fsencode(path.name)).hexdigest() + ".lock"
+    try:
+        with directory_lock(path.parent, name=name, timeout=0, repo_root=_repo_root()):
+            yield
+    except StorageError as exc:
+        raise ManusError(f"Cannot claim Manus manifest {path}: {exc}") from exc
 
 
 def _atomic_write_json(path: Path, data: dict[str, Any]) -> None:
@@ -501,23 +525,10 @@ def _archive_failed_task(
         del failures[: len(failures) - MAX_FAILED_TASK_ATTEMPTS]
 
 
-def _prepare_resume_task_records(manifest: dict[str, Any], *, repoll_waiting: bool) -> None:
-    """Re-poll waiting work and make terminal provider errors explicitly retryable."""
-    tasks = [manifest.get("main_task"), manifest.get("synthesis_task")]
-    tasks.extend((manifest.get("fanout_tasks") or {}).values())
+def _prepare_resume_task_records(manifest: dict[str, Any]) -> None:
+    """Archive only known failures after outstanding result reads."""
     refreshed = False
-    if repoll_waiting:
-        for task in tasks:
-            if isinstance(task, dict) and task.get("status") == "waiting":
-                task["status"] = "running"
-                refreshed = True
-
     synthesis = manifest.get("synthesis_task")
-    if isinstance(synthesis, dict) and synthesis.get("status") == "error":
-        _archive_failed_task(manifest, "synthesis", synthesis)
-        manifest["synthesis_task"] = None
-        refreshed = True
-
     fanout = manifest.get("fanout_tasks") or {}
     failed_item_ids = [
         item_id
@@ -548,6 +559,14 @@ def _prepare_resume_task_records(manifest: dict[str, Any], *, repoll_waiting: bo
     ):
         _archive_failed_task(manifest, "main", main)
         manifest["main_task"] = None
+        refreshed = True
+
+    # A previous summary is evidence about the inputs it actually received.
+    if synthesis and (refreshed or synthesis.get("obsolete") or synthesis["status"] == "error"):
+        if synthesis["status"] not in {"stopped", "error"}:
+            raise ManusError("Resume the existing synthesis before replacing its inputs.")
+        _archive_failed_task(manifest, "synthesis", synthesis)
+        manifest["synthesis_task"] = None
         refreshed = True
 
     if refreshed:
@@ -619,6 +638,20 @@ def _single_schema() -> dict[str, Any]:
     }
 
 
+def _bounded_row(row: Any) -> dict[str, str]:
+    # Coercing a number or clipping a longer ID could name a different item.
+    if not isinstance(row, dict):
+        row = {}
+    item_id = row.get("id")
+    if not isinstance(item_id, str) or len(item_id) > 256:
+        item_id = ""
+    status, report = row.get("status"), row.get("report")
+    if (row.keys() != {"id", "status", "report"} or not isinstance(status, str)
+            or not isinstance(report, str) or not report.strip()):
+        return {"id": item_id, "status": "", "report": ""}
+    return {"id": item_id, "status": status[:32], "report": _bounded_text(report)}
+
+
 def _bounded_structured_output(value: Any) -> dict[str, Any] | None:
     """Retain only the two requested schemas within the manifest budget."""
     if not isinstance(value, dict):
@@ -630,28 +663,12 @@ def _bounded_structured_output(value: Any) -> dict[str, Any] | None:
                 "items": [],
                 "summary": "Provider output exceeded the maximum roster row count.",
             }
-        bounded_rows: list[dict[str, str]] = []
-        for row in rows:
-            if not isinstance(row, dict):
-                bounded_rows.append({"id": "", "status": "", "report": ""})
-                continue
-            bounded_rows.append(
-                {
-                    "id": str(row.get("id") or "")[:256],
-                    "status": str(row.get("status") or "")[:32],
-                    "report": _bounded_text(row.get("report")),
-                }
-            )
         return {
-            "items": bounded_rows,
+            "items": [_bounded_row(row) for row in rows],
             "summary": _bounded_text(value.get("summary")),
         }
     if any(key in value for key in ("id", "status", "report")):
-        return {
-            "id": str(value.get("id") or "")[:256],
-            "status": str(value.get("status") or "")[:32],
-            "report": _bounded_text(value.get("report")),
-        }
+        return _bounded_row(value)
     return None
 
 
@@ -784,7 +801,7 @@ class ManusClient:
             detail = self.request_json(
                 "GET", "/file.detail?" + urllib.parse.urlencode({"file_id": file_id})
             )
-            detail_data = detail.get("data") or detail
+            detail_data = detail.get("data", detail)
             if not isinstance(detail_data, dict):
                 raise ManusError("Manus file.detail returned an invalid data shape.")
             current = detail_data.get("file") or detail_data
@@ -865,19 +882,32 @@ class ManusClient:
         }
 
     def inspect_task(self, task: dict[str, Any]) -> dict[str, Any]:
+        def verify_id(record, *, message=False):
+            if not isinstance(record, dict):
+                return
+            # A message has its own id. Only task_id binds it to the request.
+            for key in (("task_id",) if message else ("id", "task_id")):
+                if key in record and record[key] != task["id"]:
+                    raise ManusError("Manus returned a different task ID.")
+
         detail = self.request_json(
             "GET", "/task.detail?" + urllib.parse.urlencode({"task_id": task["id"]})
         )
         detail_data = detail.get("data") or detail
         if not isinstance(detail_data, dict):
             raise ManusError("Manus task.detail returned an invalid data shape.")
-        payload = detail_data.get("task") or detail_data
+        payload = detail_data.get("task", detail_data)
         if not isinstance(payload, dict):
             raise ManusError("Manus task.detail returned an invalid task shape.")
+        for record in (detail, detail_data, payload):
+            verify_id(record)
         status = str(payload.get("status") or "unknown").lower()
-        task["status"] = status
-        if status not in TERMINAL_STATUSES:
+        if status != "stopped":
+            task["status"] = status
             return task
+        # A timeout persists the manifest. A stopped provider alone does
+        # not prove that we received the result needed for a repair decision.
+        task["status"] = "result_pending"
         messages = self.request_json(
             "GET",
             "/task.listMessages?"
@@ -885,20 +915,28 @@ class ManusClient:
                 {"task_id": task["id"], "order": "desc", "limit": 200, "verbose": "true"}
             ),
         )
-        message_data = messages.get("data") or messages
+        message_data = messages.get("data", messages)
+        for record in (messages, message_data):
+            verify_id(record)
+            if isinstance(record, dict):
+                verify_id(record.get("task"))
         if isinstance(message_data, dict):
-            entries = message_data.get("messages", [])
+            entries = message_data.get("messages")
         elif isinstance(message_data, list):
             entries = message_data
         else:
-            entries = []
+            entries = None
         if not isinstance(entries, list):
-            entries = []
+            raise ManusError("Manus task.listMessages returned an invalid message list.")
         assistant_text = ""
         structured: Any = None
         for entry in entries:
             if not isinstance(entry, dict):
                 continue
+            verify_id(entry, message=True)
+            verify_id(entry.get("task"))
+            verify_id(entry.get("assistant_message"), message=True)
+            verify_id(entry.get("structured_output_result"), message=True)
             assistant = entry.get("assistant_message") or {}
             if not isinstance(assistant, dict):
                 assistant = {}
@@ -909,7 +947,7 @@ class ManusClient:
                 result = {}
             if (
                 structured is None
-                and result.get("success")
+                and result.get("success") is True
                 and result.get("value") is not None
             ):
                 structured = result["value"]
@@ -919,6 +957,8 @@ class ManusClient:
             except json.JSONDecodeError:
                 pass
         structured = _bounded_structured_output(structured)
+        task["status"] = status
+        task["messages_read"] = True
         task["assistant_text"] = _bounded_text(assistant_text)
         task["structured"] = structured
         return task
@@ -974,9 +1014,8 @@ def _coverage(
         if not isinstance(row, dict):
             invalid.append("non-object result")
             continue
-        item_id = str(row.get("id") or "")
-        status = str(row.get("status") or "")
-        report = _bounded_text(row.get("report"))
+        bounded = _bounded_row(row)
+        item_id, status, report = bounded["id"], bounded["status"], bounded["report"]
         if item_id not in counts:
             unknown.append(item_id or "<empty>")
             continue
@@ -1004,16 +1043,10 @@ def _coverage(
 
 
 def _single_result(item_id: str, task: dict[str, Any]) -> dict[str, str] | None:
-    structured = task.get("structured")
-    if isinstance(structured, dict):
-        returned_id = str(structured.get("id") or "")
-        status = str(structured.get("status") or "")
-        report = _bounded_text(structured.get("report"))
-        if returned_id == item_id and status in {"complete", "uncertain"} and report:
-            return {"id": item_id, "status": status, "report": report}
-    assistant = _bounded_text(task.get("assistant_text"))
-    if task.get("status") == "stopped" and assistant:
-        return {"id": item_id, "status": "uncertain", "report": assistant}
+    row = _bounded_row(task.get("structured"))
+    if (task.get("status") == "stopped" and row["id"] == item_id
+            and row["status"] in {"complete", "uncertain"} and row["report"].strip()):
+        return row
     return None
 
 
@@ -1024,6 +1057,8 @@ def _wait_tasks(client: ManusClient, tasks: list[dict[str, Any]], interval: floa
             return
         for task in pending:
             client.inspect_task(task)
+            if task["status"] == "waiting":
+                return
         if any(task.get("status") not in TERMINAL_STATUSES for task in tasks):
             if client.deadline is not None and time.monotonic() >= client.deadline:
                 raise ManusTimeout("Manus orchestration exceeded the configured local wait.")
@@ -1085,7 +1120,7 @@ def _manifest_result(
 ) -> dict[str, Any]:
     synthesis = manifest.get("synthesis_task") or {}
     structured = synthesis.get("structured")
-    if isinstance(structured, dict):
+    if synthesis.get("status") == "stopped" and isinstance(structured, dict):
         synthesis_coverage, _ = _coverage(manifest["items"], structured)
         if not any(
             synthesis_coverage[key]
@@ -1096,7 +1131,8 @@ def _manifest_result(
     main_structured = main.get("structured")
     coverage = manifest["coverage"]
     if (
-        isinstance(main_structured, dict)
+        main.get("status") == "stopped"
+        and isinstance(main_structured, dict)
         and not manifest.get("fallback_used")
         and not any(coverage[key] for key in ("duplicates", "unknown", "invalid"))
     ):
@@ -1134,6 +1170,42 @@ def _orchestrate(
             f"({label}). The provider may have accepted the paid request, so resume refuses to "
             "create a duplicate. Reconcile the provider task list and manifest manually."
         )
+
+    existing = [manifest.get("main_task"), *manifest["fanout_tasks"].values(),
+                manifest.get("synthesis_task")]
+    for task in existing:
+        if not task:
+            continue
+        # A waiting sibling can change the manifest state before we reach a
+        # v1 stopped task. Only a per-task read can validate its saved types.
+        legacy = task["status"] == "stopped" and task.get("messages_read") is not True
+        synthesis = manifest.get("synthesis_task")
+        settling = task is synthesis and task["status"] not in TERMINAL_STATUSES
+        # A legacy summary can refer to a waiting item. Track its input
+        # through intermediate polls and interrupted reads, before any save.
+        # A failed Wide main can already have a complete fallback. Its
+        # error is stable and does not change the inputs to that summary.
+        if synthesis and task is not synthesis and task["status"] not in {"stopped", "error"}:
+            synthesis["obsolete"] = True
+        if legacy or settling or task["status"] in {"result_pending", "waiting"}:
+            if max_wait == 0:
+                print(json.dumps({"manifest": str(manifest_path), "state": manifest.get("state")}))
+                return 3 if task["status"] == "waiting" else 124
+            previous = task.get("structured")
+            if settling:
+                _wait_tasks(client, [task], interval)
+            else:
+                client.inspect_task(task)
+            if synthesis and task is not synthesis and (
+                task["status"] != "stopped" or previous != task.get("structured")
+            ):
+                synthesis["obsolete"] = True
+            if task["status"] == "waiting":
+                manifest["state"] = "waiting"
+                _atomic_write_json(manifest_path, manifest)
+                print(json.dumps({"manifest": str(manifest_path), "state": "waiting"}))
+                return 3
+    _prepare_resume_task_records(manifest)
 
     if mode == "wide" and not manifest.get("main_task"):
         _record_create_intent(manifest, manifest_path, "main")
@@ -1203,7 +1275,9 @@ def _orchestrate(
                 )
             )
             return 3
-        coverage, accepted = _coverage(items, main.get("structured"))
+        coverage, accepted = _coverage(
+            items, main.get("structured") if main.get("status") == "stopped" else None
+        )
         manifest["coverage"] = coverage
     else:
         fanout = manifest.get("fanout_tasks") or {}
@@ -1448,12 +1522,12 @@ def main(argv: list[str] | None = None) -> int:
         ):
             raise ManusError("--resume cannot be combined with new-run arguments.")
         manifest_path = _runtime_manifest_path(args.resume, must_exist=True)
-        manifest = _load_manifest(manifest_path)
-        _prepare_resume_task_records(manifest, repoll_waiting=max_wait != 0)
-        client = ManusClient(deadline=deadline)
-        return _run_orchestration(
-            client, manifest, manifest_path, interval, max_wait, create_interval
-        )
+        with _manifest_lock(manifest_path):
+            manifest = _load_manifest(manifest_path)
+            client = ManusClient(deadline=deadline)
+            return _run_orchestration(
+                client, manifest, manifest_path, interval, max_wait, create_interval
+            )
 
     args.profile = args.profile or os.environ.get("MANUS_AGENT_PROFILE", "manus-1.6-max")
     if args.profile not in PROFILES:
@@ -1528,11 +1602,12 @@ def main(argv: list[str] | None = None) -> int:
             "invalid": [],
         },
     }
-    _atomic_write_json(manifest_path, manifest)
-    print(f"Manus orchestration manifest: {manifest_path}", file=sys.stderr)
-    return _run_orchestration(
-        client, manifest, manifest_path, interval, max_wait, create_interval
-    )
+    with _manifest_lock(manifest_path):
+        _atomic_write_json(manifest_path, manifest)
+        print(f"Manus orchestration manifest: {manifest_path}", file=sys.stderr)
+        return _run_orchestration(
+            client, manifest, manifest_path, interval, max_wait, create_interval
+        )
 
 
 if __name__ == "__main__":

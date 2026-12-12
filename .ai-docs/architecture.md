@@ -75,7 +75,7 @@ runtime lane orchestration exists in v1.
 The thin CLI is `scripts/cobbler_agents.py` (`validate-config`, `doctor`, `council`,
 `lightweight-review`, `session …`, trusted
 `implement full-run-prepare|full-run-launch|full-run-monitor|full-run-await|full-run-reconcile|full-run-logs|full-run-stop`,
-and untrusted `worker prepare|packet|audit|export|import|refresh`). Private runtime state belongs under ignored
+and untrusted `worker prepare|abandon-prepared|packet|audit|export|import|refresh`). Private runtime state belongs under ignored
 `.elves/runtime/` (`council/`, `sessions/`, `leases/`, `implement/full-run/`). A trusted Grok
 full-run may create and push feature-branch progress while the host retains protected refs, PR,
 run-memory, cumulative review, and merge. Its host creates one `b0` rollback ref before handoff,

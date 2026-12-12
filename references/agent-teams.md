@@ -104,7 +104,10 @@ phase before the next phase starts. Retrying the same discussion blocks until th
 driver reconciles the stored evidence and exact adapter sessions. After stopping
 or resolving the recorded executions, `team discussion-resolve --discussion-id ID
 --input resolution.json` can record `outcome: cancelled` with evidence. This keeps
-contributors in the ledger. Use a new
+contributors in the ledger. A cancelled round recovers any saved phase file.
+For an interrupted launch, include `contributors` with each remaining exact
+identity and role. Use `no_other_launches: true` only with evidence that no
+other sessions started. Review waits for this decision. Use a new
 `--discussion-id` only for a new authorized round.
 The command records discussion results and observed contributor executions. Routes
 that report a native session also enter that exact session in the contributor
@@ -122,6 +125,9 @@ route preflight. Agy retains its qualified plan mode review procedure.
 Standalone Elves needs no Lantern executable. The persistent peer inbox requires
 Lantern protocol 1. The transport supports checkpoint pulls and has no automatic
 model wake. Do not type messages into a working, blocked, unknown, or parked pane.
+
+The endpoint controls default expiry and any maximum. If supplied, `ttl_seconds`
+must be a positive whole number. Retries preserve the original field and message ID.
 
 The driver configures `team configure-callback --input callback.json` with:
 
@@ -158,7 +164,16 @@ The sender stores the message ID and content before calling Lantern. Messages
 are limited to 64 KiB. Expired, unresolved, or retired deliveries remain blocked
 until the driver inspects and resolves the outcome. A timeout
 keeps that ID. `team callback-status` lists pending IDs. `team retry --message-id ID`
-reuses the exact message. A storage receipt proves storage only.
+sends the same ID and bytes to get the current receipt, even after storage.
+The recipient may have consumed the message or the delivery may have expired.
+A local abandonment stops retries.
+
+After checking the external effect, the driver can use
+`team resolve-delivery --message-id ID --input resolution.json` for an expired,
+unresolved or retired outgoing message. Supply the exact `driver` identity,
+the observed `status`, `outcome: abandoned` and a nonempty `evidence` string.
+This records a local resolution. It never asserts receipt or sends the message
+again. The driver must verify the evidence outside the transport.
 
 Call `team checkpoint --checkpoint NAME` after staging, at supported batch or
 packet boundaries, before review, before readiness, and before landing. CLI names
@@ -171,10 +186,17 @@ a different start commit do not park the current driver. Do not add a packet to 
 
 Record the decision and external result first. Then use
 `team consume --message-id ID --input result.json`. The adapter stores the result
-before it acknowledges the transport receipt. Repeated delivery cannot erase that
-result. Receipt expiry leaves an unresolved delivery. Inspect actual effects with
+before it acknowledges the transport receipt. A lost reply leaves `decided`.
+Retry `consume` with the same message ID and decision. The runner sends only
+the acknowledgement. A parked driver cannot consume or reconcile. The
+`team-report` command accepts only a helper credential. If a claim expires,
+inspect actual effects with
 `team inspect --message-id ID` and the relevant external tool. Use `team reconcile
---message-id ID --outcome consumed` or `retry` only after that inspection. Never
+--message-id ID --outcome consumed` or `retry` only after that inspection. The consumed outcome stores
+the local decision first. If the receive reply was lost, run a checkpoint to confirm the unresolved ID.
+The inbox then records only that ID and the decision. Retry the same reconciliation after a lost reply.
+A matching confirmation closes that inbox row.
+A missing or mismatched confirmation leaves the decision pending. Never
 repeat a launch, PR action, permission response, or integration because a prompt
 or transport call timed out.
 
@@ -188,17 +210,33 @@ all reports before removing the run checkout.
 ## Review and writer integration
 
 Contributors include the driver, writers, investigators, proposers, and critics.
+Include the `execution_id` of each recovered participant when available.
+The same execution cannot review under a different session ID. Solo review
+receipts also check the host lease and standalone writer records.
 `review-route` detects a team session and requires `--reviewer-identity FILE`.
 `team check-reviewer --input identity.json` rejects any contributor session.
+For an independent clone, register its exact identity with `team add-helper`
+before dispatch. Git cannot identify a session in an unrelated clone. The
+review check also reads the host lease records and the run's standalone
+writer records in Git metadata. For older standalone work, the driver must
+register any missing identity before using the result.
 Prefer another model family. A fresh agent of the same family is valid. Profile
 selection alone is not proof that a review ran.
 
 `team record-review --input review.json` records reviewer `identity`, exact `head`,
 `clean: true`, and the absolute report `artifact` path. The driver verifies the
-report first. Final readiness checks the session exclusion, commit, report digest,
+report first. This writes a review receipt in Git metadata. The driver then runs the
+[host receipt writer](landing-authority.md). Final readiness checks the session exclusion, commit, report digest,
 and terminal helper states. New contributors invalidate the review. A changed
 commit or changed report fails readiness. The reviewer reads code, docs, tests,
 and the cumulative diff before discussing findings with authors.
+
+Session writers take the canonical session lock before the lane database lock.
+They read and validate the current file under that lock. They replace it atomically.
+This includes helper registration, lane changes, usage, board setup, workspace guard,
+acceptance sync and landing grants. A failed replace leaves the previous file intact.
+Use the same explicit repository root for a strict check and a grant. The grant
+checks the tracked session, worktree, branch, start commit and plan in that root.
 
 Use `team-lanes` for persistent writer records and driver owned integration. Each
 lane has a separate worktree, branch, base commit, exact session, owned paths, and

@@ -29,6 +29,34 @@ The external council lanes under Cobbler use `dispatch_external.py`. On Linux an
 remain unavailable when the recursive process-boundary gate cannot bind the child generation.
 A successful `bwrap` probe does not make that separate council boundary ready.
 
+## Stop a shortcut at its runner
+
+Send SIGINT or SIGTERM to the Grok or omp runner. It stops the process group it
+started before it reaps the leader. Linux adopts detached children. On macOS
+the runner tracks observed descendants by process lifetime. It identifies
+orphans by the inherited sandbox profile and signals only verified process
+generations. If cleanup fails, the runner reports the
+retained snapshot path. Check that path and the children before retrying.
+The same controls cover the Grok help, version and model probes. Output
+backpressure and closed pipes do not disable cancellation or the timeout. Set `ELVES_GROK_MAX_WAIT_SECONDS` or `ELVES_OMP_MAX_WAIT_SECONDS` to
+a positive integer. Both default to 600 seconds to bound a hung CLI. Grok streams
+output and keeps a diagnostic tail. On abort, omp prints bounded redacted
+diagnostics on stderr. Never use partial output as a successful review.
+A chat cancellation alone gives no proof that the runner received a signal.
+For Fugu, check its log and use the partial salvage procedure below. For Manus,
+keep the task ID and resume the same roster manifest after interruption.
+
+The Devin runner reserves `.elves/runtime/devin/<request digest>.json` before
+creation. Keep this receipt. SIGINT or SIGTERM with a known, active ID sends
+one bounded [Devin v1 termination request](https://docs.devin.ai/api-reference/v1/sessions/terminate-a-session)
+with `DELETE /sessions/{id}`. `cancel_requested` records
+the request only. A lost reply leaves `cancel_pending` or `cancel_unknown`.
+A poll timeout retains the ID for follow-up. `creating` or `create_unknown`
+can mean the provider received the request without returning an ID. In each
+case check the original session or the provider activity log. An identical
+request stops at the receipt. Archive it only after the host confirms the
+outcome and authorizes a new task. Never repeat an unconfirmed operation.
+
 ## Route contracts
 
 - **Fugu:** requires the official `codex-fugu` launcher and its configured Sakana credentials.
@@ -427,8 +455,20 @@ manifest paths must remain inside that tree, are traversed component-by-componen
 symlinks, and may not already exist; the destination is exclusively reserved before any attachment
 upload or provider task call.
 Continue an existing record only through `--resume`. Resume paths have the same confinement.
-`--resume` reuses successful or still-live ids and fills only unrecorded work. A known terminal
-`error` is
+One process holds a lock beside the manifest through the result read and any
+paid creation. Mac filename aliases share this lock. A concurrent caller must wait for that owner to finish before
+trying again. `--resume` reuses successful or still-live IDs and fills only
+unrecorded work. If `task.listMessages` times out, `result_pending` keeps the ID
+for another read. Resume checks each older `stopped` record without a message
+receipt, even when another item changed the manifest state. Conflicting task IDs
+stop the read. A `waiting` or `error` detail needs no message read. If a repair
+changes an input, the runner archives the old synthesis and only requests a new
+one after all rows pass. An ambiguous `pending_create` blocks creation.
+Check the provider task list before any further action.
+
+Only a stopped task with a matching structured row, a nonempty text report
+and status `complete` or `uncertain` counts toward coverage. Assistant prose
+cannot fill a missing row. A known terminal `error` is
 archived in bounded `failed_task_attempts` history and only its failed repair, fan-out, or synthesis
 step is recreated on an explicit resume. A synthesis failure emits the already validated per-item
 rows before returning failure, so paid research is never hidden behind a failed final summary.

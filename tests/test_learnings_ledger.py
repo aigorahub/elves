@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -372,6 +374,296 @@ MID_SECTION = """# Project Learnings
 """
 
 
+class LedgerEntryBoundaryTests(unittest.TestCase):
+    def test_retiring_a_fenced_update_preserves_the_next_retired_entry(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Rules\n- [L1] one\n- [L2] two\n")
+            ll.apply_edits(path, [{"action": "update", "id": "L1", "reason": "r",
+                                   "text": "lesson\n~~~sh\necho ok\n~~~"}])
+            updated = path.read_bytes()
+            for item in ("L1", "L2"):
+                ll.apply_edits(path, [{"action": "retire", "id": item, "reason": "old"}])
+            self.assertEqual(ll.rollback_last(path)["id"], "L2")
+            self.assertEqual(ll.rollback_last(path)["id"], "L1")
+            self.assertEqual(path.read_bytes(), updated)
+
+    def test_undo_keeps_nested_fences_and_precedes_standalone_examples(self):
+        for action in ("update", "retire"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                original = "## Rules\n- [L1] first\n~~~\nexample\n~~~\n- [L2] second\n"
+                path = _write(Path(tmp), original)
+                ll.apply_edits(path, [{"action": action, "id": "L1", "reason": "r",
+                                       "text": "new\n~~~sh\necho ok\n~~~\nproof"}])
+                ll.rollback_last(path)
+                self.assertEqual(path.read_text(), original)
+
+    def test_update_and_retire_move_whole_entry_and_restore_original_bytes(self) -> None:
+        entry = "- [L1] first\r\n  more\n\r\n\tlast detail"
+        prefix = "# Notes\r\n## Rules\r\n"
+        suffix = "\r\n\r\nFreehand text.\n- [L2] second\r\n  keep this"
+        for action in ("update", "retire"):
+            with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
+                path = _write(Path(tmp), prefix + entry + suffix)
+                original = path.read_bytes()
+                ll.apply_edits(path, [{"action": action, "id": "L1", "reason": "old",
+                                      "text": "changed\n  new detail"}])
+                current = path.read_bytes()
+                if action == "update":
+                    self.assertEqual(current, (prefix + "- [L1] changed\r\n  new detail" + suffix).encode())
+                else:
+                    active, retired = current.split(b"## Retired Learnings")
+                    self.assertTrue(active.startswith((prefix + suffix[2:]).encode()), current)
+                    self.assertIn((entry + " -> retired because old").encode(), retired)
+                ll.rollback_last(path)
+                self.assertEqual(path.read_bytes(), original)
+
+    def test_migration_and_retire_ignore_headings_and_bullets_inside_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), (
+                "## Rules\r\n" + ll.DIGEST_BEGIN + "\r\n## Traps\r\n- [2025-01-01] generated\r\n"
+                "## Retired Learnings\r\n" + ll.DIGEST_END +
+                "\r\n- [2026-01-01] actual\r\n  proof\r\n## Other\r\nunchanged"))
+            self.assertEqual(ll.migrate_file(path)["assigned"], 1)
+            self.assertIn(b"- [L1] [2026-01-01] actual\r\n  proof\r\n## Other", path.read_bytes())
+            self.assertNotIn(b"generated", path.read_bytes())
+            baseline = path.read_bytes()
+            path.write_bytes(baseline.replace(ll.DIGEST_END.encode(),
+                                              b"## Retired Learnings\r\n" + ll.DIGEST_END.encode()))
+            ll.apply_edits(path, [{"action": "retire", "id": "L1", "reason": "done"}])
+            self.assertIn(b"unchanged\r\n\r\n## Retired Learnings\r\n", path.read_bytes())
+            ll.rollback_last(path)
+            self.assertEqual(path.read_bytes(), baseline)
+
+    def test_retired_entry_cannot_be_restored_inside_a_new_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Rules\n\n- [L1] first\n  proof\n- [L2] next\n## Retired Learnings\n")
+            ll.apply_edits(path, [{"action": "retire", "id": "L1", "reason": "old"}])
+            digest = ll.DIGEST_BEGIN + "\n" + ll.DIGEST_END + "\n"
+            path.write_text(path.read_text().replace("## Rules\n", "## Rules\n" + digest))
+            ll.rollback_last(path)
+            self.assertIn("- [L1] first\n  proof\n", path.read_text().split(ll.DIGEST_END)[1])
+            self.assertEqual(ll.validate_file(path)["managed_count"], 2)
+
+    def test_retire_from_unterminated_eof_to_earlier_section_keeps_separator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Retired Learnings\r\n\r\n## Rules\r\n\r\n- [L1] last\r\n  detail")
+            before = path.read_bytes()
+            ll.apply_edits(path, [{"action": "retire", "id": "L1", "reason": "old"}])
+            retired = path.read_bytes()
+            ll.rollback_last(path)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertTrue(retired.endswith(b"## Rules\r\n\r\n"))
+
+    def test_fenced_examples_are_neither_learnings_nor_migration_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            example = ("~~~~markdown\n- [2025-01-01] example\n## Retired Learnings\n~~~~\n")
+            actual = "- [2025-01-01] actual\n  proof\n"
+            path = _write(Path(tmp), "## Rules\n" + example + actual)
+            ll.migrate_file(path)
+            ll.regenerate_digest_file(path)
+            self.assertIn(example + "- [L1] " + actual[2:], path.read_text())
+            self.assertNotIn("example", path.read_text().split(ll.DIGEST_END)[0])
+            template = (REPO_ROOT / "references/learnings-template.md").read_text()
+            path.write_text(template + "\n## Rules\n- [L3] actual\n")
+            self.assertEqual(ll.validate_file(path)["managed_count"], 1)
+
+    def test_rollback_refuses_a_changed_continuation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Rules\n- [L1] initial\n")
+            ll.apply_edits(path, [{"action": "update", "id": "L1", "text": "new", "reason": "r"}])
+            path.write_bytes(path.read_bytes() + b"  later proof\n")
+            before = path.read_bytes()
+            with self.assertRaises(ll.LedgerError) as error:
+                ll.rollback_last(path)
+            self.assertEqual(error.exception.code, "learnings_rollback_conflict")
+            self.assertEqual(path.read_bytes(), before)
+
+
+class LedgerRecoveryTests(unittest.TestCase):
+    def interrupt_after_replace(self, destination, operation):
+        replace = os.replace
+
+        def interrupt(src, dst, *args, **kwargs):
+            replace(src, dst, *args, **kwargs)
+            if Path(dst) == destination:
+                raise InterruptedError("stopped after replace")
+
+        with mock.patch.object(os, "replace", interrupt), self.assertRaises(InterruptedError):
+            operation()
+
+    def test_rollback_retry_after_another_edit_keeps_the_new_change(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Rules\n- [L1] start\n")
+            edit = {"action": "update", "id": "L1", "text": "first", "reason": "r"}
+            ll.apply_edits(path, [edit], run_id="A")
+            target = json.loads(ll.history_path(path).read_text())["record_id"]
+            self.interrupt_after_replace(path, lambda: ll.rollback_last(path, run_id="A"))
+            ll.apply_edits(path, [dict(edit, text="second")], run_id="B")
+            history = ll.history_path(path).read_bytes()
+            result = ll.rollback_last(path, run_id="A")
+            self.assertEqual(result["rolled_back"], target)
+            self.assertEqual(path.read_text(), "## Rules\n- [L1] second\n")
+            self.assertEqual(ll.history_path(path).read_bytes(), history)
+            ll.rollback_last(path, run_id="B")
+            self.assertEqual(path.read_text(), "## Rules\n- [L1] start\n")
+
+    def test_alternate_spelling_cannot_overwrite_an_interrupted_create(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "notes.md"
+            path.write_text("## Rules\n")
+            alternate = path.with_name("Notes.md")
+            if not alternate.exists():
+                self.skipTest("Requires a case-insensitive filesystem")
+            edits = [{"action": "create", "category": "Rules", "text": "one", "evidence": "a"}]
+            self.interrupt_after_replace(path, lambda: ll.apply_edits(path, edits, run_id="A"))
+            ll.apply_edits(alternate, [dict(edits[0], text="two")], run_id="B")
+            self.assertEqual(ll.apply_edits(path, edits, run_id="A")["ids"], ["L1"])
+            self.assertEqual(ll.validate_file(path)["history_records"], 2)
+            ll.rollback_last(alternate)
+            self.assertNotIn("[L2]", path.read_text())
+
+    def test_digest_cannot_consume_interrupted_create_result(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Rules\n")
+            edits = [{"action": "create", "category": "Rules", "text": "one", "evidence": "a"}]
+            self.interrupt_after_replace(path, lambda: ll.apply_edits(path, edits, run_id="A"))
+            ll.regenerate_digest_file(path)
+            installed = path.read_bytes()
+            self.assertEqual(ll.apply_edits(path, edits, run_id="A")["ids"], ["L1"])
+            self.assertEqual(path.read_bytes(), installed)
+            self.assertEqual(ll.validate_file(path)["history_records"], 1)
+
+    def test_same_stem_files_restore_their_own_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = [Path(tmp) / name for name in ("notes.md", "notes.markdown")]
+            for path in files:
+                path.write_text(f"## Rules\n- [L1] {path.name}\n")
+                ll.apply_edits(path, [{"action": "update", "id": "L1", "text": "same", "reason": "r"}])
+            for path in files:
+                ll.rollback_last(path)
+                self.assertEqual(path.read_text(), f"## Rules\n- [L1] {path.name}\n")
+
+    def test_other_extension_cannot_replace_history_during_append(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = Path(tmp) / "notes.md", Path(tmp) / "notes.txt"
+            for path in (first, second):
+                path.write_text("## Rules\n- [L1] original\n")
+            edits = [{"action": "update", "id": "L1", "text": "new", "reason": "r"}]
+            replace, flock = os.replace, fcntl.flock
+
+            def interleave(src, dst):
+                if Path(dst) == ll.history_path(first):
+                    # Attempt the second real file lock without waiting on our own writer.
+                    with mock.patch.object(os, "replace", replace), mock.patch.object(
+                            fcntl, "flock", lambda fd, op: flock(fd, op | fcntl.LOCK_NB)):
+                        try:
+                            ll.apply_edits(second, edits)
+                        except BlockingIOError:
+                            pass
+                replace(src, dst)
+
+            with mock.patch.object(os, "replace", interleave):
+                ll.apply_edits(first, edits)
+            if "original" in second.read_text():
+                ll.apply_edits(second, edits)
+            for path in (first, second):
+                ll.rollback_last(path)
+                self.assertIn("original", path.read_text())
+
+    def test_apply_retry_after_text_replace_does_not_create_twice(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), SAMPLE)
+            edits = [{"action": "create", "category": "Known Traps", "text": "one", "evidence": "a"},
+                     {"action": "create", "category": "Known Traps", "text": "two", "evidence": "b"}]
+            self.interrupt_after_replace(path, lambda: ll.apply_edits(path, edits))
+            installed = path.read_bytes()
+            self.assertFalse(ll.history_path(path).exists())
+            self.assertEqual(ll.apply_edits(path, edits)["ids"], ["L3", "L4"])
+            self.assertEqual(path.read_bytes(), installed)
+            rows = [json.loads(line) for line in ll.history_path(path).read_text().splitlines()]
+            self.assertEqual([row["id"] for row in rows], ["L3", "L4"])
+            self.assertEqual(ll.rollback_last(path)["id"], "L4")
+
+    def test_no_phantom_before_install_and_no_duplicate_after_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), SAMPLE)
+            edits = [{"action": "create", "category": "Known Traps", "text": "one", "evidence": "a"}]
+            replace = os.replace
+
+            def stop_before_text(src, dst):
+                if Path(dst) == path:
+                    raise InterruptedError
+                replace(src, dst)
+
+            with mock.patch.object(os, "replace", stop_before_text), self.assertRaises(InterruptedError):
+                ll.apply_edits(path, edits)
+            self.assertEqual(path.read_text(), SAMPLE)
+            self.assertFalse(ll.history_path(path).exists())
+            self.interrupt_after_replace(ll.history_path(path), lambda: ll.apply_edits(path, edits))
+            self.assertTrue(ll.validate_file(path)["recovery_pending"])
+            saved = ll.history_path(path).read_bytes()
+            self.assertEqual(ll.apply_edits(path, edits)["ids"], ["L3"])
+            self.assertEqual(ll.history_path(path).read_bytes(), saved)
+            self.assertFalse(ll.validate_file(path)["recovery_pending"])
+
+    def test_changed_document_keeps_pending_proof_for_reconciliation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), SAMPLE)
+            edits = [{"action": "retire", "id": "L1", "reason": "old"}]
+            self.interrupt_after_replace(path, lambda: ll.apply_edits(path, edits))
+            installed = path.read_bytes()
+            path.write_bytes(installed + b"new data\n")
+            with self.assertRaises(ll.LedgerError) as error:
+                ll.regenerate_digest_file(path)
+            self.assertEqual(error.exception.code, "learnings_recovery_conflict")
+            self.assertFalse(ll.history_path(path).exists())
+            self.assertEqual(path.read_bytes(), installed + b"new data\n")
+            path.write_bytes(installed)
+            self.assertEqual(ll.rollback_last(path)["id"], "L1")
+            self.assertEqual(ll.validate_file(path)["history_records"], 2)
+
+    def test_legacy_single_line_history_can_still_restore_an_entry(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Rules\n- [L1] new\n")
+            row = {"schema": 1, "action": "update", "record_id": "h1", "id": "L1",
+                   "before": {"line": "- [L1] old", "section": "Rules", "line_index": 1},
+                   "after": {"line": "- [L1] new", "section": "Rules"}}
+            ll.history_path(path).write_text(json.dumps(row) + "\n")
+            self.assertEqual(ll.rollback_last(path)["rolled_back"], "h1")
+            self.assertEqual(path.read_bytes(), b"## Rules\n- [L1] old\n")
+
+    def test_retry_interrupted_inverse_keeps_the_earlier_edit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), SAMPLE)
+            ll.apply_edits(path, [{"action": "update", "id": "L1", "text": text, "reason": "r"}
+                                  for text in ("earlier", "latest")])
+            self.interrupt_after_replace(path, lambda: ll.rollback_last(path))
+            result = ll.rollback_last(path)
+            rows = [json.loads(line) for line in ll.history_path(path).read_text().splitlines()]
+            self.assertEqual(result["rolled_back"], rows[1]["record_id"])
+            self.assertEqual(len(rows), 3)
+            self.assertEqual(rows[2]["rollback_of"], rows[1]["record_id"])
+            self.assertIn("earlier", path.read_text())
+
+    def test_rollback_selects_edit_that_won_the_file_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), MID_SECTION)
+            ll.apply_edits(path, [{"action": "update", "id": "L1", "text": "first", "reason": "r"}])
+            expected = path.read_bytes()
+            flock = fcntl.flock
+            pending = [{"action": "update", "id": "L2", "text": "second", "reason": "r"}]
+
+            def writer_first(fd, operation):
+                if pending and operation == fcntl.LOCK_EX:
+                    ll.apply_edits(path, [pending.pop()])
+                return flock(fd, operation)
+
+            with mock.patch.object(fcntl, "flock", writer_first):
+                result = ll.rollback_last(path)
+            self.assertEqual(result["id"], "L2")
+            self.assertEqual(path.read_bytes(), expected)
+
+
 class LedgerPositionalRollbackTests(unittest.TestCase):
     """Adversarial-review BLOCKING-1: byte-identity must hold mid-section."""
 
@@ -427,6 +719,17 @@ class LedgerDriftGuardTests(unittest.TestCase):
             self.assertFalse(doc.entries[3].retired)
             self.assertIn("second", doc.entries[3].text)
 
+    def test_first_digest_cannot_split_freehand_continuation_on_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            original = ("## Rules\n- [2026-01-01] freehand\n  original proof\n"
+                        "- [L2] two\n- [L3] three\n- [L4] four\n- [L5] five\n"
+                        "- [L1] one\n## Retired Learnings\n")
+            path = _write(Path(tmp), original)
+            ll.apply_edits(path, [{"action": "retire", "id": "L1", "reason": "old"}])
+            ll.regenerate_digest_file(path)
+            ll.rollback_last(path)
+            self.assertTrue(path.read_text().endswith(original), path.read_text())
+
     def test_freehand_lines_above_cannot_retire_restored_entry(self) -> None:
         # Freehand insertions above the entry's section between apply and
         # rollback previously shifted the restore into the PREVIOUS section —
@@ -470,6 +773,19 @@ class LedgerCapBoundaryTests(unittest.TestCase):
         )
         hist.write_text(body, encoding="utf-8")
 
+    def test_new_history_row_must_fit_before_any_replacement(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), MID_SECTION)
+            before = path.read_bytes()
+            edits = [{"action": "update", "id": "L1", "text": "x", "reason": "r" * ll.HISTORY_MAX_BYTES}]
+            with self.assertRaises(ll.LedgerError) as ctx:
+                ll.apply_edits(path, edits)
+            self.assertEqual(ctx.exception.code, "learnings_history_full")
+            self.assertEqual(path.read_bytes(), before)
+            self.assertFalse(ll.history_path(path).exists())
+            ll.apply_edits(path, edits, history_max_bytes=2 * ll.HISTORY_MAX_BYTES)
+            self.assertEqual(json.loads(ll.history_path(path).read_bytes())["reason"], edits[0]["reason"])
+
     def test_batch_over_cap_refuses_with_no_phantom_rows(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = _write(Path(tmp), MID_SECTION)
@@ -505,6 +821,16 @@ class LedgerCapBoundaryTests(unittest.TestCase):
                 ll.rollback_last(path)
             self.assertEqual(ctx.exception.code, "learnings_history_full")
             self.assertEqual(path.read_bytes(), after_apply)
+            import subprocess
+            original = hist.read_bytes()
+            result = subprocess.run(
+                [sys.executable, str(SCRIPTS / "cobbler_agents.py"), "learnings", "rollback",
+                 "--file", str(path), "--history-max-records", str(ll.HISTORY_MAX_RECORDS + 1)],
+                capture_output=True, text=True, timeout=20, stdin=subprocess.DEVNULL)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(hist.read_bytes().startswith(original))
+            self.assertEqual(len(hist.read_bytes().splitlines()), ll.HISTORY_MAX_RECORDS + 1)
+            self.assertIn(json.loads(existing)["record_id"], hist.read_text().splitlines()[-1])
 
 
 class LedgerContentionTests(unittest.TestCase):

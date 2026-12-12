@@ -52,13 +52,16 @@ from cobbler_runtime.landing_authority import (
     attest_readiness,
     grant_driver_authorization,
     initial_control,
-    invalidate_on_head_change,
     strip_worker_authority_claims,
     terminal_action,
 )
+from cobbler_runtime.landing_receipts import Receipts, checked_review, proof_digest
+from cobbler_runtime.preflight_cache import cleanup_only_tip_attestation
 from cobbler_runtime.landing_profile import evaluate_landing_profile
 from cobbler_runtime.merge_evidence import compute_merge_evidence
 from cobbler_runtime.schema import ValidationIssue
+from cobbler_runtime.storage import StorageError
+from cobbler_runtime.teams import session_object, session_update
 
 
 DEFAULT_SESSION = ".elves-session.json"
@@ -208,7 +211,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=None,
         help=(
             "Optional project-profile base ref. Defaults to session project_base_ref "
-            "and then origin/main; it is resolved once to an exact commit."
+            "and then the origin default branch. Resolve once to an exact commit."
         ),
     )
     parser.add_argument(
@@ -229,12 +232,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
             "and exits without running readiness again."
         ),
     )
+    parser.add_argument("--record-readiness", nargs="?", const="", metavar="REVIEW_JSON",
+                        help="Bind a host review or team record-review receipt to a clean evidence tip.")
+    parser.add_argument("--cleanup-of", metavar="SHA", help="Check a cleanup child of a proven commit.")
+    parser.add_argument("--merge-evidence-only", action="store_true", help="Report current PR evidence only.")
     return parser.parse_args(argv)
 
 
 def load_json(path: Path) -> dict[str, Any]:
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=session_object)
     except OSError as exc:
         raise SystemExit(f"Session file could not be read: {path}: {exc}") from exc
     except json.JSONDecodeError as exc:
@@ -654,12 +661,12 @@ def check_legacy_acceptance_mapping(
         )
 
 
-def check_plan(plan_path: Path, session: dict[str, Any], report: Report) -> None:
+def check_plan(plan_path: Path, session: dict[str, Any], report: Report, *, committed=None) -> None:
     if not plan_path.exists():
         report.error("plan_missing", f"Plan file not found: {plan_path}")
         return
     try:
-        text = plan_path.read_text(encoding="utf-8")
+        text = committed if committed is not None else plan_path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
         report.error("plan_unparseable", f"Plan file could not be parsed: {plan_path}: {exc}")
         return
@@ -1171,6 +1178,11 @@ def _strict_repo_file(
 def _check_session_git_identity(
     session: dict[str, Any], repo_root: Path, report: Report
 ) -> None:
+    if "worktree_path" in session:
+        recorded = session["worktree_path"]
+        if (not isinstance(recorded, str) or not Path(recorded).is_absolute()
+                or Path(recorded).resolve() != repo_root):
+            report.error("session_worktree_mismatch", "Session worktree does not match --repo-root.")
     run_id = session.get("run_id")
     if not isinstance(run_id, str) or not run_id.strip():
         report.error(
@@ -1219,9 +1231,7 @@ def _landing_control_from_session(
 ) -> tuple[LandingControl, dict[str, Any] | None]:
     """Load only host-owned landing state; worker authority claims are ignored."""
 
-    raw = session.get("landing")
-    if raw is None:
-        return initial_control(), None
+    raw = session.get("landing", {"worker_merge_authority": False})
     if not isinstance(raw, dict):
         report.error("landing_invalid", "Session field `landing` must be an object.")
         return initial_control(), None
@@ -1270,8 +1280,8 @@ def _check_project_landing_profile(
     *,
     base_ref: str | None,
 ) -> None:
-    configured_base = base_ref or session.get("project_base_ref") or "origin/main"
-    if not isinstance(configured_base, str) or not configured_base.strip():
+    configured_base = session.get("project_base_ref") if base_ref is None else base_ref
+    if configured_base is not None and (not isinstance(configured_base, str) or not configured_base.strip()):
         report.error(
             "project_landing_base_invalid",
             "Project landing base must be a non-empty Git ref.",
@@ -1294,174 +1304,250 @@ def _check_project_landing_profile(
             report.error("project_landing_blocking_failed", message)
 
 
-def _check_host_landing_control(
-    session: dict[str, Any],
-    repo_root: Path,
-    report: Report,
-    *,
-    pr: str | None = None,
-) -> None:
-    """Bind declared v2.3 landing control to a required exact-HEAD attestation."""
-
-    current = _git(repo_root, "rev-parse", "--verify", "HEAD^{commit}")
-    current_head = current.stdout.strip() if current.returncode == 0 else ""
-    if EXACT_COMMIT_RE.fullmatch(current_head) is None:
-        report.error(
-            "current_head_invalid",
-            "Landing readiness requires Git to resolve HEAD to an exact 40-character commit.",
-        )
-        return
-
-    from cobbler_runtime.teams import readiness_check as team_readiness_check
-    try:
-        team_readiness_check(session, current_head)
-    except ValidationIssue as exc:
-        report.error(exc.code, exc.message)
-
-    control, readiness = _landing_control_from_session(session, report)
-    if readiness is None:
-        report.landing = terminal_action(control, current_head=current_head)
-        if isinstance(session.get("landing"), dict):
-            report.error(
-                "readiness_missing",
-                "Session declares v2.3 landing control but has no host exact-HEAD "
-                "readiness attestation. Attest readiness before declaring the PR landable "
-                "or authorizing merge.",
-            )
-        return
-
-    attested_head = readiness.get("head")
-    if not isinstance(attested_head, str) or EXACT_COMMIT_RE.fullmatch(attested_head) is None:
-        report.error(
-            "readiness_head_invalid",
-            "Session landing.readiness.head must be an exact 40-character commit HEAD.",
-        )
-        report.landing = terminal_action(control, current_head=current_head)
-        return
-    if attested_head.lower() != current_head.lower():
-        invalidated = invalidate_on_head_change(
-            LandingControl(
-                landing_outcome=control.landing_outcome,
-                driver_authorized=control.driver_authorized,
-                ready=True,
-                readiness_head=attested_head,
-            ),
-            current_head=current_head,
-        )
-        report.error(
-            "readiness_head_changed",
-            f"Readiness was attested at {attested_head}, but current HEAD is "
-            f"{current_head}; the attestation is invalidated and must be refreshed.",
-        )
-        report.landing = terminal_action(invalidated, current_head=current_head)
-        return
-
-    inputs_digest = readiness.get("inputs_digest")
-    if not isinstance(inputs_digest, str) or re.fullmatch(r"[0-9a-fA-F]{64}", inputs_digest) is None:
-        report.error(
-            "readiness_digest_invalid",
-            "Session landing.readiness.inputs_digest must be a 64-character SHA-256 digest.",
-        )
-        report.landing = terminal_action(control, current_head=current_head)
-        return
-
-    project_result = report.project_landing
-    project_green = True
-    project_digest: str | None = None
-    if project_result is not None and project_result.get("profile_present") is True:
-        live_digest = project_result.get("digest")
-        attested_digest = readiness.get("project_landing_checks_digest")
-        attested_green = readiness.get("project_landing_checks_green") is True
-        if not attested_green:
-            report.error(
-                "project_landing_attestation_missing",
-                "Present project landing profile requires host-owned "
-                "project_landing_checks_green:true readiness evidence.",
-            )
-        if (
-            not isinstance(attested_digest, str)
-            or re.fullmatch(r"[0-9a-fA-F]{64}", attested_digest) is None
-        ):
-            report.error(
-                "project_landing_digest_invalid",
-                "Present project landing profile requires a 64-character host-owned digest.",
-            )
-        elif not isinstance(live_digest, str) or attested_digest.lower() != live_digest.lower():
-            report.error(
-                "project_landing_digest_mismatch",
-                "Host project landing digest does not match the live exact-HEAD result.",
-            )
-        project_green = (
-            project_result.get("green") is True
-            and attested_green
-            and isinstance(live_digest, str)
-            and isinstance(attested_digest, str)
-            and live_digest.lower() == attested_digest.lower()
-        )
-        project_digest = live_digest if project_green else None
-    elif "project_landing_checks_green" in readiness or "project_landing_checks_digest" in readiness:
-        report.error(
-            "project_landing_attestation_stale",
-            "Readiness carries project landing evidence but the tracked profile is missing.",
-        )
-        project_green = False
-
-    # "Can it merge?" and "was it tested?" come from GitHub and the pull
-    # request's local test record for this exact HEAD, never from a typed flag.
-    evidence = compute_merge_evidence(repo_root, local_head=current_head, pr=pr)
-    report.merge_evidence = evidence.to_dict()
-    acceptance_complete = not report.errors and readiness.get("acceptance_complete") is True
-    updated, attestation = attest_readiness(
-        control,
-        head=current_head,
-        acceptance_complete=acceptance_complete,
-        blockers_resolved=readiness.get("blockers_resolved") is True,
-        exact_tip_review_clean=readiness.get("exact_tip_review_clean") is True,
-        required_checks_green=evidence.green,
-        worktree_clean=readiness.get("worktree_clean") is True,
-        inputs_digest=inputs_digest,
-        project_landing_checks_green=project_green,
-        project_landing_checks_digest=project_digest,
+def _blob(root, path, head):
+    return subprocess.check_output(
+        ["git", "cat-file", "blob", f"{head}:{path.relative_to(root).as_posix()}"],
+        cwd=root, stdin=subprocess.DEVNULL, timeout=30,
     )
-    if "required_checks_green" in readiness and (
-        readiness.get("required_checks_green") is True
-    ) != evidence.green:
-        report.warn(
-            "typed_required_checks_green_ignored",
-            "Session landing.readiness.required_checks_green disagrees with the "
-            "computed merge evidence and is ignored.",
-        )
+
+
+def _clean_at(root, head):
+    status = _git(root, "status", "--porcelain=v1", "--untracked-files=all")
+    return (status.returncode == 0 and not status.stdout
+            and _git(root, "rev-parse", "HEAD").stdout.strip() == head)
+
+
+def _cleanup_verified(root, head, parent, session, path, report):
+    paths = [path.relative_to(root).as_posix()]
+    for name in ("execution_log_path", "survival_guide_path"):
+        if session.get(name):
+            item = (root / session[name]).resolve().relative_to(root).as_posix()
+            if not _git(root, "cat-file", "-e", f"{parent}:{item}").returncode:
+                paths.append(item)
+    diff = _git(root, "diff", "--name-status", "--no-renames", parent, head)
+    parents = _git(root, "show", "-s", "--format=%P", head)
+    rows = diff.stdout.splitlines()
+    # An exact set of operational deletions proves equality of every other blob.
+    ok = cleanup_only_tip_attestation(
+        parent_tip=parents.stdout.strip(), proven_tip=parent,
+        name_status_rows=rows, recorded_operational_paths=paths,
+        product_test_input_digest_unchanged=all(row.startswith("D\t") for row in rows),
+    )
+    if diff.returncode or parents.returncode or not ok["reuse"]:
+        report.error("readiness_head_changed", "Cleanup must delete only the recorded files from the proven parent.")
+
+
+def _worker_exit(root, session):
+    """An empty timestamp means that delegation is known but exit is unproved."""
+    from cobbler_runtime import full_run
+    from cobbler_runtime.native_worker import native_worker_paths
+    from cobbler_runtime.storage import read_json
+
+    route = (session.get("model_routes") or {}).get("implementation") or {}
+    worker = session.get("worker_report") or {}
+    sid = route.get("session_id") or worker.get("session_id") or session.get("worker_session_id")
+    if not session.get("run_id"):
+        return "" if sid or route or worker else None
+    try:
+        original = session["run_id"]
+        run_id = route.get("run_id") or original
+        if not isinstance(run_id, str):
+            return ""
+        native, _ = native_worker_paths(root, run_id)
+        if native.exists():
+            data = read_json(native, repo_root=root)
+            if run_id != original:
+                # The new supervisor owns the exit. Prove each link back to
+                # the original failed attempt before accepting its timestamp.
+                import hashlib
+                from cobbler_runtime.storage import DEFAULT_JSON_MAX_BYTES, open_repo_text
+
+                if data.get("worktree") != str(root.resolve()):
+                    return ""
+                seen = set()
+                link = data
+                while link.get("run_id") != original:
+                    source = link.get("source_run_id")
+                    if (not isinstance(source, str) or source in seen
+                            or link.get("original_run_id") != original
+                            or link.get("source_branch") != session["branch"]
+                            or link.get("source_session_id") != sid):
+                        return ""
+                    seen.add(source)
+                    path, _ = native_worker_paths(root, source)
+                    with open_repo_text(root, path) as stream:
+                        raw = stream.buffer.read(DEFAULT_JSON_MAX_BYTES + 1)
+                    if len(raw) > DEFAULT_JSON_MAX_BYTES:
+                        return ""
+                    if hashlib.sha256(raw).hexdigest() != link.get("source_state_sha256"):
+                        return ""
+                    link = json.loads(raw)
+                    if (not isinstance(link, dict) or link.get("run_id") != source
+                            or link.get("session_id") != sid or link.get("status") != "failed"
+                            or link.get("host") != data.get("host")
+                            or link.get("worktree") != str(root.resolve())
+                            or link.get("assigned_branch") != session["branch"]):
+                        return ""
+            if (data.get("session_id") == sid and sid and data.get("run_id") == run_id
+                    and data.get("status") == "complete" and data.get("exit_code") == 0
+                    and data.get("assigned_branch") == session["branch"]
+                    and data.get("authority_verified") is True):
+                return data.get("completed_at") or ""
+            return ""
+        if run_id != original:
+            return ""
+        if sid:
+            state = full_run.load_state(root, sid)
+            record = full_run.read_exit_record(full_run.full_run_root(root, sid), repo_root=root)
+            if state.pid is None and state.closed_process_identity:
+                if full_run.verified_closed_exit(state) != record:
+                    return ""
+                if (record and state.status == "complete" and state.branch == session["branch"]
+                        and record.get("exit_code") == 0):
+                    return record.get("completed_at") or ""
+                return ""
+            if (record and state.branch == session["branch"] and state.status == "complete"
+                    and record.get("exit_code") == 0
+                    and full_run.verified_closed_exit(state) == record):
+                return record.get("completed_at") or ""
+            return ""
+    except (ValidationIssue, StorageError, KeyError, ValueError, OSError):
+        return ""
+    return "" if route or worker else None
+
+
+def _merge_proof(root, head, report, pr, session=None):
+    exit_time = _worker_exit(root, session) if session else None
+    extra = {"worker_exit": exit_time} if exit_time is not None else {}
+    evidence = compute_merge_evidence(root, local_head=head, pr=pr, **extra)
+    report.merge_evidence = evidence.to_dict()
     if evidence.failed_checks:
-        report.warn(
-            "failed_checks_to_triage",
-            "Failed checks on the pull request to triage (required ones also block "
-            "merging): " + ", ".join(evidence.failed_checks),
-        )
+        report.warn("failed_checks_to_triage", ", ".join(evidence.failed_checks))
     if not evidence.can_merge:
-        report.error(
-            "merge_evidence_cannot_merge",
-            f"GitHub does not allow this {evidence.path} pull request to merge: "
-            + ", ".join(evidence.merge_reasons),
-        )
+        report.error("merge_evidence_cannot_merge", ", ".join(evidence.merge_reasons))
     if not evidence.tested:
-        report.error(
-            "merge_evidence_not_tested",
-            f"No test proof for {current_head} on the {evidence.path} path: "
-            + ", ".join(evidence.test_reasons),
+        report.error("merge_evidence_not_tested", ", ".join(evidence.test_reasons))
+    return evidence
+
+
+def _check_host_landing_control(session, repo_root, report, *, args, path, current_head):
+    from cobbler_runtime.teams import readiness_check as team_readiness_check
+    control, typed = _landing_control_from_session(session, report)
+    evidence = _merge_proof(repo_root, current_head, report, args.pr, session)
+    if typed and "required_checks_green" in typed and (typed["required_checks_green"] is True) != evidence.green:
+        report.warn("typed_required_checks_green_ignored", "GitHub evidence supersedes the typed check result.")
+    receipts = Receipts(repo_root, session, path)
+    grant = receipts.read("grant")
+    if grant:
+        control = grant_driver_authorization(control, grant_source=grant["source"], active_run=True)
+    parent = args.cleanup_of
+    reviewed = parent or current_head
+    record = args.record_readiness is not None
+    if parent:
+        _cleanup_verified(repo_root, current_head, parent, session, path, report)
+    saved = receipts.read("readiness") if not record else {}
+    if record:
+        source = (load_json(repo_root / args.record_readiness) if args.record_readiness
+                  else receipts.read("review"))
+    else:
+        source = saved.get("review")
+        if not saved:
+            report.error("readiness_missing", "No host proof. Record the independent review with --record-readiness.")
+        elif saved.get("head") != reviewed:
+            report.error("readiness_head_changed", "The review belongs to a different commit.")
+    project = report.project_landing or {}
+    profile = project.get("digest") if project.get("profile_present") else None
+    if not record and project.get("profile_present") and not saved.get("project_landing_checks_digest"):
+        report.error("project_landing_attestation_missing", "The profile needs a host receipt.")
+    elif not record and not parent and saved.get("project_landing_checks_digest") != profile:
+        report.error("project_landing_digest_mismatch", "The live profile differs from the host receipt.")
+    review = None
+    try:
+        if source:
+            review = checked_review(session, source, reviewed, new=bool(args.record_readiness))
+            if "team" in session:
+                session = {**session, "team": {**session["team"], "review": review}}
+        # Cleanup removes the session linked to the already verified lane ledger.
+        # Callback queues remain live until landing.
+        active = session.copy()
+        if parent:
+            active.pop("team_lanes", None)
+        team_readiness_check(active, reviewed)
+    except (ValueError, ValidationIssue, OSError, TypeError) as exc:
+        report.error(getattr(exc, "code", "review_invalid"), str(exc))
+        review = None
+    if not review and (record or saved):
+        report.error("review_missing", "A clean independent review at the evidence commit is required.")
+    if record and args.record_readiness and source.get("blockers_resolved") is not True:
+        report.error("blockers_unresolved", "The driver must confirm resolution of review findings.")
+    checks = report.merge_evidence
+    inputs = proof_digest(session, reviewed, review, saved.get("project_landing_checks_digest") if parent else profile,
+                          saved.get("checks") if parent else checks)
+    if not record and saved and saved.get("inputs_digest") != inputs:
+        report.error("readiness_digest_mismatch", "The current evidence differs from the recorded proof.")
+    if parent:
+        inputs = proof_digest(session, current_head, review, profile, checks)
+    # Network checks and callback collection must not block session writers.
+    # Serialize the final read and publication with those writers.
+    from contextlib import nullcontext
+    with (nullcontext() if parent else session_update(path, repo_root=repo_root)):
+        clean = _clean_at(repo_root, current_head)
+        if not parent and path.read_bytes() != _blob(repo_root, path, current_head):
+            clean = False
+        if not clean:
+            report.error("worktree_dirty", "Commit or remove local changes before recording readiness.")
+        updated, attestation = attest_readiness(
+            control, head=current_head, acceptance_complete=not report.errors,
+            blockers_resolved=bool(review) and not report.errors, exact_tip_review_clean=bool(review),
+            required_checks_green=evidence.green, worktree_clean=clean,
+            inputs_digest=inputs, project_landing_checks_green=not profile or project.get("green") is True,
+            project_landing_checks_digest=profile,
+            previous_digest=None if record or parent else saved.get("inputs_digest"),
         )
-    if not attestation.ready:
-        report.error(
-            "readiness_incomplete",
-            "Host readiness attestation is incomplete: "
-            + ", ".join(attestation.reasons),
-        )
+        kind = "cleanup" if parent else "readiness"
+        if attestation.ready and (record or parent):
+            receipts.write(kind, {"head": current_head, "review": review, "checks": checks,
+                                  "inputs_digest": inputs, "project_landing_checks_digest": profile})
     report.landing = terminal_action(updated, current_head=current_head)
+    report.landing.update(receipt=str(receipts.path(kind)), proof_status="ready" if attestation.ready else "unproved")
 
 
-def _grant_session_driver_authorization(session_path: Path, source: str) -> dict[str, Any]:
-    """Persist a host grant without changing or discarding readiness evidence."""
+def _grant_session_driver_authorization(session_path: Path, source: str, *, repo_root=None, plan=None) -> dict[str, Any]:
+    """Validate the selected session while holding the same lock as helper registration."""
+    with session_update(session_path, repo_root=repo_root) as (session, save):
+        report = Report()
+        if repo_root is not None:
+            _strict_repo_file(session_path, base=repo_root, repo_root=repo_root, label="session", report=report)
+            _check_session_git_identity(session, repo_root, report)
+            if not isinstance(session.get("plan_path"), str) or not session["plan_path"].strip():
+                report.error("session_plan_path_missing", "Missing authoritative plan path.")
+            else:
+                recorded = _strict_repo_file(session["plan_path"], base=repo_root, repo_root=repo_root,
+                                             label="plan", report=report)
+                if plan is not None:
+                    explicit = _strict_repo_file(plan, base=repo_root, repo_root=repo_root,
+                                                 label="plan", report=report)
+                    if recorded != explicit:
+                        report.error("plan_path_mismatch", "Explicit --plan must match the session.")
+        elif plan is not None:
+            base = repo_root or session_path.parent
+            recorded = session.get("plan_path")
+            if not recorded or resolve_path(str(recorded), base) != resolve_path(plan, base):
+                report.error("plan_path_mismatch", "Explicit --plan must match the session.")
+        _landing_control_from_session(session, report)
+        if report.errors:
+            raise ValueError(", ".join(item.code for item in report.errors))
+        if repo_root is not None and _blob(repo_root, session_path, "HEAD") != session_path.read_bytes():
+            raise ValueError("The session differs from committed evidence")
+        landing = _apply_grant(session, source)
+        if repo_root is None:
+            save()
+        else:
+            Receipts(repo_root, session, session_path).write("grant", {"source": source})
+        return landing
 
-    session = load_json(session_path)
+
+def _apply_grant(session, source):
     landing = session.get("landing")
     if landing is None:
         landing = {}
@@ -1479,22 +1565,21 @@ def _grant_session_driver_authorization(session_path: Path, source: str) -> dict
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
 
-    # Deliberately mutate only host authority. In particular, preserve the
-    # readiness object byte-for-byte at the data-model level.
+    # A grant changes authority only. The host checks freshness separately.
     landing["outcome"] = granted.landing_outcome
     landing["driver_authorized"] = granted.driver_authorized
     landing["authorized_by"] = source
     landing["worker_merge_authority"] = False
     session["landing"] = landing
-    replacement = session_path.with_name(f".{session_path.name}.tmp-{os.getpid()}")
-    replacement.write_text(json.dumps(session, indent=2) + "\n", encoding="utf-8")
-    os.replace(replacement, session_path)
     return landing
 
 
 def run_checks(args: argparse.Namespace) -> Report:
     report = Report()
     repo_root = Path(args.repo_root).expanduser().resolve() if args.repo_root else None
+    if args.cleanup_of or args.record_readiness is not None or args.merge_evidence_only:
+        if not repo_root or sum([bool(args.cleanup_of), args.record_readiness is not None, args.merge_evidence_only]) != 1:
+            raise ValueError("Choose one host operation and pass --repo-root")
     if repo_root is not None:
         if _git(repo_root, "rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
             report.error(
@@ -1502,22 +1587,46 @@ def run_checks(args: argparse.Namespace) -> Report:
                 f"Strict landing root is not a Git worktree: {repo_root}",
             )
             return report
-        session_path = _strict_repo_file(
-            args.session,
-            base=repo_root,
-            repo_root=repo_root,
-            label="session",
-            report=report,
-        )
-        if session_path is None:
+        head = _git(repo_root, "rev-parse", "--verify", "HEAD^{commit}").stdout.strip()
+        if not EXACT_COMMIT_RE.fullmatch(head):
+            report.error("current_head_invalid", "Cannot resolve Git HEAD.")
             return report
+        if args.merge_evidence_only:
+            _merge_proof(repo_root, head, report, args.pr)
+            return report
+        if args.cleanup_of:
+            if not EXACT_COMMIT_RE.fullmatch(args.cleanup_of):
+                raise ValueError("Cleanup needs an exact evidence SHA")
+            session_path = (repo_root / args.session).resolve()
+            session_path.relative_to(repo_root)
+        else:
+            session_path = _strict_repo_file(args.session, base=repo_root, repo_root=repo_root,
+                                             label="session", report=report)
+            if session_path is None:
+                return report
+        committed = _blob(repo_root, session_path, args.cleanup_of or head)
+        session = json.loads(committed, object_pairs_hook=session_object)
+        if not isinstance(session, dict):
+            raise ValueError("Committed session must be a JSON object")
+        if not args.cleanup_of and session_path.read_bytes() != committed:
+            report.error("session_changed", "Local session differs from committed evidence.")
+            # Diagnose attempted overrides without consuming them as authority.
+            local = load_json(session_path)
+            _landing_control_from_session(local, report)
+            if isinstance(local.get("landing"), dict) and "readiness" in local["landing"]:
+                report.warn("typed_required_checks_green_ignored", "Local readiness cannot replace live checks.")
     else:
         session_path = Path(args.session).expanduser().resolve()
-    session = load_json(session_path)
-    base = session_path.parent
+        session = load_json(session_path)
+    base = repo_root or session_path.parent
 
     if repo_root is not None:
+        prior_errors = len(report.errors)
         _check_session_git_identity(session, repo_root, report)
+        if len(report.errors) != prior_errors and (
+            session.get("team_callback") or any(e.code == "session_worktree_mismatch" for e in report.errors)
+        ):
+            return report
 
     check_session_batches(session, report)
     check_session_master_acceptance(session, report)
@@ -1561,7 +1670,13 @@ def run_checks(args: argparse.Namespace) -> Report:
         plan_raw = args.plan or recorded_plan_raw
         plan_path = resolve_path(str(plan_raw) if plan_raw else None, base)
     if plan_path is not None:
-        check_plan(plan_path, session, report)
+        plan_text = None
+        if repo_root:
+            blob = _blob(repo_root, plan_path, head)
+            if plan_path.read_bytes() != blob:
+                report.error("plan_changed", "Local plan differs from committed evidence.")
+            plan_text = blob.decode("utf-8")
+        check_plan(plan_path, session, report, committed=plan_text)
     else:
         report.error(
             "no_plan_path",
@@ -1601,7 +1716,7 @@ def run_checks(args: argparse.Namespace) -> Report:
             report,
             base_ref=args.project_base,
         )
-        _check_host_landing_control(session, repo_root, report, pr=args.pr)
+        _check_host_landing_control(session, repo_root, report, args=args, path=session_path, current_head=head)
 
     # One-line policy reminder when anything failed
     if report.errors:
@@ -1653,11 +1768,22 @@ def print_json(report: Report, session_path: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    session_path = Path(args.session).expanduser().resolve()
+    root = Path(args.repo_root).expanduser().resolve() if args.repo_root else None
+    session_path = Path(args.session).expanduser()
+    if not session_path.is_absolute():
+        session_path = (root or Path.cwd()) / session_path
     try:
         if args.grant_driver_authorization is not None:
+            if args.cleanup_of or args.record_readiness is not None or args.merge_evidence_only:
+                raise ValueError("A grant cannot be combined with another host operation")
+            if root is not None:
+                report = Report()
+                session_path = _strict_repo_file(session_path, base=root, repo_root=root,
+                                                 label="session", report=report)
+                if session_path is None:
+                    raise ValueError(", ".join(item.code for item in report.errors))
             landing = _grant_session_driver_authorization(
-                session_path, args.grant_driver_authorization
+                session_path, args.grant_driver_authorization, repo_root=root, plan=args.plan
             )
             if args.json:
                 print(
@@ -1680,6 +1806,9 @@ def main(argv: list[str] | None = None) -> int:
                 print("- Existing readiness preserved: yes")
             return 0
         report = run_checks(args)
+    except (StorageError, ValidationIssue, OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"Elves landing check ERROR: {exc}", file=sys.stderr)
+        return 2
     except SystemExit as exc:
         # load_json / validation usage exits
         message = str(exc) if exc.args else "usage error"

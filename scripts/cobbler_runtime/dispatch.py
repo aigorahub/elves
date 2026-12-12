@@ -103,56 +103,39 @@ def evaluate_quorum(
         blocked = True
         notes.append("Required lane failure(s): " + ", ".join(required_lane_failures))
 
-    # Zero reports can never verify a council.
-    if successful_count <= 0:
-        council_verified = False
-
-    if phase_required and successful_count <= 0:
-        blocked = True
-        if required_quorum is None:
-            notes.append("Required phase produced no successful independent reports")
-        else:
-            notes.append(
-                f"required_quorum={required_quorum} unmet "
-                f"(successful_independent_reports={successful_count})"
-            )
-    elif phase_required and required_quorum is not None:
-        if successful_count < required_quorum:
+    if phase_required:
+        minimum = required_quorum if required_quorum is not None else 1
+        met = successful_count >= minimum
+        if not met:
             blocked = True
+        if required_quorum is not None:
             notes.append(
-                f"required_quorum={required_quorum} unmet "
+                f"required_quorum={minimum} {'met' if met else 'unmet'} "
                 f"(successful_independent_reports={successful_count})"
             )
-        else:
-            council_verified = True
-            notes.append(
-                f"required_quorum={required_quorum} met "
-                f"(successful_independent_reports={successful_count})"
-            )
-    elif target_quorum is not None:
-        if successful_count >= target_quorum and successful_count > 0:
-            council_verified = True
-            notes.append(
-                f"target_quorum={target_quorum} met "
-                f"(successful_independent_reports={successful_count})"
-            )
-        else:
+        elif not met:
+            notes.append("Required phase produced no successful independent reports")
+
+    if target_quorum is not None:
+        met = successful_count >= target_quorum and successful_count > 0
+        council_verified = met
+        notes.append(
+            f"target_quorum={target_quorum} {'met' if met else 'unmet after fallbacks'} "
+            f"(successful_independent_reports={successful_count})"
+        )
+        if not met and not blocked:
             confidence = "reduced"
-            notes.append(
-                f"target_quorum={target_quorum} unmet after fallbacks; "
-                "host synthesis continues without council-verified label "
-                f"(successful_independent_reports={successful_count})"
-            )
+            notes.append("host synthesis continues without council-verified label")
+    elif phase_required and required_quorum is not None:
+        council_verified = successful_count >= required_quorum and successful_count > 0
+    elif successful_count:
+        notes.append("No quorum configured; host synthesis owns the fitted answer")
     else:
-        if successful_count > 0:
-            notes.append("No quorum configured; host synthesis owns the fitted answer")
-        else:
-            confidence = "low"
-            notes.append("No successful independent reports")
+        notes.append("No successful independent reports")
 
     ok = not blocked and successful_count > 0
     if blocked:
-        ok = False
+        council_verified = False
         confidence = "blocked"
     elif successful_count == 0:
         confidence = "low"

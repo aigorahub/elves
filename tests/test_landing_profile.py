@@ -257,6 +257,36 @@ class LandingProfileEvaluationTests(unittest.TestCase):
         self._run(root, "commit", "-qm", "feature")
         return root, base
 
+    def test_remote_default_and_explicit_base_with_a_decoy_main(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root, base = self._repo(raw, profile(path_check()))
+            remote = Path(raw) / "remote.git"
+            self._run(root, "init", "-q", "--bare", "-b", "trunk", str(remote))
+            self._run(root, "remote", "add", "origin", remote.as_uri())
+            self._run(root, "push", "-q", "origin", f"{base}:refs/heads/trunk", "HEAD:refs/heads/main")
+            self._run(root, "remote", "set-head", "origin", "-a")
+            self.assertEqual(evaluate_landing_profile(root).base_commit, base)
+            explicit = evaluate_landing_profile(root, base_ref="origin/main")
+            self.assertEqual(explicit.base_commit, self._run(root, "rev-parse", "HEAD"))
+
+            import elves_landing_check as landing
+            configured = {"project_base_ref": "origin/main"}
+            for session, override, expected in (
+                ({}, None, base), (configured, None, explicit.base_commit),
+                (configured, "origin/trunk", base),
+            ):
+                report = landing.Report()
+                landing._check_project_landing_profile(session, root, report, base_ref=override)
+                self.assertEqual(report.project_landing["base_commit"], expected)
+
+    def test_removed_local_profile_cannot_hide_committed_checks(self):
+        with tempfile.TemporaryDirectory() as raw:
+            root, base = self._repo(raw, profile(path_check()))
+            (root / ".elves" / "landing-profile.json").unlink()
+            result = evaluate_landing_profile(root, base_ref=base)
+            self.assertTrue(result.profile_present)
+            self.assertFalse(result.green)
+
     def test_blocking_advisory_skipped_and_post_merge_outcomes(self) -> None:
         raw_profile = profile(
             path_check(check_id="blocking-pass", paths=["scripts/**"]),

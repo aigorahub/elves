@@ -411,7 +411,7 @@ def _save_waivers(repo_root: Path, waivers: Sequence[Mapping[str, Any]]) -> Prof
 def resolve_changed_paths(
     repo_root: Path,
     *,
-    base_ref: str = "origin/main",
+    base_ref: str | None = None,
 ) -> tuple[dict[str, Any] | None, ProfileDiagnostic | None]:
     """Resolve exact HEAD/base/merge-base and bounded changed paths."""
 
@@ -559,7 +559,7 @@ def _parse_explicit_proposal(
 def observe_landing(
     repo_root: Path,
     *,
-    base_ref: str = "origin/main",
+    base_ref: str | None = None,
     note: str | None = None,
     propose_id: str | None = None,
     propose_when: Sequence[str] | None = None,
@@ -967,7 +967,7 @@ def set_exact_head_waiver(
     *,
     check_id: str,
     reason: str,
-    base_ref: str = "origin/main",
+    base_ref: str | None = None,
 ) -> LearnResult:
     """Record a host-owned exact-HEAD waiver for one check id."""
 

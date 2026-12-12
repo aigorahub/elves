@@ -31,7 +31,7 @@ import threading
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
@@ -247,7 +247,10 @@ def _terminal_event_types_present(
     return frozenset(found)
 
 
+# Silence can hide a stalled provider. This configurable wake asks the driver to inspect it.
 DEFAULT_STALE_SECONDS = 300
+# Bound paid tool loops. Operators can change the budget per packet with --max-turns.
+DEFAULT_MAX_TURNS = 80
 # Darwin process-group reaping is slower under CI load; give the exact recorded
 # supervisor a little longer to leave the group before failing closed.
 EXIT_RECORD_SETTLE_SECONDS = 0.75 if sys.platform == "darwin" else 0.25
@@ -276,11 +279,15 @@ _FULL_RUN_SECRET_ASSIGNMENT_RE = re.compile(
     r"[\"']?\s*[:=]\s*(?:bearer\s+)?[\"']?[^\s,;\"'}]{8,}[\"']?"
 )
 _PEM_BOUNDARY_RE = re.compile(r"-----\s*(?:BEGIN|END)\s+[A-Z0-9 ]*PRIVATE KEY\s*-----", re.I)
+# Packet reads and event replay materialize untrusted text in memory on every poll.
 MAX_PACKET_BYTES = 1024 * 1024
 MAX_EVENT_FILE_BYTES = 1024 * 1024
+# Many tiny events amplify validation CPU. Limit individual JSON allocations separately.
 MAX_EVENT_LINES = 2000
 MAX_EVENT_LINE_BYTES = 64 * 1024
-MAX_HIGH_RISK_CHECKPOINTS = 64
+# Each checkpoint needs its own evidence row. Budget for a full log of these events.
+MAX_HIGH_RISK_CHECKPOINTS = MAX_EVENT_LINES
+# Bound report decoding and recursive traversal before embedding worker data in reviews.
 MAX_REPORT_BYTES = 512 * 1024
 MAX_JSON_DEPTH = 32
 MAX_JSON_NODES = 20_000
@@ -298,6 +305,7 @@ MAX_REVIEW_CONFIDENCE_LABEL_CHARS = 160
 MAX_REVIEW_CONFIDENCE_RESERVATION_CHARS = 320
 MAX_GROK_STREAM_RECORD_BYTES = 1024 * 1024
 GROK_STREAM_READ_CHUNK_BYTES = 256 * 1024
+# Allow worker clock drift without letting a future timestamp mask a stale worker indefinitely.
 MAX_EVENT_FUTURE_SKEW_SECONDS = 300
 MAX_STOP_REQUEST_BYTES = 4096
 MAX_GITHUB_TOKEN_BYTES = 64 * 1024
@@ -385,6 +393,8 @@ def _normalize_credential_grant_names(
             )
         normalized.add(name)
     ordered = sorted(normalized)
+    if "ELVES_DRIVER_ACK_KEY" in names:
+        raise ValidationIssue("full_run_ack_grant_invalid", "Driver authority cannot be a worker credential")
     validate_credential_grant_names(
         ordered,
         code="full_run_isolation_control_grant_forbidden",
@@ -789,6 +799,7 @@ def _full_run_lock(repo_root: Path, session_id: str):
     with thread_lock:
         with directory_lock(
             root,
+            # A stalled writer must not strand a monitor waiting for the process lock.
             name="run.lock",
             timeout=30.0,
             repo_root=repo,
@@ -974,7 +985,7 @@ def _confidence_candidate(
 ) -> dict[str, Any] | None:
     """Project one already-validated confidence signal for review triage."""
 
-    has_confidence = "confidence" in container
+    has_confidence = container.get("confidence") in CONFIDENCE_LEVELS
     has_unsure = "unsure_about" in container or "unsure_about_count" in container
     if not has_confidence and not has_unsure:
         return None
@@ -1064,7 +1075,10 @@ def build_worker_confidence_review_context(
                 ),
             )
 
+    proved_heads = {final_head, *_report_commit_shas(report)}
     for event in events:
+        if "head" in event and event["head"] not in proved_heads:
+            continue
         if event.get("type") not in {"batch_complete", "run_complete"}:
             continue
         batch_value = event.get("batch")
@@ -1098,7 +1112,15 @@ def build_worker_confidence_review_context(
                     data = read_confidence_sidecar(Path(repo_root), path.stem)
                     if not isinstance(data, Mapping):
                         continue
+                    if (data.get("session_id") != session_id
+                            or data.get("head") not in proved_heads):
+                        continue
                     label = str(data.get("key") or path.stem)
+                    number = _batch_number_from_label(label)
+                    if number is not None:
+                        label = report_label_by_number.get(number, label)
+                    if not data.get("has_unsure_answer"):
+                        data = {k: v for k, v in data.items() if k != "unsure_about"}
                     candidate = _confidence_candidate(
                         data,
                         source="sidecar",
@@ -1284,6 +1306,10 @@ def build_worker_confidence_review_context(
             f"- [{str(row['attention']).upper()}] {display_label}: confidence "
             f"{confidence_text}; {reservation_text}{conflict_text}."
         )
+    if (report or {}).get("provenance") == "host_reconstructed":
+        from .risk_policy import WORKER_ONLY_CLAIM_KEYS
+        header_lines.append("host_reconstructed. Worker claims remain unknown for "
+                            + ", ".join(sorted(WORKER_ONLY_CLAIM_KEYS)) + ".")
     footer_lines = [
         "Review rules:",
         "- Perform baseline review for every batch regardless of confidence.",
@@ -1556,7 +1582,7 @@ def validate_run_report(
     if final_head_value and not _is_sha1(final_head_value):
         errors.append("final_head must be empty or an exact 40-character commit SHA")
     status = report.get("status")
-    if status not in _REPORT_STATUSES:
+    if not isinstance(status, str) or status not in _REPORT_STATUSES:
         errors.append("invalid report status")
     if expected_session_id and report.get("session_id") != expected_session_id:
         errors.append("report session_id mismatch")
@@ -1635,7 +1661,7 @@ def validate_run_report(
             if not isinstance(subject, str) or not subject.strip():
                 errors.append(f"commits[{i}].subject must be a nonempty string")
     acceptance = report.get("acceptance")
-    if acceptance is not None and not isinstance(acceptance, list):
+    if "acceptance" in report and not isinstance(acceptance, list):
         errors.append("acceptance must be a list")
     elif isinstance(acceptance, list):
         if status == "complete" and not acceptance:
@@ -1761,6 +1787,8 @@ class FullRunState:
     # acknowledgements are host-owned and one-shot within an attempt.
     planned_high_risk_checkpoints: list[str] = field(default_factory=list)
     acknowledged_high_risk_checkpoints: list[str] = field(default_factory=list)
+    driver_ack_verifier: str | None = None
+    accepted_facts: list[str] = field(default_factory=list)
     pending_high_risk_checkpoint: str | None = None
     adapter: str = "grok-build"
     model: str = "auto"
@@ -1772,7 +1800,7 @@ class FullRunState:
     executable: str = DEFAULT_EXECUTABLE
     create_session: bool = True
     check: bool = False
-    max_turns: int = 80
+    max_turns: int = DEFAULT_MAX_TURNS
     output_format: str = "json"
     yolo: bool = True
     credential_grant_names: list[str] = field(
@@ -1827,6 +1855,10 @@ class FullRunState:
     supervisor_executable: str | None = None
     supervision_canary_passed: bool = False
     closed_process_identity: dict[str, Any] | None = None
+    resume_archive: dict[str, Any] | None = None
+    resume_parent: str | None = None
+    carried_checkpoints: dict[str, str] = field(default_factory=dict)
+    checkpoint_approvals: dict[str, str] = field(default_factory=dict)
     interruption_evidence: dict[str, Any] | None = None
     process_history: list[dict[str, Any]] = field(default_factory=list)
     exit_code: int | None = None
@@ -1904,6 +1936,8 @@ class FullRunState:
             "initial_remote_feature_tip",
             "supervision_token",
             "supervisor_executable",
+            "driver_ack_verifier",
+            "resume_parent",
             "pending_high_risk_checkpoint",
             "goal_launch_mode",
             "report_provenance",
@@ -1970,6 +2004,7 @@ class FullRunState:
             "devin_auth_identity",
             "fingerprint",
             "closed_process_identity",
+            "resume_archive",
             "interruption_evidence",
             "pending_remote_ref_delta",
         )
@@ -2014,12 +2049,14 @@ class FullRunState:
             "acceptance_criteria",
             "credential_grant_digests",
             "protected_refs",
+            "carried_checkpoints",
+            "checkpoint_approvals",
         ):
             value = data.get(field_name)
-            if value is not None and not all(
+            if value is not None and (not isinstance(value, dict) or not all(
                 isinstance(key, str) and isinstance(item, str)
                 for key, item in value.items()
-            ):
+            )):
                 raise TypeError(f"{field_name} must be a string mapping")
         grant_lengths = data.get("credential_grant_lengths")
         if grant_lengths is not None and not all(
@@ -2086,9 +2123,10 @@ def _process_start_time(pid: int) -> str | None:
     try:
         stat_path = Path(f"/proc/{pid}/stat")
         if stat_path.is_file():
-            fields = stat_path.read_text().split()
-            if len(fields) >= 22:
-                return fields[21]
+            # A Linux comm field can include spaces and closing parentheses.
+            fields = stat_path.read_text().rsplit(")", 1)[-1].split()
+            if len(fields) >= 20:
+                return fields[19]
     except OSError:
         pass
     try:
@@ -2408,6 +2446,9 @@ def _validate_exit_record(
     if record.get("supervision_error") not in {None, ""}:
         errors.append("exit record reports recursive supervision failure")
 
+    interrupted = record.get("interrupted_signal")
+    if interrupted is not None and (type(interrupted) is not int or interrupted < 0):
+        errors.append("invalid interruption signal")
     observed_fp = record.get("fingerprint")
     expected_fp = state.fingerprint or {}
     if not isinstance(observed_fp, Mapping):
@@ -3564,18 +3605,19 @@ def _scan_linux_proc_supervision_pids(proc_root: Path, marker_value: str) -> set
 
 def _scan_bsd_ps_supervision_pids(executable: Path, marker_value: str) -> set[int]:
     marker = f"ELVES_FULL_RUN_SUPERVISION_MARKER={marker_value}"
-    try:
-        result = subprocess.run(
-            [str(executable), "e", "-axo", "pid=,ppid=,pgid=,command="],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=2.0,
-        )
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        raise ValidationIssue(
-            "full_run_supervision_scan_failed", f"Recursive process scan failed: {exc}"
-        ) from exc
+    # Bound a wedged system utility, but retry a slow process table on loaded Macs.
+    for timeout in (10, 30):
+        try:
+            result = subprocess.run(
+                [str(executable), "e", "-axo", "pid=,ppid=,pgid=,command="],
+                capture_output=True, text=True, errors="replace", check=False, timeout=timeout,
+            )
+            break
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            if timeout == 30 or isinstance(exc, OSError):
+                raise ValidationIssue(
+                    "full_run_supervision_scan_failed", f"Recursive process scan failed: {exc}"
+                ) from exc
     if result.returncode != 0:
         raise ValidationIssue(
             "full_run_supervision_scan_failed",
@@ -3855,7 +3897,7 @@ def prepare_full_run(
     executable: str | None = None,
     create: bool = True,
     check: bool = False,
-    max_turns: int = 80,
+    max_turns: int = DEFAULT_MAX_TURNS,
     fixture_script: str | Path | None = None,
     credential_grant_names: Sequence[str] | None = None,
     goal_behavioral_evidence: str | None = None,
@@ -3911,6 +3953,18 @@ def prepare_full_run(
         model = "google/gemini-2.5-flash"
     elif not model:
         model = "auto" if adapter_name == "grok-build" else DEFAULT_MODEL
+
+    if not create and repo_regular_file_exists(Path(repo_root), full_run_root(repo_root, sid) / "state.json"):
+        previous = load_state(repo_root, sid)
+        if previous.pid or previous.pgid or previous.fingerprint or previous.status == "healthy":
+            raise ValidationIssue("full_run_resume_prepare_live", "Stop the existing worker first")
+        _terminal_event_types_present(full_run_root(repo_root, sid) / "events.jsonl", repo_root=Path(repo_root))
+        if previous.status in {"complete", "failed", "blocked"}:
+            raise ValidationIssue("full_run_resume_prepare_terminal", "Review the existing terminal result")
+        if (previous.launched_at or previous.closed_process_identity or previous.resume_parent
+                or previous.interruption_evidence or previous.status == "stopped"):
+            raise ValidationIssue("full_run_resume_requires_launch",
+                                  "Use full-run-launch --resume to keep the original attempt and packet")
 
     git_metadata = _validate_full_run_git_contract(
         Path(repo_root),
@@ -4158,6 +4212,8 @@ def prepare_full_run(
             "Trusted Lane A is policy trust, not an OS Git sandbox; protected-ref movement blocks readiness",
         ],
     )
+    state.driver_ack_verifier = (prior_state_data.get("driver_ack_verifier") if prior_state_data
+                                 else driver_ack_verifier(state))
     atomic_write_json(state_path, state.to_dict(), repo_root=Path(repo_root))
     for name in ("events.jsonl", "transcript.log"):
         path = root / name
@@ -4195,6 +4251,7 @@ def prepare_full_run(
     # This is the host-only stop capability used to derive the public descendant
     # marker. It is not operator telemetry; retain it only in private state.
     public_state.pop("supervision_token", None)
+    public_state.pop("driver_ack_verifier", None)
     public_state.pop("goal_behavioral_artifact_path", None)
     return {
         "ok": True,
@@ -4287,9 +4344,31 @@ def load_state(repo_root: Path, session_id: str) -> FullRunState:
         ) from exc
 
 
+def driver_ack_verifier(state: FullRunState, *, fact=None):
+    # The host supplies this capability separately from every provider or push grant.
+    key = os.environ.get("ELVES_DRIVER_ACK_KEY")
+    if not key:
+        return None
+    binding = [state.worktree, state.session_id, state.attempt, state.branch,
+               state.start_head, state.packet_sha256, fact]
+    return hmac.new(key.encode(), json.dumps(binding).encode(), "sha256").hexdigest()
+
+
+def authorize_ack(state: FullRunState, kind: str, pending: str) -> None:
+    verifier = driver_ack_verifier(state)
+    if not verifier or not hmac.compare_digest(verifier, state.driver_ack_verifier or ""):
+        raise ValidationIssue("full_run_ack_authority_required",
+                              "The driver must present the key bound at prepare for this attempt")
+    proof = driver_ack_verifier(state, fact=[kind, pending])
+    if proof in state.accepted_facts:
+        raise ValidationIssue("full_run_ack_replay", "This acknowledgement was already accepted")
+    state.accepted_facts.append(proof)
+
+
 def save_state(repo_root: Path, state: FullRunState) -> Path:
     root = full_run_root(repo_root, state.session_id)
     ensure_private_dir(root, repo_root=Path(repo_root))
+    _save_provider_diagnostic(Path(repo_root), root, state)
     path = root / "state.json"
     atomic_write_json(path, state.to_dict(), repo_root=Path(repo_root))
     return path
@@ -4407,56 +4486,128 @@ def _running_report(state: FullRunState, *, final_head: str) -> dict[str, Any]:
     }
 
 
+def _checkpoint_proof_matches(state, bindings):
+    return all(
+        (key in bindings and bindings[key] == state.checkpoint_approvals.get(key, state.carried_checkpoints.get(key)))
+        or (key not in bindings and key in state.carried_checkpoints)
+        for key in state.planned_high_risk_checkpoints
+    )
+
+
+def _checkpoint_binding(state, event):
+    return _identity_digest({"session": state.session_id, "branch": state.branch,
+                             "start": state.start_head, "packet": state.packet_sha256,
+                             "event": {k: v for k, v in event.items() if k != "timestamp"}})
+
+
+def _archive_digest(repo_root, path):
+    with open_repo_text(repo_root, path, mode="r") as stream:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.buffer.read(65536), b""):
+            digest.update(chunk)
+        return digest.hexdigest()
+
+
+def _resume_file(repo_root, state, name):
+    root = full_run_root(repo_root, state.session_id)
+    path = root / name
+    if state.resume_archive and not repo_regular_file_exists(repo_root, path):
+        return root / "attempts" / f"attempt-{state.attempt:04d}" / name
+    return path
+
+
 def _archive_and_reset_resume_attempt(
     repo_root: Path,
     state: FullRunState,
     *,
     checkpoint_head: str,
+    inspect_only: bool = False,
 ) -> None:
     root = full_run_root(repo_root, state.session_id)
     archive = root / "attempts" / f"attempt-{state.attempt:04d}"
-    try:
-        archive.lstat()
-    except FileNotFoundError:
-        pass
+    names = ("events.jsonl", "report.json", "exit_record.json", "supervisor.fingerprint.json", "supervised.json",
+             "worker.fingerprint.json", "worker.pid", "worker.pgid", "transcript.log", STOP_REQUEST_NAME)
+    names += tuple(_pending_journals(root, state))
+    conflict = ValidationIssue("full_run_attempt_archive_exists", f"Conflicting attempt archive: {archive}")
+    if state.driver_ack_verifier and not hmac.compare_digest(
+            driver_ack_verifier(state) or "", state.driver_ack_verifier):
+        raise ValidationIssue("full_run_ack_authority_required", "Restore the original driver key")
+    # Validate before the first move. A stopped writer can leave only the
+    # last record incomplete. Preserve all original bytes in the archive.
+    bindings = {}
+    events, errors = _read_events(
+        checkpoint_bindings=bindings, credential_grant_state=state,
+        events_path=_resume_file(repo_root, state, "events.jsonl"), expected_session_id=state.session_id,
+        expected_branch=state.branch, repo_root=repo_root, allow_partial_final=True,
+        expected_high_risk_checkpoints=state.planned_high_risk_checkpoints)
+    if errors:
+        raise ValidationIssue("full_run_resume_event_log_unverifiable", "; ".join(errors))
+    if not state.resume_archive:
+        if archive.exists() or archive.is_symlink():
+            raise conflict
+        intent = {
+            "head": checkpoint_head,
+            "files": {n: _archive_digest(repo_root, root / n) for n in names
+                      if repo_regular_file_exists(repo_root, root / n)},
+        }
+        if not inspect_only:
+            state.resume_archive = intent
+            save_state(repo_root, state)
     else:
-        raise ValidationIssue(
-            "full_run_attempt_archive_exists",
-            f"Attempt archive already exists: {archive}",
-        )
-    ensure_private_dir(archive, repo_root=Path(repo_root))
-    atomic_write_json(
-        archive / "state.json",
-        state.to_dict(),
-        repo_root=Path(repo_root),
-    )
-    for name in (
-        "events.jsonl",
-        "report.json",
-        "exit_record.json",
-        "supervisor.fingerprint.json",
-        "worker.fingerprint.json",
-        "worker.pid",
-        "worker.pgid",
-        "transcript.log",
-        STOP_REQUEST_NAME,
-    ):
-        source = root / name
-        if repo_regular_file_exists(Path(repo_root), source):
-            move_repo_regular_file(
-                Path(repo_root),
-                source,
-                archive / name,
-                replace=False,
-            )
-
+        intent = state.resume_archive
+    if intent["head"] != checkpoint_head or set(intent["files"]) - set(names):
+        raise conflict
+    if not inspect_only:
+        ensure_private_dir(archive, repo_root=Path(repo_root))
+    if archive.is_symlink() or archive.exists() and set(item.name for item in archive.iterdir()) - {"state.json", *intent["files"]}:
+        raise conflict
+    archived = archive / "state.json"
+    if repo_regular_file_exists(repo_root, archived):
+        if read_json(archived, repo_root=repo_root) != state.to_dict():
+            raise conflict
+    elif not inspect_only:
+        atomic_write_json(archived, state.to_dict(), repo_root=repo_root)
+    moves = []
+    for name in names:
+        source, dest = root / name, archive / name
+        copies = [leaf for leaf in (source, dest) if repo_regular_file_exists(repo_root, leaf)]
+        if name not in intent["files"] and not copies:
+            continue
+        if len(copies) != 1 or _archive_digest(repo_root, copies[0]) != intent["files"].get(name):
+            raise conflict
+        if copies[0] == source:
+            moves.append((source, dest))
+    if inspect_only:
+        return
+    for source, dest in moves:
+        move_repo_regular_file(repo_root, source, dest, replace=False)
+    proof = dict(state.carried_checkpoints)
+    for event in events:
+        if event["type"] == "high_risk_checkpoint":
+            key = event["checkpoint_id"]
+            binding = _checkpoint_binding(state, event)
+            if key in bindings and bindings[key] == state.checkpoint_approvals.get(key, proof.get(key)):
+                proof[key] = binding
+            else:
+                proof.pop(key, None)
+        if event["type"] == "material_scope_or_assumption_change":
+            proof.clear()
+    state.carried_checkpoints = {k: proof[k] for k in state.acknowledged_high_risk_checkpoints if k in proof}
+    state.checkpoint_approvals = {}
+    state.resume_parent = _identity_digest(read_json(archived, repo_root=repo_root))
+    state.resume_archive = None
+    state.report_provenance = None
+    state.monitor_cache = {}
     state.attempt += 1
+    if state.driver_ack_verifier:
+        state.driver_ack_verifier = driver_ack_verifier(state)
+    state.supervision_token = secrets.token_hex(24)
     state.supervision_token = secrets.token_hex(24)
     state.credential_granted_names = []
     state.credential_grant_digests = {}
     state.credential_grant_lengths = {}
     state.credential_grant_metadata_mac = None
-    state.acknowledged_high_risk_checkpoints = []
+    state.acknowledged_high_risk_checkpoints = sorted(state.carried_checkpoints)
     state.pending_high_risk_checkpoint = None
     state.closed_process_identity = None
     state.interruption_evidence = None
@@ -4475,6 +4626,14 @@ def _archive_and_reset_resume_attempt(
     state.next_action = "launch"
     state.head = checkpoint_head
     state.create_session = False
+    # A refusal or crash after this write can only retry this unlaunched successor.
+    save_state(repo_root, state)
+    _initialize_resume_files(repo_root, state)
+
+
+def _initialize_resume_files(repo_root, state):
+    root = full_run_root(repo_root, state.session_id)
+    checkpoint_head = state.head
     with open_repo_text(Path(repo_root), root / "events.jsonl", mode="w"):
         pass
     with open_repo_text(Path(repo_root), root / "transcript.log", mode="w"):
@@ -4629,7 +4788,17 @@ def _capture_devin_session_id(
     return None
 
 
-def _prepare_resume_attempt(repo_root: Path, state: FullRunState) -> str:
+def _check_resume_report(repo_root, state, report_path):
+    if repo_regular_file_exists(repo_root, report_path):
+        prior = _read_bounded_json_object(report_path, label="prior report", repo_root=repo_root)
+        if prior.get("status") != "running" or validate_run_report(
+                prior, expected_session_id=state.session_id, expected_branch=state.branch,
+                expected_start_head=state.start_head, expected_attempt=state.attempt,
+                expected_run_id=_expected_run_id(state.session_id), credential_grant_state=state):
+            raise ValidationIssue("full_run_resume_prepare_terminal", "Prior result requires driver review")
+
+
+def _prepare_resume_attempt(repo_root: Path, state: FullRunState, *, inspect_only=False) -> str:
     supported_adapters = {"fixture", "grok-build", "devin-cli", "omp-cli"}
     if state.adapter not in supported_adapters:
         raise ValidationIssue(
@@ -4656,28 +4825,41 @@ def _prepare_resume_attempt(repo_root: Path, state: FullRunState) -> str:
             "full_run_start_head_mutated",
             "Immutable launch start no longer matches staged start_head",
         )
-    closed = state.closed_process_identity
-    interruption = state.interruption_evidence
-    if not isinstance(closed, Mapping) or not isinstance(interruption, Mapping):
-        raise ValidationIssue(
-            "full_run_resume_unauthenticated",
-            "Resume requires a capability-authenticated prior interruption and closed identity",
-        )
-    if (
-        interruption.get("authority") != "host_stop"
-        or interruption.get("closed_identity_digest") != closed.get("identity_digest")
-        or interruption.get("attempt") != state.attempt
-    ):
-        raise ValidationIssue(
-            "full_run_resume_unauthenticated",
-            "Resume interruption evidence does not bind the prior attempt identity",
-        )
+    retry = state.status == "pending" and state.resume_parent and not state.launched_at
+    root = full_run_root(repo_root, state.session_id)
+    if retry:
+        parent = read_json(root / "attempts" / f"attempt-{state.attempt-1:04d}" / "state.json",
+                           repo_root=repo_root)
+        if (_identity_digest(parent) != state.resume_parent
+                or parent["resume_archive"]["head"] != state.head
+                or any(parent.get(k) != getattr(state, k) for k in (
+                    "session_id", "provider_session_id", "branch", "worktree", "start_head",
+                    "packet_sha256", "adapter", "model", "effort", "executable"))):
+            raise ValidationIssue("full_run_resume_unauthenticated", "Resume parent does not match")
+    else:
+        closed = dict(state.closed_process_identity or {})
+        interruption = state.interruption_evidence or {}
+        if (state.status != "stopped" or interruption.get("authority") != "host_stop"
+                or interruption.get("session_id") != state.session_id
+                or interruption.get("closed_identity_digest") != closed.pop("identity_digest", None)
+                or _identity_digest(closed) != interruption.get("closed_identity_digest")
+                or closed.get("attempt") != state.attempt or interruption.get("attempt") != state.attempt):
+            raise ValidationIssue("full_run_resume_unauthenticated",
+                                  "Resume requires the host interruption for this stopped attempt")
+        exit_path = _resume_file(repo_root, state, "exit_record.json")
+        recorded = read_exit_record(exit_path.parent, repo_root=repo_root)
+        if recorded != verified_closed_exit(state) or (
+            closed.get("reason") == "validated_provider_exit" and recorded is None
+        ):
+            raise ValidationIssue("full_run_stale_exit_artifact", "Exit record differs from the stopped attempt")
     if state.pid is not None or state.pgid is not None or state.fingerprint is not None:
         raise ValidationIssue(
             "full_run_resume_identity_not_retired",
             "Resume requires prior PID/PGID/fingerprint retirement",
         )
-    lingering = _supervised_alive(state)
+    lingering = _supervised_alive(state) | _recorded_survivors(repo_root, state)
+    if not retry and (_pid_alive(int(closed.get("pid") or 0)) or _process_group_alive(closed.get("pgid"))):
+        raise ValidationIssue("full_run_resume_process_alive", "Previous process identity is in use")
     if lingering:
         raise ValidationIssue(
             "full_run_resume_process_alive",
@@ -4705,14 +4887,12 @@ def _prepare_resume_attempt(repo_root: Path, state: FullRunState) -> str:
                 "full_run_supervision_unavailable",
                 "Resume requires the original qualified recursive supervision domain",
             )
-        state.supervision_canary_passed = _run_supervision_canary(
-            Path(state.supervisor_executable)
-        )
-    root = full_run_root(repo_root, state.session_id)
-    terminal_types = _terminal_event_types_present(
-        root / "events.jsonl",
-        repo_root=Path(repo_root),
-    )
+        if not inspect_only:
+            state.supervision_canary_passed = _run_supervision_canary(Path(state.supervisor_executable))
+    report_path = _resume_file(repo_root, state, "report.json")
+    _check_resume_report(repo_root, state, report_path)
+    events_path = _resume_file(repo_root, state, "events.jsonl")
+    terminal_types = _terminal_event_types_present(events_path, repo_root=Path(repo_root))
     if terminal_types:
         raise ValidationIssue(
             "full_run_resume_prepare_terminal",
@@ -4721,8 +4901,62 @@ def _prepare_resume_attempt(repo_root: Path, state: FullRunState) -> str:
             path=str(root / "events.jsonl"),
             hint="Start a new session_id; do not rebuild a completed or blocked run",
         )
-    _archive_and_reset_resume_attempt(repo_root, state, checkpoint_head=checkpoint)
+    if retry and checkpoint != state.head:
+        raise ValidationIssue("full_run_resume_checkpoint_invalid", "Prepared retry checkpoint changed")
+    if retry:
+        # A pending launch can own only its preparation event. No provider
+        # received permission to append work or write a transcript yet.
+        events, errors = _read_events(events_path, expected_session_id=state.session_id,
+                                      expected_branch=state.branch, repo_root=repo_root)
+        transcript = root / "transcript.log"
+        if (errors or len(events) > 1 or any(
+                ev.get("type") != "run_started" or ev.get("head") != checkpoint for ev in events)
+                or (repo_regular_file_exists(repo_root, transcript) and transcript.stat().st_size)):
+            raise ValidationIssue("full_run_resume_event_log_unverifiable", "Unexpected pending worker evidence")
+        staged = root / "supervisor.fingerprint.json"
+        if any(repo_regular_file_exists(repo_root, root / name)
+               for name in ("exit_record.json", STOP_REQUEST_NAME)):
+            raise ValidationIssue("full_run_stale_exit_artifact", "Unresolved pending supervisor")
+        if repo_regular_file_exists(repo_root, staged):
+            # An unlaunched successor cannot have released its start pipe.
+            # Only discard matching metadata after verifying process absence.
+            saved = read_json(staged, repo_root=repo_root)
+            pid, pgid = saved.get("pid"), saved.get("pgid")
+            if (saved.get("session_id") != state.session_id or type(pid) is not int or pid <= 0
+                    or pgid != pid or not saved.get("start_time") or not saved.get("executable")
+                    or _pid_alive(pid) or _process_group_alive(pgid)
+                    or repo_regular_file_exists(repo_root, root / "exit_record.json")
+                    or repo_regular_file_exists(repo_root, root / STOP_REQUEST_NAME)):
+                raise ValidationIssue("full_run_stale_exit_artifact", "Unresolved pending supervisor")
+            if not inspect_only:
+                _remove_failed_launch_artifacts(repo_root, root)
+        if not inspect_only:
+            _initialize_resume_files(repo_root, state)
+    else:
+        _archive_and_reset_resume_attempt(repo_root, state, checkpoint_head=checkpoint,
+                                          inspect_only=inspect_only)
     return checkpoint
+
+
+def inspect_full_run_resume(repo_root: Path, *, session_id: str, branch: str,
+                            start_head: str, packet: str) -> dict[str, Any]:
+    """Read the same interruption and checkpoint that launch will consume."""
+    state = load_state(repo_root, session_id)
+    if (state.branch != branch or state.start_head != start_head
+            or Path(state.packet_path) != (repo_root / packet).resolve()):
+        raise ValidationIssue("full_run_watchdog_identity_mismatch", "Timer does not match the stored run")
+    if state.status in {"complete", "failed", "blocked"}:
+        raise ValidationIssue("full_run_resume_prepare_terminal", "Run has a terminal result")
+    if state.pid or state.pgid or state.fingerprint or state.status == "healthy":
+        if state.pid and state.fingerprint and verify_fingerprint(
+                state.fingerprint, expected_session_id=session_id)[0]:
+            raise ValidationIssue("full_run_resume_prepare_live", "Supervisor is live")
+        raise ValidationIssue("full_run_resume_identity_not_retired", "Stop must verify process absence")
+    _revalidate_staged_packet_binding(repo_root, state)
+    checkpoint = _prepare_resume_attempt(repo_root, state, inspect_only=True)
+    if state.to_dict() != load_state(repo_root, session_id).to_dict():
+        raise ValidationIssue("full_run_resume_changed", "The attempt changed during inspection")
+    return {"checkpoint": checkpoint, "attempt": state.attempt, "adapter": state.adapter}
 
 
 @_locked_full_run
@@ -4753,7 +4987,7 @@ def launch_full_run(
             "full_run_terminal",
             f"Cannot launch terminal full-run session `{session_id}` ({state.status})",
         )
-    elif state.launched_at or state.closed_process_identity:
+    elif state.launched_at or state.closed_process_identity or state.resume_parent:
         raise ValidationIssue(
             "full_run_already_running" if state.status == "healthy" else "full_run_relaunch_requires_resume",
             "A prepared attempt may launch once; authenticated resume is required afterward",
@@ -4812,6 +5046,7 @@ def launch_full_run(
     )
     state.credential_grant_names = effective_grant_names
     parent_env = dict(os.environ)
+    parent_env.pop("ELVES_DRIVER_ACK_KEY", None)
     launch_env = build_full_run_env(
         state=state,
         root=root,
@@ -5225,18 +5460,23 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+MISSING_SUPERVISOR_EXIT = "supervisor disappeared without a validated exit record"
+
+
 def _process_group_alive(pgid: int | None) -> bool:
     if not pgid:
         return False
     try:
-        os.killpg(int(pgid), 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    except OSError:
-        return False
+        # Group numbers can be reused. Inspect membership without a group
+        # signal, and never treat a failed process-table read as absence.
+        result = subprocess.run(["/bin/ps", "-axo", "pgid=,stat="], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=True, timeout=30)
+        rows = [row.split() for row in result.stdout.splitlines() if row.strip()]
+        if not rows or any(len(row) != 2 or not row[0].isdigit() for row in rows):
+            raise ValueError("incomplete process table")
+        return any(int(group) == pgid and not status.startswith("Z") for group, status in rows)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise ValidationIssue("full_run_supervision_scan_failed", "Cannot verify process group") from exc
 
 
 def _settle_recorded_supervisor_exit(
@@ -5265,6 +5505,45 @@ def _settle_recorded_supervisor_exit(
         time.sleep(0.01)
 
 
+def _pending_journals(root, state):
+    # A crash can leave the newest observed identities only in the staged file.
+    entries = {p.name for p in root.iterdir()}
+    if state.resume_archive:
+        entries.update(state.resume_archive["files"])
+    return sorted(n for n in entries if re.fullmatch(r"[.]supervised[.][0-9]+[.][0-9]+", n))
+
+
+def _recorded_survivors(repo_root, state):
+    root = full_run_root(repo_root, state.session_id)
+    live = set()
+    for name in ["supervised.json", *_pending_journals(root, state)]:
+        path = _resume_file(repo_root, state, name)
+        try:
+            live.update(_journal_survivors(repo_root, state, path))
+        except (StorageError, ValueError, AttributeError, OSError) as exc:
+            raise ValidationIssue("full_run_supervision_unverified", "Incomplete descendant journal") from exc
+    return live
+
+
+def _journal_survivors(repo_root, state, path):
+    if not repo_regular_file_exists(repo_root, path):
+        return set()
+    data = read_json(path, repo_root=repo_root)
+    if (data.get("session_id") != state.session_id or data.get("attempt") != state.attempt
+            or not isinstance(data.get("processes"), dict)):
+        raise ValidationIssue("full_run_supervision_unverified", "Cannot verify descendant journal")
+    live = set()
+    for key, started in data["processes"].items():
+        if not key.isdecimal() or not 0 < int(key) <= 2**31 - 1 or not isinstance(started, str) or not started:
+            raise ValidationIssue("full_run_supervision_unverified", "Invalid process identity in journal")
+        pid = int(key)
+        if _pid_alive(pid):
+            current = _process_start_time(pid)
+            if not current or " ".join(current.split()) == " ".join(started.split()):
+                live.add(pid)
+    return live
+
+
 def _supervised_alive(state: FullRunState) -> set[int]:
     if not state.supervisor_executable or not state.supervision_token:
         if state.adapter == "fixture":
@@ -5286,6 +5565,19 @@ def _identity_digest(identity: Mapping[str, Any]) -> str:
     return hashlib.sha256(
         json.dumps(dict(identity), sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+def verified_closed_exit(state: FullRunState) -> dict[str, Any] | None:
+    closed = dict(state.closed_process_identity or {})
+    digest = closed.pop("identity_digest", None)
+    evidence = closed.get("evidence")
+    if (digest != _identity_digest(closed) or closed.get("attempt") != state.attempt
+            or closed.get("reason") != "validated_provider_exit" or not isinstance(evidence, dict)
+            or closed.get("exit_code") != state.exit_code or evidence.get("exit_code") != state.exit_code
+            or not closed.get("pid") or state.pid or state.pgid):
+        return None
+    active = replace(state, pid=closed["pid"], pgid=closed["pgid"], fingerprint=closed["fingerprint"])
+    return None if _validate_exit_record(evidence, active) else evidence
 
 
 def _retire_process_identity(
@@ -5341,6 +5633,8 @@ def _read_events(
     credential_grant_state: FullRunState | None = None,
     shared_oauth_safe_projection: bool = False,
     allow_partial_final: bool = False,
+    partial_tail: list[bool] | None = None,
+    checkpoint_bindings: dict[str, str] | None = None,
     repo_root: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     if repo_root is not None:
@@ -5355,6 +5649,7 @@ def _read_events(
     errors: list[str] = []
     seen_terminal = False
     seen_high_risk_checkpoints: set[str] = set()
+    scope_digest = None
     try:
         raw = _read_bounded_regular_bytes(
             events_path,
@@ -5368,6 +5663,8 @@ def _read_events(
     complete_final = not raw or raw.endswith(b"\n")
     raw_lines = raw.splitlines()
     if not complete_final and raw_lines:
+        if partial_tail is not None:
+            partial_tail.append(True)
         if allow_partial_final:
             raw_lines = raw_lines[:-1]
         else:
@@ -5461,8 +5758,19 @@ def _read_events(
             continue
         if event.get("type") in TERMINAL_EVENT_TYPES:
             seen_terminal = True
+        if event.get("type") == "material_scope_or_assumption_change":
+            seen_high_risk_checkpoints.clear()
+            if checkpoint_bindings is not None:
+                scope_digest = _identity_digest({"previous": scope_digest, "change": event})
+                checkpoint_bindings.clear()
         if event.get("type") == "high_risk_checkpoint":
             seen_high_risk_checkpoints.add(str(event.get("checkpoint_id")))
+            # Bind the original event before omitting text from the public view.
+            if checkpoint_bindings is not None and credential_grant_state is not None:
+                binding = _checkpoint_binding(credential_grant_state, event)
+                checkpoint_bindings[event["checkpoint_id"]] = (
+                    _identity_digest({"scope": scope_digest, "proof": binding}) if scope_digest else binding
+                )
         rows.append(
             {
                 key: value
@@ -6164,7 +6472,7 @@ def _all_follow_events(repo_root: Path, state: "FullRunState") -> list[dict[str,
         exact_secret_values=exact_secret_values,
         credential_grant_state=state,
         shared_oauth_safe_projection=(state.grok_auth_strategy == "oauth_shared_file"),
-        allow_partial_final=bool(state.pid or state.pgid),
+        allow_partial_final=state.exit_code == 0 or bool(state.pid or state.pgid),
         repo_root=repo_root,
     )
     if errors:
@@ -6180,8 +6488,65 @@ FOLLOW_MODE_MODEL_INFERENCE = False
 FOLLOW_MODE_REPLACES_TIMED_CHAT = True
 
 
+def _save_provider_diagnostic(repo: Path, root: Path, state: FullRunState) -> None:
+    """Keep a category at the same commit point as the observed failure.
+
+    The supervisor merges stdout and stderr. Only a typed provider error can
+    distinguish a transport signal from task prose in that stream. A signal
+    never supplies exit evidence or authorizes another launch.
+    """
+    closed = state.closed_process_identity or {}
+    failed = (state.status == "failed" and state.next_action == "driver_wake_error"
+              and ((state.exit_code and state.blocker == f"provider nonzero exit: {state.exit_code}")
+                   or (state.exit_code == 0 and state.adapter == "grok-build"
+                       and state.blocker == "grok_provider_error: Grok provider did not complete the run"))
+              and closed.get("attempt") == state.attempt and closed.get("reason") == "validated_provider_exit")
+    stale = state.status == "stale" and state.next_action == "driver_wake_stale_heartbeat"
+    saved = state.monitor_cache.get("provider_diagnostic")
+    if failed and isinstance(saved, dict) and saved.get("closed_identity") == closed.get("identity_digest"):
+        return
+    state.monitor_cache.pop("provider_diagnostic", None)
+    if not (failed or stale):
+        return
+    # Native workers import full_run for their Git and identity checks.
+    from .native_worker import provider_error_class
+
+    try:
+        lines = read_repo_text_tail(repo, root / "transcript.log", max_bytes=MAX_TRANSCRIPT_TAIL_BYTES)
+        for line in reversed(lines):
+            try:
+                event = _loads_bounded_json(line, label="provider diagnostic")
+                _assert_bounded_json_structure(event, label="provider diagnostic")
+            except (ValueError, RecursionError, StorageError, ValidationIssue):
+                continue
+            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                continue
+            expected = state.provider_session_id or state.session_id
+            cause = provider_error_class(event, expected)
+            if cause:
+                state.monitor_cache["provider_diagnostic"] = {
+                    "failure_class": cause, "attempt": state.attempt,
+                    "closed_identity": closed.get("identity_digest") if failed else None,
+                }
+                if cause == "provider_quota":
+                    return
+    except (OSError, StorageError, UnicodeError):
+        # Missing diagnostics cannot discard authenticated exit evidence.
+        return
+
+
 def _driver_visible_blocker(state: FullRunState) -> str | None:
     """Return a categorical OAuth blocker without echoing worker free text."""
+    diagnostic = state.monitor_cache.get("provider_diagnostic")
+    if isinstance(diagnostic, dict) and diagnostic.get("attempt") == state.attempt:
+        cause = diagnostic.get("failure_class")
+        if cause in ("provider_quota", "provider_transport"):
+            if state.status == "stale":
+                return f"{cause} observed while stale. Exit unconfirmed."
+            if state.status == "failed":
+                if state.exit_code == 0:
+                    return f"grok_provider_error: Grok provider did not complete the run ({cause})"
+                return f"provider nonzero exit: {state.exit_code} ({cause})"
     if not state.blocker or state.grok_auth_strategy != "oauth_shared_file":
         return state.blocker
     categories = {
@@ -6368,13 +6733,6 @@ def stop_full_run(
         and state.pgid is None
         and state.fingerprint is None
     ):
-        if state.interruption_evidence is None and state.status != "complete":
-            _record_interruption(
-                state,
-                closed_identity=state.closed_process_identity,
-                reason="host acknowledged authenticated closed attempt",
-            )
-            save_state(repo_root, state)
         return {
             "ok": True,
             "action": "full_run_stop",
@@ -6399,27 +6757,18 @@ def stop_full_run(
         if not exit_record_errors:
             completed_record = candidate_record
 
-    # A sidecar is completion evidence only after its exact supervisor PID and
-    # marker-bound descendants are dead. Never probe a reusable numeric PGID.
+    # Only the monitor can classify a validated result after full domain exit.
     if completed_record is not None:
         _reap_supervisor_if_child(state.pid)
         pid_alive = bool(pid and _pid_alive(pid))
         supervised_pids = _supervised_alive(state)
         if not pid_alive and not supervised_pids:
-            state.exit_code = int(completed_record["exit_code"])
-            if state.status not in {"complete", "failed", "blocked", "stopped"}:
-                state.status = "stopped"
-                state.next_action = "stopped"
-                state.completed_at = state.completed_at or _utc_now()
-            closed = _retire_process_identity(
-                state,
-                reason="host_stop_after_validated_exit",
-                evidence=completed_record,
-            )
-            _record_interruption(
-                state, closed_identity=closed, reason="host acknowledged prior exit"
-            )
-            save_state(repo_root, state)
+            from .full_run_monitor import monitor_full_run
+            monitor_full_run(repo_root, session_id=session_id, force_full=True)
+            state = load_state(repo_root, session_id)
+            if not state.closed_process_identity:
+                raise ValidationIssue("full_run_supervision_unverified",
+                                      "Supervisor exit has no verified domain closure")
             return {
                 "ok": True,
                 "action": "full_run_stop",
@@ -6433,20 +6782,38 @@ def stop_full_run(
 
     pid_alive = bool(pid and _pid_alive(pid))
     supervised_pids = _supervised_alive(state)
+    if not pid_alive:
+        supervised_pids.update(_recorded_survivors(repo_root, state))
     if not pid_alive and not supervised_pids:
-        if (
-            state.fingerprint
-            and completed_record is None
-            and state.status not in {"stopped", "complete", "failed", "blocked"}
-        ):
-            raise ValidationIssue(
-                "full_run_fingerprint_mismatch",
-                "Recorded supervisor disappeared without a validated exit record",
-            )
-        if state.status not in {"complete", "failed", "blocked"}:
-            state.status = "stopped"
-            state.next_action = "stopped"
-            state.completed_at = state.completed_at or _utc_now()
+        if exit_record_errors or _process_group_alive(pgid):
+            raise ValidationIssue("full_run_fingerprint_mismatch",
+                                  "; ".join(exit_record_errors) or "Prior process group still live")
+        if state.fingerprint and (not state.launched_at or state.fingerprint.get("pid") != pid
+                                  or state.fingerprint.get("pgid") != pgid
+                                  or state.fingerprint.get("session_id") != session_id):
+            raise ValidationIssue("full_run_fingerprint_mismatch", "No matching launched supervisor")
+        def recoverable():
+            return bool(state.fingerprint and (state.status not in {"complete", "failed", "blocked"}
+                        or (state.status == "failed" and state.blocker == MISSING_SUPERVISOR_EXIT)))
+        if recoverable():
+            from .full_run_monitor import monitor_full_run
+            monitor_full_run(repo_root, session_id=session_id, force_full=True)
+            state = load_state(repo_root, session_id)
+            if recoverable():
+                _check_resume_report(repo_root, state, root / "report.json")
+                if _terminal_event_types_present(root / "events.jsonl", repo_root=repo_root):
+                    raise ValidationIssue("full_run_terminal", "A terminal event requires driver review")
+                state.status = state.next_action = "stopped"
+                state.completed_at = _utc_now()
+                closed = _retire_process_identity(
+                    state, reason="host_authenticated_interruption",
+                    evidence={"observed_pid_dead": True, "observed_group_dead": True,
+                              "observed_descendants_absent": True})
+                _record_interruption(state, closed_identity=closed, reason="host verified absent domain")
+                save_state(repo_root, state)
+        elif state.status not in {"complete", "failed", "blocked", "stopped"} and not state.resume_parent:
+            state.status = state.next_action = "stopped"
+            state.completed_at = _utc_now()
             save_state(repo_root, state)
         return {
             "ok": True,
@@ -6485,7 +6852,7 @@ def stop_full_run(
         # requires operator inspection rather than risking an unrelated process.
         raise ValidationIssue(
             "full_run_supervisor_missing_with_descendants",
-            "Refusing direct descendant signaling after the supervisor identity disappeared",
+            f"Supervisor absent. Live descendants require inspection: {sorted(supervised_pids)}",
         )
 
     signaled = False
@@ -6534,45 +6901,18 @@ def stop_full_run(
             or bool(_supervised_alive(state))
         )
 
-    state.status = "failed" if still_alive else "stopped"
-    state.next_action = "driver_wake_error" if still_alive else "stopped"
-    if still_alive:
-        state.blocker = (
-            "supervised process domain remains alive after capability-authenticated stop request"
-        )
-    state.completed_at = _utc_now()
     if not still_alive:
-        evidence = completed_record or {
-            "authority": "host_stop",
-            "stop_request_delivered": signaled,
-            "observed_pid_dead": True,
-            "observed_descendants_absent": True,
-        }
-        closed = _retire_process_identity(
-            state,
-            reason="host_authenticated_interruption",
-            evidence=evidence,
-        )
-        _record_interruption(
-            state, closed_identity=closed, reason="host stop observed full domain exit"
-        )
-    save_state(repo_root, state)
-    _append_event(
-        root / "events.jsonl",
-        {
-            "timestamp": state.completed_at,
-            "session_id": session_id,
-            "branch": state.branch,
-            "head": state.head or state.start_head,
-            "batch": state.batch or 0,
-            "type": "heartbeat",
-            "summary": "Capability-authenticated supervisor stop requested through private runtime channel",
-        },
-        expected_session_id=session_id,
-        expected_branch=state.branch,
-        expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
-        repo_root=Path(repo_root),
-    )
+        # The exit record may have arrived during the stop handshake.
+        settled = stop_full_run(repo_root, session_id=session_id, grace_seconds=grace_seconds)
+        return {"ok": settled["ok"], "action": "full_run_stop", "session_id": session_id,
+                "signaled": signaled, "fingerprint_verified": fingerprint_verified,
+                "still_alive": settled["still_alive"], "status": settled["status"],
+                "reason": settled.get("reason"), "exit_record_errors": settled.get("exit_record_errors", [])}
+    if state.status not in {"complete", "failed", "blocked"}:
+        state.status = "stale"
+        state.next_action = "driver_wake_error"
+        state.blocker = f"Stop pending for supervisor {pid} and descendants {sorted(supervised_pids)}"
+        save_state(repo_root, state)
     return {
         "ok": not still_alive,
         "action": "full_run_stop",
@@ -6596,9 +6936,10 @@ def logs_full_run(
     root = full_run_root(repo_root, session_id)
     state = load_state(repo_root, session_id)
     launch_grants_verified, exact_secret_values = _launch_evidence_context(state)
+    partial_tail = []
     if launch_grants_verified:
         events, errors = _read_events(
-            root / "events.jsonl",
+            root / "events.jsonl", partial_tail=partial_tail,
             expected_session_id=session_id,
             expected_branch=state.branch,
             expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
@@ -6607,7 +6948,7 @@ def logs_full_run(
             shared_oauth_safe_projection=(
                 state.grok_auth_strategy == "oauth_shared_file"
             ),
-            allow_partial_final=bool(state.pid or state.pgid),
+            allow_partial_final=state.exit_code == 0 or bool(state.pid or state.pgid),
             repo_root=Path(repo_root),
         )
     else:
@@ -6622,6 +6963,7 @@ def logs_full_run(
         "ok": not errors,
         "session_id": session_id,
         "events_tail": visible_events,
+        "event_evidence_partial": bool(partial_tail),
         "event_errors": errors[-20:],
         "transcript_included": False,
         "merge_authority": False,
@@ -6710,10 +7052,15 @@ def write_report(repo_root: Path, session_id: str, report: Mapping[str, Any]) ->
         write_sidecars_from_report(Path(repo_root), payload)
         commits = payload.get("commits")
         if isinstance(commits, list):
-            write_sidecars_from_commit_messages(Path(repo_root), commits)
+            write_sidecars_from_commit_messages(Path(repo_root), commits, session_id=session_id)
     except Exception:
         pass
     return path
+
+def _reconstruction_refusal(session_id, *reasons):
+    return {"ok": False, "session_id": session_id, "next_action": "driver_wake_error",
+            "refused_reasons": list(reasons)}
+
 
 @_locked_full_run
 def reconstruct_missing_report(
@@ -6799,15 +7146,78 @@ def reconstruct_missing_report(
         commit_rows.append(
             {"sha": sha, "subject": (subject_result.stdout or "").strip()}
         )
-    acceptance_rows = [
-        {
-            "id": aid,
-            "criterion": crit,
-            "met": True,
-            "evidence": "host verified from exact staged contract, Git progress, and tests",
-        }
-        for aid, crit in (state.acceptance_criteria or {}).items()
-    ]
+
+    if state.status in {"complete", "stopped", "failed"} or (
+        state.status == "blocked" and state.next_action != "driver_wake_reconcile"
+    ):
+        return _reconstruction_refusal(session_id, state.blocker or "run_not_reconcilable")
+    if state.adapter in {"devin-cli", "omp-cli"} and not (state.provider_session_id or "").strip():
+        return _reconstruction_refusal(session_id, "provider_session_id_missing")
+    if state.adapter != "fixture":
+        if state.launch_start_head != state.start_head or not verified_closed_exit(state):
+            return _reconstruction_refusal(session_id, "unverified_worker_exit_or_start")
+        try:
+            assert_feature_branch(worktree, state.branch)
+            _assert_origin_binding(Path(repo_root), state, expected_feature_tip=tip)
+        except ValidationIssue as issue:
+            return _reconstruction_refusal(session_id, issue.code)
+    launch_grants_verified, exact_secret_values = _launch_evidence_context(state)
+    if not launch_grants_verified:
+        return _reconstruction_refusal(session_id, "unverified_launch_credentials")
+    root = full_run_root(repo_root, session_id)
+    path = root / "report.json"
+
+    def original_bytes() -> bytes | None:
+        if not repo_regular_file_exists(Path(repo_root), path):
+            return None
+        return _read_bounded_regular_bytes(path, max_bytes=MAX_REPORT_BYTES,
+                                           label="worker report", repo_root=Path(repo_root))
+
+    original = original_bytes()
+    def report_digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    replay = False
+    contested = set()
+    if original is not None:
+        try:
+            prior = _read_bounded_json_object(path, label="run report", repo_root=Path(repo_root))
+        except (StorageError, ValidationIssue) as issue:
+            return _reconstruction_refusal(session_id, issue.message)
+        errors = validate_run_report(
+            prior, expected_session_id=session_id, expected_branch=state.branch,
+            expected_start_head=state.start_head, expected_run_id=_expected_run_id(session_id),
+            expected_attempt=state.attempt, expected_acceptance_criteria=state.acceptance_criteria,
+            require_complete_acceptance=prior.get("status") == "complete",
+            exact_secret_values=exact_secret_values, credential_grant_state=state,
+        )
+        if errors:
+            return _reconstruction_refusal(session_id, *errors)
+        replay = (prior["status"] == "complete" and prior.get("provenance") == "host_reconstructed"
+                  and (state.monitor_cache or {}).get("pending_reconstruction") == report_digest(prior))
+        if (prior["status"] != "running" and not replay) or prior.get("blockers") or prior.get("remaining_risks"):
+            return _reconstruction_refusal(session_id, "worker_report_requires_review")
+        for row in prior["acceptance"]:
+            if state.acceptance_criteria.get(row["id"]) != row["criterion"]:
+                return _reconstruction_refusal(session_id, "partial_report_criterion_mismatch")
+            if not row["met"]:
+                contested.add(row["id"])
+
+    proof = (available_facts or {}).get("acceptance", {})
+    if not isinstance(proof, Mapping) or set(proof) - set(state.acceptance_criteria):
+        return _reconstruction_refusal(session_id, "invalid_acceptance_proof")
+    acceptance_rows = []
+    for aid, criterion in state.acceptance_criteria.items():
+        value = proof.get(aid)
+        met = aid not in contested and isinstance(value, str) and bool(value.strip())
+        acceptance_rows.append({"id": aid, "criterion": criterion, "met": met,
+                                "evidence": value if met else ""})
+    if any(not row["met"] for row in acceptance_rows):
+        return {"ok": False, "session_id": session_id, "next_action": "driver_wake_error",
+                "refused_reasons": ["unproved_or_contested_acceptance"],
+                "acceptance": _redact_full_run_structure(
+                    _redact_persisted_credential_grants(acceptance_rows, state),
+                    exact_values=exact_secret_values)}
     batch_ids = sorted(
         {
             aid.split("-A", 1)[0]
@@ -6840,20 +7250,7 @@ def reconstruct_missing_report(
             "provenance host_reconstructed; worker-only claims unknown"
         ],
     }
-    facts = dict(default_facts)
-    facts.update(dict(available_facts or {}))
-    # Identity and Git evidence are host-derived, never caller-overridable.
-    facts.update(
-        {
-            "run_id": _expected_run_id(session_id),
-            "session_id": session_id,
-            "branch": state.branch,
-            "start_head": state.start_head,
-            "final_head": tip,
-            "status": "complete",
-            "commits": commit_rows,
-        }
-    )
+    facts = default_facts
     plan = plan_host_reconstruction(
         clean_exit=state.exit_code == 0,
         ancestry_ok=ancestry_ok,
@@ -6896,51 +7293,58 @@ def reconstruct_missing_report(
         "security_notes",
         ["provenance host_reconstructed; worker-only claims unknown"],
     )
-    if "acceptance" not in report:
-        report["acceptance"] = [
-            {
-                "id": aid,
-                "criterion": crit,
-                "met": True,
-                "evidence": "host_reconstructed_from_git_and_session",
-            }
-            for aid, crit in (state.acceptance_criteria or {}).items()
-        ]
+    report["acceptance"] = acceptance_rows
     report["provenance"] = "host_reconstructed"
     report["merge_authority"] = False
-    write_report(repo_root, session_id, report)
-    launch_grants_verified, exact_secret_values = _launch_evidence_context(state)
-    review_events: list[dict[str, Any]] = []
-    if launch_grants_verified:
-        candidate_events, confidence_event_errors = _read_events(
-            full_run_root(repo_root, session_id) / "events.jsonl",
-            expected_session_id=session_id,
-            expected_branch=state.branch,
-            expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
-            exact_secret_values=exact_secret_values,
-            credential_grant_state=state,
-            shared_oauth_safe_projection=(
-                state.grok_auth_strategy == "oauth_shared_file"
-            ),
-            # Strict per-line validation still runs (allow_partial_final=False
-            # records the torn-final-line error), but reconstruction runs after
-            # a crash where a torn final line is the expected state: the valid
-            # earlier events are salvaged below instead of being discarded
-            # wholesale, and the recorded errors mark the evidence as partial.
-            # The live monitor and reconcile paths keep their strict handling.
-            allow_partial_final=False,
-            repo_root=Path(repo_root),
-        )
-        # Optional triage metadata cannot turn an otherwise permitted host
-        # reconstruction into a completion failure. Per-line salvage keeps the
-        # valid events; any invalid lines are reported honestly as partial
-        # evidence instead of claiming no signal was reported.
-        review_events = candidate_events
-        review_events_partial = bool(confidence_event_errors)
-    else:
-        review_events_partial = False
+    bindings = {}
+    review_events, errors = _read_events(
+        root / "events.jsonl", checkpoint_bindings=bindings, expected_session_id=session_id, expected_branch=state.branch,
+        expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
+        exact_secret_values=exact_secret_values, credential_grant_state=state,
+        shared_oauth_safe_projection=state.grok_auth_strategy == "oauth_shared_file",
+        allow_partial_final=False, repo_root=Path(repo_root),
+    )
+    review_events_partial = bool(errors)
+    if errors and errors != ["final event record is incomplete"]:
+        return _reconstruction_refusal(session_id, *errors)
+    if any(e["type"] in {"material_scope_or_assumption_change", "blocked", "failed"}
+           for e in review_events):
+        return _reconstruction_refusal(session_id, "worker_handoff_requires_review")
+    emitted = set(state.carried_checkpoints) | {e.get("checkpoint_id") for e in review_events if e["type"] == "high_risk_checkpoint"}
+    if (state.pending_high_risk_checkpoint or set(state.planned_high_risk_checkpoints) - emitted
+            or not _checkpoint_proof_matches(state, bindings)):
+        return _reconstruction_refusal(session_id, "checkpoints_not_satisfied")
+    binding_errors = _validate_git_bound_evidence(state, report, review_events, tip)
+    if binding_errors:
+        return _reconstruction_refusal(session_id, *binding_errors)
+    if original_bytes() != original or _git_head(worktree) != tip:
+        return _reconstruction_refusal(session_id, "worker_evidence_changed")
+    if replay:
+        # Adoption skips write_report, so repeat its live packet validation.
+        _revalidate_staged_packet_binding(Path(repo_root), state)
+        if report_digest(report) != report_digest(prior):
+            return _reconstruction_refusal(session_id, "reconstruction_proof_changed")
+    if original is not None and not replay:
+        archive = root / f"report.worker-{state.attempt}-{hashlib.sha256(original).hexdigest()}.json"
+        if not repo_regular_file_exists(Path(repo_root), archive):
+            temp = root / f".original-{secrets.token_hex(12)}"
+            with open_repo_text(Path(repo_root), temp, mode="w") as stream:
+                stream.buffer.write(original)
+                stream.flush()
+                os.fsync(stream.fileno())
+            move_repo_regular_file(Path(repo_root), temp, archive, replace=False)
+        if _read_bounded_regular_bytes(archive, max_bytes=MAX_REPORT_BYTES, label="original",
+                                       repo_root=Path(repo_root)) != original:
+            return _reconstruction_refusal(session_id, "worker_archive_conflict")
+    if not replay:
+        # A restart can adopt only the exact report the host was about to
+        # publish. Its digest covers the attempt, tip and all criterion proofs.
+        state.monitor_cache = {**(state.monitor_cache or {}), "pending_reconstruction": report_digest(report)}
+        save_state(repo_root, state)
+        write_report(repo_root, session_id, report)
+    state.monitor_cache.pop("pending_reconstruction", None)
     review_context = build_worker_confidence_review_context(
-        session_id=session_id,
+        repo_root=Path(repo_root), session_id=session_id,
         branch=state.branch,
         final_head=tip,
         report=report,
@@ -6952,6 +7356,7 @@ def reconstruct_missing_report(
         _redact_full_run_mapping_in_place(
             review_context, exact_values=exact_secret_values
         )
+    state.interruption_evidence = None
     state.report_provenance = "host_reconstructed"
     state.status = "complete"
     state.next_action = "final_readiness"
@@ -6976,7 +7381,7 @@ def reconstruct_missing_report(
             write_sidecars_from_commit_messages,
         )
 
-        write_sidecars_from_commit_messages(Path(repo_root), commit_rows)
+        write_sidecars_from_commit_messages(Path(repo_root), commit_rows, session_id=session_id)
         record_terminal_calibration(
             Path(repo_root),
             run_id=_expected_run_id(session_id),
@@ -7004,6 +7409,7 @@ def reconcile_full_run_with_git(
     repo_root: Path,
     *,
     session_id: str,
+    _observed_exit: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Verify feature-branch advance and report heads at the supervisor boundary."""
 
@@ -7094,8 +7500,15 @@ def reconcile_full_run_with_git(
             "full_run_report_head_mismatch",
             "Complete report final_head does not equal the local feature tip",
         )
+    partial_tail = []
+    # The monitor has validated the exit but cannot publish a completed
+    # state until this Git check succeeds. Bind that exit to the loaded attempt.
+    observed_clean = bool(_observed_exit and _observed_exit.get("exit_code") == 0
+                          and not _validate_exit_record(_observed_exit, state))
+    bindings = {}
     events, event_errors = _read_events(
-        full_run_root(repo_root, session_id) / "events.jsonl",
+        full_run_root(repo_root, session_id) / "events.jsonl", partial_tail=partial_tail,
+        checkpoint_bindings=bindings,
         expected_session_id=session_id,
         expected_branch=state.branch,
         expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
@@ -7104,10 +7517,12 @@ def reconcile_full_run_with_git(
         shared_oauth_safe_projection=(
             state.grok_auth_strategy == "oauth_shared_file"
         ),
-        allow_partial_final=False,
+        allow_partial_final=state.exit_code == 0 or observed_clean,
         repo_root=Path(repo_root),
     )
-    observed_high_risk_checkpoints = {
+    if any(event["type"] == "material_scope_or_assumption_change" for event in events):
+        raise ValidationIssue("full_run_material_change", "A material change requires driver review")
+    observed_high_risk_checkpoints = set(state.carried_checkpoints) | {
         str(event.get("checkpoint_id"))
         for event in events
         if event.get("type") == "high_risk_checkpoint"
@@ -7120,6 +7535,7 @@ def reconcile_full_run_with_git(
     ) - set(state.acknowledged_high_risk_checkpoints)
     if (
         missing_high_risk_checkpoints
+        or not _checkpoint_proof_matches(state, bindings)
         or unacknowledged_high_risk_checkpoints
         or state.pending_high_risk_checkpoint is not None
     ):
@@ -7136,12 +7552,13 @@ def reconcile_full_run_with_git(
             "full_run_git_evidence_mismatch", "; ".join(evidence_errors[:6])
         )
     review_context = build_worker_confidence_review_context(
-        session_id=session_id,
+        repo_root=Path(repo_root), session_id=session_id,
         branch=state.branch,
         final_head=tip,
         report=report,
         events=events,
         shared_oauth=state.grok_auth_strategy == "oauth_shared_file",
+        event_evidence_partial=bool(partial_tail),
     )
 
     host_state = {

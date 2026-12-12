@@ -358,6 +358,7 @@ class SyncInstalledSkillsTests(unittest.TestCase):
             self.assertEqual(problems, [])
             installed = home / ".codex" / "skills" / "elves"
             self.assertTrue((installed / "scripts" / "worktree_gc.py").is_file())
+            self.assertTrue((installed / "scripts" / "resume_watchdog.py").is_file())
             self.assertTrue((installed / "scripts" / "provider_supervisor.py").is_file())
             self.assertFalse((installed / "docs" / "plans").exists())
             self.assertFalse((installed / "docs" / "elves").exists())

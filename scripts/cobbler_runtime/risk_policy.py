@@ -93,6 +93,7 @@ RECONSTRUCTABLE_FIELDS: frozenset[str] = frozenset(
 # Paths treated as operational/run-metadata only for cleanup reuse.
 OPERATIONAL_PATH_PREFIXES: tuple[str, ...] = (
     ELVES_SESSION_BASENAME,
+    ".elves/session.json",
     "docs/elves/",
     ".elves/runtime/",
 )
@@ -464,6 +465,12 @@ def paths_invalidate_runtime_proof(changed_paths: Sequence[str]) -> bool:
     return False
 
 
+def is_operational_path(path: str) -> bool:
+    path = path.replace("\\", "/")
+    return any(path == prefix or (prefix.endswith("/") and path.startswith(prefix))
+               for prefix in OPERATIONAL_PATH_PREFIXES)
+
+
 def is_cleanup_only_diff(
     changed_paths: Sequence[str],
     *,
@@ -476,13 +483,7 @@ def is_cleanup_only_diff(
         return False
     if changed != recorded:
         return False
-    return all(
-        any(
-            path == prefix.rstrip("/") or path.startswith(prefix)
-            for prefix in OPERATIONAL_PATH_PREFIXES
-        )
-        for path in changed
-    )
+    return all(is_operational_path(path) for path in changed)
 
 
 def cleanup_only_reuse_allowed(

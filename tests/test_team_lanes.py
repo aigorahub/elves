@@ -294,6 +294,111 @@ class WriterLanesTests(unittest.TestCase):
         self.assertEqual(state["completed"], ["L1"])
         self.assertTrue(restarted.integrate(actor=self.actor, lane_id="L1")["all_integrated"])
 
+    def test_unrelated_driver_commit_after_reservation_can_retry_once(self):
+        _, _, head = self.completed()
+        self.reserve()
+        tip = self.commit(self.repo, "elsewhere.txt", "independent\n")
+        store = tl.LaneStore(self.path)
+        result = store.reconcile(actor=self.actor, lane_id="L1", outcome="not-applied")
+        self.assertEqual(result["completed"], ["L1"])
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), tip)
+        store.integrate(actor=self.actor, lane_id="L1")
+        self.assertEqual(self.git(self.repo, "show", "-s", "--format=%P"), tip + " " + head)
+        self.assertIssue("team_lanes_integration_state", store.integrate, actor=self.actor, lane_id="L1")
+
+    def interrupt_merge(self, check_pending=False):
+        self.completed()
+        tip = self.git(self.repo, "rev-parse", "HEAD")
+        original_log = self.git(self.repo, "reflog", "show", "--format=%H", "feature/team")
+        run = subprocess.run
+        children = []
+
+        def lose_parent(command, **kwargs):
+            if command[3:4] != ["merge"]:
+                return run(command, **kwargs)
+            # Hold the child before Git takes an index lock. The caller drops
+            # its SQLite connection while this process still owns the merge.
+            child = subprocess.Popen(
+                [sys.executable, "-c", "import os,sys; sys.stdin.read(1); os.execvp('git',sys.argv[1:])",
+                 *command], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            children.append(child)
+            raise RuntimeError("launcher exited")
+
+        with patch.object(subprocess, "run", lose_parent), self.assertRaisesRegex(RuntimeError, "launcher"):
+            self.store.integrate(actor=self.actor, lane_id="L1")
+        store = tl.LaneStore(self.path)
+        child, = children
+        try:
+            if check_pending:
+                self.assertIsNone(child.poll())
+                self.assertIssue("team_lanes_reconcile_ambiguous", store.reconcile,
+                                 actor=self.actor, lane_id="L1", outcome="not-applied")
+        finally:
+            _, error = child.communicate(b"x", timeout=30)
+            self.assertEqual(child.returncode, 0, error)
+        return store, tip, original_log
+
+    def test_pending_merge_child_keeps_reservation_until_exact_integration(self):
+        store, _, _ = self.interrupt_merge(check_pending=True)
+        self.assertTrue(store.reconcile(actor=self.actor, lane_id="L1", outcome="integrated")["all_integrated"])
+
+    def test_reset_and_expiry_after_merge_do_not_authorize_replay(self):
+        store, tip, original_log = self.interrupt_merge()
+        self.git(self.repo, "reset", "--hard", tip)
+        self.git(self.repo, "reflog", "expire", "--expire-unreachable=now", "refs/heads/feature/team")
+        self.assertEqual(self.git(self.repo, "reflog", "show", "--format=%H", "feature/team"), original_log)
+        self.commit(self.repo, "other", "separate change\n")
+        self.assertIssue("team_lanes_reconcile_ambiguous", store.reconcile,
+                         actor=self.actor, lane_id="L1", outcome="not-applied")
+        self.assertEqual(store.status()["integrating"], ["L1"])
+
+    def test_reservation_keeps_ambiguous_reflog_and_overlapping_history_blocked(self):
+        _, _, head = self.completed()
+        self.reserve()
+        before = self.git(self.repo, "rev-parse", "HEAD")
+        self.commit(self.repo, "L1/driver.txt", "owned\n")
+        self.git(self.repo, "revert", "--no-edit", "HEAD")
+        self.assertIssue("team_lanes_reconcile_ambiguous", self.store.reconcile,
+                         actor=self.actor, lane_id="L1", outcome="not-applied")
+        self.git(self.repo, "merge", "--no-ff", "--no-edit", head)
+        self.git(self.repo, "reset", "--hard", before)
+        self.assertIssue("team_lanes_reconcile_ambiguous", self.store.reconcile,
+                         actor=self.actor, lane_id="L1", outcome="not-applied")
+        self.assertEqual(self.store.status()["integrating"], ["L1"])
+
+    def test_unlinked_writer_and_host_lease_cannot_review_their_own_run(self):
+        from cobbler_runtime.leases import LeaseStore, WriterLease, LeaseState
+        from cobbler_runtime.teams import reviewer_check
+
+        self.write_session()
+        path, worker = self.register()
+        state = json.loads(self.session_path.read_text())
+        writer = {"session_id": worker["session"], "kind": worker["kind"], "model": worker["model"]}
+        lease = WriterLease(lease_id="lease", session_id="lease-writer", adapter="grok-build",
+                            host_checkout=str(self.repo), worker_checkout=str(path),
+                            base_head=self.git(self.repo, "rev-parse", "HEAD"),
+                            profile="grok-build-write", state=LeaseState.CLOSED)
+        LeaseStore(self.repo).save(lease)
+        for sid in (worker["session"], lease.session_id):
+            with self.subTest(sid=sid):
+                self.assertIssue("team_reviewer_contributor", reviewer_check,
+                                 session=state, reviewer=dict(writer, session_id=sid))
+        self.assertTrue(reviewer_check(state, dict(writer, session_id="fresh"))["independent"])
+
+        from cobbler_runtime.landing_receipts import checked_review
+        solo = {k: v for k, v in state.items() if k != "team"}
+        head = self.git(self.repo, "rev-parse", "HEAD")
+        artifact = self.root / "review.md"
+        artifact.write_text(f"PASS @ {head}\n")
+        review = {"head": head, "artifact": str(artifact), "clean": True,
+                  "identity": dict(writer, session_id="fresh")}
+        receipt = checked_review(solo, review, head, new=True)
+        self.assertEqual(checked_review(solo, receipt, head), receipt)
+        for sid in (worker["session"], lease.session_id):
+            with self.subTest(solo_writer=sid):
+                self.assertIssue("team_reviewer_contributor", checked_review, session=solo, head=head,
+                                 review=dict(review, identity=dict(writer, session_id=sid)), new=True)
+
     def test_reservation_blocks_other_integrations(self):
         self.completed()
         self.completed("L2")
@@ -591,6 +696,14 @@ class WriterLanesTests(unittest.TestCase):
         self.assertEqual(state["lanes"]["L1"]["reason"], "User cancelled this item")
         tl.readiness_check(session, self.git(self.repo, "rev-parse", "HEAD"))
 
+    def test_lane_write_preserves_ambiguous_session_for_recovery(self):
+        self.link_session()
+        original = self.session_path.read_text()
+        bad = '{"usage_observed":1,"usage_observed":2,' + original.lstrip()[1:]
+        self.session_path.write_text(bad)
+        self.assertIssue("team_input_invalid", self.register)
+        self.assertEqual(self.session_path.read_text(), bad)
+
     def test_linked_session_identity_drift_blocks_mutations(self):
         self.link_session()
         _, worker = self.register()
@@ -650,6 +763,45 @@ class WriterLanesTests(unittest.TestCase):
                 self.assertIssue("team_lanes_session_path", tl.LaneStore(self.root / f"bad-{index}.sqlite").initialize,
                                  repo=self.repo, run_id="run-one", driver=self.actor, session_path=candidate)
         self.assertEqual(outside.read_text(), original)
+
+    def test_usage_waits_for_helper_and_grant_and_cannot_restore_review(self):
+        from concurrent.futures import ThreadPoolExecutor, TimeoutError
+        from threading import Event
+        from cobbler_runtime import teams, usage_ledger
+        import elves_landing_check as landing
+
+        session = self.link_session()
+        self.store.abandon(actor=self.actor, reason="Only a helper contributes")
+        session["team"]["review"] = {"clean": True}
+        self.session_path.write_text(json.dumps(session))
+        task = self.root / "helper.json"
+        task.write_text(json.dumps({"task_id": "inspect", "task": "Check input", "role": "critic",
+                                    "identity": {"session_id": "other", "kind": "codex", "model": "m"}}))
+        started = Event()
+
+        def observe():
+            started.set()
+            usage_ledger.write_session_block(self.session_path, {"n": 1})
+
+        with ThreadPoolExecutor(1) as pool:
+            with teams.session_lock(self.session_path):
+                pending = pool.submit(observe)
+                self.assertTrue(started.wait(5))
+                with self.assertRaises(TimeoutError):
+                    pending.result(timeout=0.2)
+                args = argparse.Namespace(team_action="add-helper", session=str(self.session_path),
+                                          input=str(task), max_helpers=2, repo_root=str(self.repo))
+                with redirect_stdout(io.StringIO()):
+                    self.assertEqual(teams.run(args), 0)
+                landing._grant_session_driver_authorization(self.session_path, "land-pr")
+            pending.result(timeout=5)
+        saved = json.loads(self.session_path.read_text())
+        self.assertEqual(saved["usage_observed"], {"n": 1})
+        self.assertTrue(saved["landing"]["driver_authorized"])
+        self.assertNotIn("review", saved["team"])
+        with self.assertRaises(ValidationIssue) as error:
+            teams.readiness_check(saved, self.git(self.repo, "rev-parse", "HEAD"))
+        self.assertEqual(error.exception.code, "team_helpers_pending")
 
     def test_linked_transactions_share_reentrant_canonical_session_lock(self):
         from cobbler_runtime.teams import session_lock

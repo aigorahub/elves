@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -160,6 +161,42 @@ class TransientFailureScopingTests(unittest.TestCase):
             )
         self.assertEqual(result.exit_code, 7)
         self.assertFalse(result.transient_transport_failure)
+
+    def test_quota_signal_belongs_to_the_active_provider(self):
+        self.assertEqual(native_worker.provider_error_class(
+            {"type": "error", "errorType": "rate_limit"}), "provider_quota")
+        with tempfile.TemporaryDirectory() as raw:
+            _, result = _phase_worker(
+                Path(raw), preset_session_id="active",
+                script_body="""
+                print('{"type":"error","thread_id":"other","message":"quota exceeded"}')
+                raise SystemExit(7)
+                """)
+            self.assertFalse(result.transient_transport_failure)
+
+    def test_single_phase_retains_provider_stop_and_exact_session(self):
+        for message, cause in [("weekly usage limit reached", "provider_quota"),
+                               ("insufficient_quota", "provider_quota"),
+                               ("connection reset", "provider_transport")]:
+            with self.subTest(message=message), tempfile.TemporaryDirectory() as raw:
+                repo = Path(raw)
+                script = repo / "failure.py"
+                script.write_text(
+                    "import json\n"
+                    "print(json.dumps(dict(type='thread.started', thread_id='local-session')))\n"
+                    f"print(json.dumps(dict(type='error', message={message!r})))\n"
+                    "raise SystemExit(7)\n")
+                spec = native_worker.build_native_worker_spec(
+                    host="fixture", worktree=repo, effort="low", requested_model="fixture",
+                    fixture_script=script, session_id="local-session")
+                native_worker.launch_native_worker(repo_root=repo, run_id="once", spec=spec, packet=script,
+                                                   cli_path=SCRIPTS / "cobbler_agents.py")
+                worker = native_worker.follow_native_worker(repo, "once", output=io.StringIO(), timeout_seconds=5)
+                self.assertEqual(worker["status"], "failed")
+                self.assertEqual(worker["failure_class"], cause)
+                self.assertEqual(worker["session_id"], "local-session")
+                self.assertTrue(worker["transient_transport_failure"])
+                self.assertEqual(native_worker.native_worker_status(repo, "once")["failure_class"], cause)
 
     def test_stderr_transport_failure_is_still_transient(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
@@ -343,6 +380,91 @@ class SupervisorRobustnessTests(unittest.TestCase):
                 "fugu_implementation_route_blocked",
             )
 
+    def test_status_persists_failure_but_retains_uncertain_child(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            path = self._state_file(repo, {"run_id": "lost", "status": "executing",
+                "supervisor_pid": 999999999, "supervisor_pid_start": "gone",
+                "pid": 999999998, "pid_start": "gone"})
+            with mock.patch.object(native_worker, "_process_identity_matches", side_effect=[False, False]):
+                self.assertEqual(native_worker.native_worker_status(repo, "lost")["status"], "failed")
+            self.assertEqual(json.loads(path.read_text())["failure_reason"], "supervisor_and_child_identity_lost")
+            self._state_file(repo, {"run_id": "orphan", "status": "running",
+                                    "supervisor_pid": 999999999, "pid": 42})
+            with mock.patch.object(native_worker, "_process_identity_matches", side_effect=[False, True]):
+                live = native_worker.native_worker_status(repo, "orphan")
+            self.assertTrue(live["outstanding_child"])
+            self.assertEqual(live["status"], "running")
+            uncertain = {"run_id": "unknown", "status": "running", "supervisor_pid": 999999999}
+            self._state_file(repo, uncertain)
+            self.assertEqual(native_worker.native_worker_status(repo, "unknown")["status"], "running")
+            self._state_file(repo, {**uncertain, "run_id": "gated", "spawn_stage": "awaiting_release",
+                                    "launch_id": "private-attempt"})
+            gated = native_worker.native_worker_status(repo, "gated")
+            self.assertEqual(gated["status"], "failed")
+            self.assertEqual(gated["spawn_stage"], "not_started")
+
+    def test_loss_before_pid_publication_does_not_start_provider(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            path, _ = native_worker.native_worker_paths(repo, "gate")
+            state = {"run_id": "gate", "status": "running", "launch_id": "bound",
+                     "supervisor_pid": 999999999}
+            marker = repo / "ran"
+            command = [sys.executable, "-c", "import pathlib,sys; pathlib.Path(sys.argv[1]).touch()", str(marker)]
+            with self.assertRaises(InterruptedError):
+                with native_worker._bound_native_child(path, state, command):
+                    raise InterruptedError("lost before publication")
+            self.assertFalse(marker.exists())
+            self.assertEqual(native_worker.native_worker_status(repo, "gate")["spawn_stage"], "not_started")
+
+    def test_follow_deadline_and_stop_settle_a_silent_phase(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            script = repo / "quiet.py"
+            script.write_text("import time\ntime.sleep(10)\n")
+            spec = native_worker.build_native_worker_spec(
+                host="fixture", worktree=repo, effort="low", requested_model="fixture", fixture_script=script)
+            state = native_worker.launch_native_worker(
+                repo_root=repo, run_id="silent", spec=spec, packet=script, cli_path=SCRIPTS / "cobbler_agents.py")
+            self.assertTrue(state["pid"] and state["supervisor_pid"])
+            seen = native_worker.follow_native_worker(repo, "silent", timeout_seconds=0, output=io.StringIO())
+            self.assertTrue(seen["follow_timed_out"])
+            self.assertTrue(native_worker.native_worker_status(repo, "silent", stale_after_seconds=0)["stale"])
+            stopped = native_worker.stop_native_worker(repo, "silent")
+            self.assertEqual(stopped["failure_reason"], "native_worker_stopped")
+            self.assertEqual(stopped["status"], "failed")
+            self.assertTrue(stopped["child_reaped"])
+            self.assertEqual(native_worker.stop_native_worker(repo, "silent")["completed_at"], stopped["completed_at"])
+
+    def test_startup_identity_deadline_settles_child_before_return(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            packet = repo / "packet"
+            packet.write_text("input")
+            spec = native_worker.NativeWorkerSpec(
+                host="fixture", profile="fixture", effort="low", model_policy="exact",
+                requested_model="fixture", separate_session=True, cwd=str(repo),
+                argv=(sys.executable, "-c", "import time; time.sleep(10)"),
+                stdin_packet=True, session_id_source="stream")
+            path = native_worker.native_worker_paths(repo, "no-id")[0]
+            def after_publication():
+                # Expire the launch deadline only when there is a child to settle.
+                bound = path.is_file() and json.loads(path.read_text()).get("pid")
+                return time.monotonic() + (native_worker.NATIVE_IDENTITY_TIMEOUT_SECONDS if bound else 0)
+            with mock.patch.object(native_worker, "time", wraps=time) as clock, \
+                 mock.patch.object(native_worker, "host_profile_or_none",
+                                   return_value=mock.Mock(identity_from_stream_required=True)):
+                clock.monotonic.side_effect = after_publication
+                with self.assertRaises(ValidationIssue) as caught:
+                    native_worker.launch_native_worker(repo_root=repo, run_id="no-id", spec=spec,
+                                                       packet=packet, cli_path=SCRIPTS / "cobbler_agents.py")
+            self.assertEqual(caught.exception.code, "native_worker_identity_timeout")
+            failed = json.loads(native_worker.native_worker_paths(repo, "no-id")[0].read_text())
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["failure_reason"], "native_worker_identity_timeout")
+            self.assertTrue(failed["child_reaped"])
+
     def test_hung_git_timeout_writes_terminal_failed_state(self) -> None:
         with tempfile.TemporaryDirectory() as raw:
             tmp = Path(raw)
@@ -399,6 +521,51 @@ class SupervisorRobustnessTests(unittest.TestCase):
             self.assertEqual(final["status"], "failed")
             self.assertFalse(final["authority_verified"])
             self.assertIn("timed out", final["authority_errors"][0])
+
+    def test_follow_drains_error_published_during_first_write(self):
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            _, log = native_worker.native_worker_paths(repo, "race")
+            state = {"run_id": "race", "status": "running", "follow_log": str(log)}
+            self._state_file(repo, state)
+            log.write_text(json.dumps(dict(stream="stdout", line="start")) + "\n")
+            finish = lambda: self._state_file(repo, dict(state, status="failed"))
+
+            class Sink(io.StringIO):
+                def write(self, text):
+                    if "start" in text:
+                        with log.open("a") as stream:
+                            stream.write(json.dumps(dict(stream="stderr", line="final")) + "\n")
+                        finish()
+                    return super().write(text)
+
+            out = Sink()
+            result = native_worker.follow_native_worker(repo, "race", output=out)
+            self.assertEqual(result["status"], "failed")
+            self.assertEqual(out.getvalue(), "[stdout] start\n[stderr] final\n")
+
+    def test_follow_deadline_bounds_an_undrained_pipe(self):
+        import os
+        with tempfile.TemporaryDirectory() as raw:
+            repo = Path(raw)
+            _, log = native_worker.native_worker_paths(repo, "blocked")
+            self._state_file(repo, {"run_id": "blocked", "status": "complete", "follow_log": str(log)})
+            log.write_text(json.dumps(dict(stream="stdout", line="a" * 1048576)) + "\n")
+            reader, writer = os.pipe()
+            with os.fdopen(reader, "rb"), os.fdopen(writer, "w") as output:
+                result = native_worker.follow_native_worker(repo, "blocked", timeout_seconds=0.2, output=output)
+                self.assertTrue(result["output_blocked"])
+                self.assertTrue(os.get_blocking(writer))
+            command = [sys.executable, str(SCRIPTS / "cobbler_agents.py"), "native-worker",
+                       "follow", "--repo-root", str(repo), "--run-id", "blocked",
+                       "--timeout", "0.2", "--json"]
+            with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL) as proc:
+                try:
+                    self.assertEqual(proc.wait(timeout=10), 1)
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
 
     def test_follower_skips_torn_log_lines(self) -> None:
         with tempfile.TemporaryDirectory() as raw:

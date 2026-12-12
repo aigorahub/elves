@@ -8,7 +8,7 @@ Commands:
   lightweight-review [--json]
                              Single bounded utility review (not a council vote)
   session list|probe|resume  Exact persistent session registry helpers
-  worker prepare|audit|export|refresh
+  worker prepare|abandon-prepared|audit|export|refresh
                              Single external writer lease lifecycle (host-owned)
   implement full-run-prepare|full-run-launch|full-run-monitor|full-run-await|full-run-reconcile|full-run-logs|full-run-stop
                              Trusted persistent external full-run supervisor
@@ -69,6 +69,8 @@ from cobbler_runtime.worktree_fingerprint import (  # noqa: E402
     record_failure as redrive_record_failure,
 )
 from cobbler_runtime.learnings_ledger import (  # noqa: E402
+    HISTORY_MAX_BYTES,
+    HISTORY_MAX_RECORDS,
     LedgerError,
     apply_edits as learnings_apply_edits,
     migrate_file as learnings_migrate_file,
@@ -102,6 +104,7 @@ from cobbler_runtime.audit import (  # noqa: E402
     export_binary_patches,
     host_apply_check,
     host_import_patches,
+    observed_commands_digest,
     normalize_worker_credential_grant_names,
     validate_worker_pre_snapshot,
     verify_patch_manifest,
@@ -128,8 +131,9 @@ from cobbler_runtime.context import (  # noqa: E402
     redact_text,
 )
 from cobbler_runtime.leases import (  # noqa: E402
-    LIVE_LEASE_STATES,
+    LeaseState,
     LeaseStore,
+    WriterLease,
     build_write_task_packet,
 )
 from cobbler_runtime.host_profiles import resolve_host_profile  # noqa: E402
@@ -152,6 +156,7 @@ from cobbler_runtime.implement import (  # noqa: E402
     status_payload,
 )
 from cobbler_runtime.full_run import (  # noqa: E402
+    DEFAULT_MAX_TURNS,
     _assert_bounded_json_structure,
     _loads_bounded_json,
     launch_full_run,
@@ -196,14 +201,17 @@ from cobbler_runtime.prewalk import (  # noqa: E402
     probe_installed_prewalk_capabilities,
 )
 from cobbler_runtime.native_worker import (  # noqa: E402
+    DEFAULT_STALE_SECONDS as NATIVE_FOLLOW_SECONDS,
+    _follow_write,
     build_native_worker_prewalk_spec,
     build_native_worker_spec,
     follow_native_worker,
     launch_native_worker,
     native_worker_status,
     native_worker_profiles,
-    prewalk_qualification_cache_path,
+    matching_prewalk_cache,
     qualify_installed_prewalk_transport,
+    stop_native_worker,
     supervise_native_worker,
 )
 
@@ -332,7 +340,7 @@ def _redacted_validation_issue(issue: ValidationIssue) -> dict[str, Any]:
 
 def _reject_live_worker_lease(
     store: LeaseStore,
-    lease_id: str,
+    lease: WriterLease,
     reason: object,
 ) -> None:
     """Best-effort terminalization after a partially published worker transition."""
@@ -341,9 +349,9 @@ def _reject_live_worker_lease(
         exact_values=collect_secret_env_values(),
     ).text
     try:
-        lease = store.get(lease_id)
-        if lease.state in LIVE_LEASE_STATES:
-            store.reject(lease_id, safe_reason or "worker lifecycle transition failed")
+        if lease.state in (LeaseState.PREPARED, LeaseState.AUDITING):
+            store.reject(lease.lease_id, safe_reason or "worker lifecycle transition failed",
+                         expected_revision=lease.revision)
     except Exception:
         # Preserve the primary exception. A secondary storage failure is surfaced
         # by subsequent strict store reads and must not replace the root cause.
@@ -472,11 +480,12 @@ def cmd_redrive(args: argparse.Namespace) -> int:
                 batch=args.batch,
                 failure_class=args.failure_class,
                 budget=args.budget,
+                attempt_id=args.attempt_id,
             )
             payload = decision.to_dict()
         else:
             payload = redrive_guard_status(repo_root, batch=args.batch)
-    except OSError as exc:
+    except (OSError, ValueError, StorageError) as exc:
         print(json.dumps({"ok": False, "error": f"redrive state unavailable: {exc}"}))
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True))
@@ -494,9 +503,22 @@ def cmd_learnings(args: argparse.Namespace) -> int:
         elif action == "apply":
             raw = json.loads(Path(args.edits_file).read_text(encoding="utf-8"))
             edits = raw["edits"] if isinstance(raw, dict) else raw
-            payload = learnings_apply_edits(path, edits, run_id=args.run_id)
+            applied = learnings_apply_edits(
+                path, edits, run_id=args.run_id, history_max_records=args.history_max_records,
+                history_max_bytes=args.history_max_bytes,
+            )
+            # A replay reads a private journal. Publish the same CLI fields
+            # for fresh and recovered results without forwarding private data.
+            payload = {
+                "applied": applied["applied"], "ids": applied["ids"],
+                "original_bytes": applied["original_bytes"], "new_bytes": applied["new_bytes"],
+            }
         elif action == "rollback":
-            payload = learnings_rollback_last(path, run_id=args.run_id)
+            inverse = learnings_rollback_last(
+                path, run_id=args.run_id, history_max_records=args.history_max_records,
+                history_max_bytes=args.history_max_bytes,
+            )
+            payload = {"rolled_back": inverse["rolled_back"], "id": inverse["id"]}
         elif action == "digest":
             payload = learnings_regenerate_digest(path)
         else:
@@ -540,7 +562,7 @@ def cmd_usage(args: argparse.Namespace) -> int:
                 "usage_observed": block,
                 "ceiling": usage_ceiling_check(block, args.ceiling),
             }
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, StorageError, ValidationIssue) as exc:
         print(json.dumps({"ok": False, "code": "usage_input_invalid", "error": str(exc)}))
         return 1
     print(json.dumps(payload, indent=2, sort_keys=True))
@@ -698,15 +720,15 @@ def cmd_continuity(args: argparse.Namespace) -> int:
                     "session_id": args.session_id,
                     "branch": args.branch,
                     "start_head": args.start_head,
-                    "packet": args.packet,
+                    "packet": str((repo_root / args.packet).resolve()),
                     "interval_seconds": args.interval,
                     "auto_resume": bool(args.auto_resume),
                 },
             )
         elif action == "remove":
-            payload = continuity_remove(repo_root)
+            payload = continuity_remove(repo_root, args.session_id)
         else:
-            payload = continuity_status(repo_root)
+            payload = continuity_status(repo_root, args.session_id)
     except ContinuityError as exc:
         print(json.dumps({"ok": False, "code": exc.code, "error": exc.message}))
         return 1
@@ -1009,6 +1031,7 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
     action = args.native_worker_action or "spec"
     repo_root = Path(args.repo_root or ".").resolve()
     action_required = {
+        "stop": ("run_id",),
         "follow": ("run_id",),
         "status": ("run_id",),
         "_supervise": ("run_id", "packet"),
@@ -1017,21 +1040,38 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
     if action_missing:
         issue = ValidationIssue("native_worker_arguments_required", f"Missing native worker arguments: {', '.join(action_missing)}")
         return _emit_json({"ok": False, "issues": [issue.to_dict()]}, exit_code=1)
-    if action == "follow":
+    if action in {"follow", "status", "stop"}:
+        timeout = {"timeout_seconds": args.timeout} if args.timeout is not None else {}
+        deadline = time.monotonic() + timeout.get("timeout_seconds", NATIVE_FOLLOW_SECONDS)
+        stale = {"stale_after_seconds": args.stale_after} if args.stale_after is not None else {}
         try:
-            state = follow_native_worker(repo_root, args.run_id, wait=not args.no_wait)
-        except ValidationIssue as issue:
-            return _emit_json({"ok": False, "issues": [issue.to_dict()]}, exit_code=1)
-        return 0 if state.get("status") != "failed" else 1
-    if action == "status":
-        try:
-            state = native_worker_status(repo_root, args.run_id)
-        except ValidationIssue as issue:
-            return _emit_json({"ok": False, "issues": [issue.to_dict()]}, exit_code=1)
-        if args.json:
-            return _emit_json({"ok": True, "worker": state}, exit_code=0)
-        print(state["status"])
-        return 0
+            if action == "follow":
+                state = follow_native_worker(repo_root, args.run_id, wait=not args.no_wait,
+                                             output=sys.stderr if args.json else sys.stdout, **timeout, **stale)
+            elif action == "stop":
+                state = stop_native_worker(repo_root, args.run_id, **timeout)
+            else:
+                state = native_worker_status(repo_root, args.run_id, **stale)
+        except (StorageError, ValidationIssue) as issue:
+            return _emit_json({"ok": False, "issues": [{"code": issue.code, "message": issue.message}]}, exit_code=1)
+        ok = action == "status" or not (
+            state.get("stop_pending") or state.get("stop_unverified") or state.get("outstanding_child")
+            or (action == "follow" and (state["status"] == "failed" or state.get("follow_timed_out")
+                                       or state.get("stale"))))
+        if action == "follow":
+            # stdout can share the full pipe with stderr. The final record
+            # has the same deadline as the log bytes, even in JSON mode.
+            if args.json:
+                safe = redact_structure({"ok": ok, "worker": state}, exact_values=collect_secret_env_values())
+                if not _follow_write(sys.stdout, json.dumps(safe, indent=2, sort_keys=True) + "\n", deadline):
+                    return 1
+            elif not ok:
+                _follow_write(sys.stdout, state["status"] + "\n", deadline)
+        elif args.json:
+            return _emit_json({"ok": ok, "worker": state}, exit_code=0 if ok else 1)
+        else:
+            print(state["status"])
+        return 0 if ok else 1
     if action == "prewalk-capabilities":
         if not args.host or args.host == "fixture":
             issue = ValidationIssue(
@@ -1134,16 +1174,13 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
                 and not args.prewalk_capability_evidence
                 and args.prewalk in {"auto", "required"}
             ):
-                cache_path = prewalk_qualification_cache_path(
-                    capabilities,
-                    execution_model=execution_model,
-                    execution_effort=execution_effort,
+                cached = matching_prewalk_cache(
+                    advertised=capabilities, host=args.host,
+                    guide_model=args.guide_model, guide_effort=args.guide_effort,
+                    execution_model=execution_model, execution_effort=execution_effort,
                 )
-                if cache_path.is_file():
-                    capabilities = probe_installed_prewalk_capabilities(
-                        args.host,
-                        behavioral_evidence=cache_path,
-                    )
+                if cached is not None:
+                    capabilities = cached
                 elif action == "launch" and args.prewalk == "required":
                     capabilities = qualify_installed_prewalk_transport(
                         host=args.host,
@@ -1244,14 +1281,17 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
                 spec=spec,
                 packet=Path(args.packet),
                 cli_path=Path(__file__),
+                source_run_id=args.source_run_id,
                 prewalk_spec=prewalk_spec,
             )
-        except (OSError, ValidationIssue) as issue:
+        except (OSError, ValidationIssue, StorageError) as issue:
             if isinstance(issue, ValidationIssue):
                 return _emit_json({"ok": False, "issues": [issue.to_dict()]}, exit_code=1)
             return _emit_json({"ok": False, "issues": [{"code": "native_worker_launch_failed", "message": str(issue)}]}, exit_code=1)
+        started = state.get("spawn_stage") != "not_started"
         payload = {
-            "ok": True,
+            "ok": (started and state.get("status") != "failed" and not state.get("outstanding_child")
+                   and state.get("supervisor_identity_matches") is not False),
             "worker": state,
             "prewalk": {
                 "requested": args.prewalk,
@@ -1264,7 +1304,7 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
                 ),
                 "fallback_reason": prewalk_fallback,
             },
-            "model_calls_made": args.host != "fixture",
+            "model_calls_made": started and args.host != "fixture",
         }
     else:
         payload = {
@@ -1284,8 +1324,8 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
             },
             "model_calls_made": False,
         }
-    if args.json:
-        return _emit_json(payload, exit_code=0)
+    if args.json or not payload["ok"]:
+        return _emit_json(payload, exit_code=0 if payload["ok"] else 1)
     if action == "launch":
         print(payload["worker"]["watcher_command"])
     else:
@@ -1957,7 +1997,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
                     ).to_dict()
                 store.activate(lease.lease_id)
             except BaseException as exc:
-                _reject_live_worker_lease(store, lease.lease_id, exc)
+                _reject_live_worker_lease(store, lease, exc)
                 raise
             payload = {
                 "ok": True,
@@ -1971,6 +2011,16 @@ def cmd_worker(args: argparse.Namespace) -> int:
             print(f"worker prepare: {lease.lease_id} ACTIVE")
             return 0
 
+        if action == "abandon-prepared":
+            lease = store.abandon_prepared(
+                args.lease_id, session_id=args.session_id, expected_revision=args.expected_revision,
+                reason=redact_text(args.reason, exact_values=collect_secret_env_values()).text,
+            )
+            if args.json:
+                return _emit_json({"ok": True, "lease": lease.to_dict(), "mutated_repo": False}, exit_code=0)
+            print(f"worker abandon-prepared: {lease.lease_id} REJECTED")
+            return 0
+
         if action == "audit":
             lease = store.get(args.lease_id)
             # Capture once so the same exact grant set protects the live audit,
@@ -1978,6 +2028,13 @@ def cmd_worker(args: argparse.Namespace) -> int:
             supplied_grant_names = normalize_worker_credential_grant_names(
                 list(getattr(args, "grant_env", None) or [])
             )
+            accepted = lease.state in {
+                LeaseState.AUDITED_PASS, LeaseState.EXPORTED, LeaseState.APPLY_CHECKED,
+            }
+            if not accepted:
+                # Take ownership before any fallible audit input read. A failed
+                # claim gives the caller no right to reject another operation.
+                lease = store.mark_auditing(lease.lease_id, expected_revision=lease.revision)
             try:
                 if lease.credential_grant_context_digest is None:
                     if supplied_grant_names or lease.credential_grant_names:
@@ -2000,11 +2057,30 @@ def cmd_worker(args: argparse.Namespace) -> int:
                         supplied_grant_names,
                     )
             except BaseException as exc:
-                _reject_live_worker_lease(store, lease.lease_id, exc)
+                _reject_live_worker_lease(store, lease, exc)
                 raise
             exact_secret_values = frozenset(
                 set(collect_secret_env_values()) | set(verified_grant_values)
             )
+            if accepted:
+                receipt = store._read_verified_audit_evidence(lease)
+                if (args.observed_command and receipt.get("observed_commands_digest")
+                        != observed_commands_digest(args.observed_command)):
+                    raise ValidationIssue(
+                        "audit_replay_new_observations",
+                        "An accepted audit cannot incorporate further command observations",
+                    )
+                audit = {k: v for k, v in receipt.items() if k not in {"evidence_digest", "pre_snapshots"}}
+                # Old receipts recorded an empty list even without samples.
+                audit.setdefault("process_check", "unavailable")
+                if args.json:
+                    return _emit_json(
+                        {"ok": True, "audit": audit, "mutated_repo": False},
+                        exit_code=0, exact_secret_values=exact_secret_values,
+                    )
+                print("worker audit: OK (verified receipt)")
+                print(f"Process check: {audit.get('process_check', 'unavailable')}")
+                return 0
             pre_path = store.snapshot_dir(args.lease_id) / "pre.json"
             try:
                 # Missing or unsafe pre.json is terminal for this lease: audit
@@ -2014,7 +2090,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
                     _read_worker_snapshot(repo_root, pre_path),
                 )
             except BaseException as exc:
-                _reject_live_worker_lease(store, lease.lease_id, exc)
+                _reject_live_worker_lease(store, lease, exc)
                 if not isinstance(exc, StorageError) or exc.code != "not_found":
                     raise
                 raise ValidationIssue(
@@ -2023,9 +2099,8 @@ def cmd_worker(args: argparse.Namespace) -> int:
                     path=str(pre_path),
                 ) from exc
             try:
-                store.mark_auditing(lease.lease_id)
                 result = audit_lease_turn(
-                    store.get(args.lease_id),
+                    lease,
                     pre_refs_digest=pre.get("refs_digest"),
                     pre_remotes=pre.get("remotes"),
                     pre_config=pre.get("config"),
@@ -2041,7 +2116,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
                     exact_secret_values=exact_secret_values,
                 )
                 if not result.ok:
-                    store.reject(args.lease_id, "; ".join(result.reasons))
+                    store.reject(args.lease_id, "; ".join(result.reasons), expected_revision=lease.revision)
                 else:
                     # Persist immutable evidence + atomic audited_pass transition.
                     evidence = build_audit_evidence(
@@ -2049,9 +2124,9 @@ def cmd_worker(args: argparse.Namespace) -> int:
                         pre_snapshots=pre,
                         exact_secret_values=exact_secret_values,
                     )
-                    store.mark_audited_pass(args.lease_id, evidence=evidence)
+                    store.mark_audited_pass(args.lease_id, evidence=evidence, expected_revision=lease.revision)
             except BaseException as exc:
-                _reject_live_worker_lease(store, lease.lease_id, exc)
+                _reject_live_worker_lease(store, lease, exc)
                 raise
             payload = {
                 "ok": result.ok,
@@ -2065,6 +2140,7 @@ def cmd_worker(args: argparse.Namespace) -> int:
                     exact_secret_values=exact_secret_values,
                 )
             print(f"worker audit: {'OK' if result.ok else 'FAILED'}")
+            print(f"Process check: {result.process_check}")
             if result.reasons:
                 # Never send free-form worker/Git material to a terminal logging
                 # sink. The JSON mode above applies the exact-value redactor and
@@ -2172,16 +2248,18 @@ def cmd_worker(args: argparse.Namespace) -> int:
                 for c in chain
                 if isinstance(c, dict)
             ]
-            # Do not mark EXPORTED until patch export and optional apply-check succeed.
-            patches = export_binary_patches(
+            export_binary_patches(
                 lease,
                 output_dir=out,
                 chain=commit_objs,
                 audit_evidence=evidence,
+                lease_store=store,
             )
             # Re-open and verify the complete directory immediately before any
             # host apply-check. Producer-side hashes are not authority until a
             # separate consumer rejects tampering, extras, and reorderings.
+            if lease.state == LeaseState.AUDITED_PASS:
+                lease = store.mark_exported(args.lease_id, str(out))
             patches = verify_patch_manifest(lease, output_dir=out)
             apply_result = None
             if args.host_apply_check:
@@ -2197,14 +2275,13 @@ def cmd_worker(args: argparse.Namespace) -> int:
                 if not apply_result.get("ok"):
                     raise ValidationIssue(
                         "export_apply_check_failed",
-                        "Host apply-check failed; refusing EXPORTED state: "
+                        "Host apply-check failed; refusing APPLY_CHECKED state: "
                         + str(apply_result.get("error") or apply_result.get("reasons") or apply_result),
                     )
-            store.mark_exported(args.lease_id, str(out))
-            if apply_result is not None and apply_result.get("ok"):
-                lease2 = store.get(args.lease_id)
-                if lease2.state.value == "exported":
+                if lease.state == LeaseState.EXPORTED:
                     store.mark_apply_checked(args.lease_id, evidence=apply_result)
+                elif store._canonical_evidence_digest(apply_result) != lease.apply_check_evidence_digest:
+                    raise ValidationIssue("apply_check_evidence_mismatch", "Host proof changed on retry")
             payload = {
                 "ok": True,
                 "patches": [str(p) for p in patches],
@@ -2361,7 +2438,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 executable=getattr(args, "executable", None),
                 create=not bool(getattr(args, "resume", False)),
                 check=bool(getattr(args, "check", False)),
-                max_turns=int(getattr(args, "max_turns", 80) or 80),
+                max_turns=int(getattr(args, "max_turns", DEFAULT_MAX_TURNS) or DEFAULT_MAX_TURNS),
                 fixture_script=getattr(args, "fixture_script", None),
                 credential_grant_names=list(getattr(args, "grant_env", None) or []) or None,
                 goal_behavioral_evidence=getattr(
@@ -2409,7 +2486,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 force_full=bool(getattr(args, "full", False)),
             )
             if args.json:
-                return _emit_json(payload, exit_code=0)
+                return _emit_json(payload, exit_code=0 if payload.get("ok") else 1)
             print(
                 f"full-run monitor: state={payload.get('state')} "
                 f"batch={payload.get('batch')} head={payload.get('head')} "
@@ -2420,7 +2497,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 review_context.get("review_prompt_block"), str
             ):
                 print(review_context["review_prompt_block"])
-            return 0
+            return 0 if payload.get("ok") else 1
 
         if action == "full-run-await":
             follow = True
@@ -2458,7 +2535,7 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 stream_writer=stream_writer,
             )
             if args.json:
-                return _emit_json(payload, exit_code=0)
+                return _emit_json(payload, exit_code=0 if payload.get("ok") else 1)
             print(
                 f"full-run await: state={payload.get('state')} "
                 f"next={payload.get('next_action')} "
@@ -2470,12 +2547,17 @@ def cmd_implement(args: argparse.Namespace) -> int:
                 review_context.get("review_prompt_block"), str
             ):
                 print(review_context["review_prompt_block"])
-            return 0
+            return 0 if payload.get("ok") else 1
 
         if action == "full-run-reconcile":
+            try:
+                proof = json.loads(Path(args.acceptance_proof).read_text(encoding="utf-8")) if args.acceptance_proof else {}
+            except (OSError, ValueError) as exc:
+                raise ValidationIssue("acceptance_proof_invalid", "Cannot read acceptance proof JSON") from exc
             payload = reconstruct_missing_report(
                 repo_root,
                 session_id=args.session_id,
+                available_facts={"acceptance": proof},
                 host_tests_pass=bool(getattr(args, "host_tests_pass", False)),
             )
             if args.json:
@@ -2975,7 +3057,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     redrive_sub = redrive.add_subparsers(dest="redrive_action", required=True)
     for _redrive_name, _redrive_help in (
-        ("record-failure", "Record the current worktree fingerprint for a substantive failure"),
+        ("record-failure", "Seed an earlier failure for comparison with the next attempt"),
         ("evaluate", "Classify the next re-drive candidate against the recorded failure"),
         ("status", "Read-only guard state for one batch"),
     ):
@@ -2987,11 +3069,15 @@ def build_parser() -> argparse.ArgumentParser:
         _redrive_item.add_argument(
             "--failure-class",
             default="substantive",
-            help="Failure class label (transient failures never reach this guard)",
+            help="Failure class label. provider_quota and provider_transport preserve the retry budget",
         )
         _redrive_item.add_argument("--json", action="store_true")
         if _redrive_name == "evaluate":
             _redrive_item.add_argument(
+                "--attempt-id", help="Stable attempt identity for retrying a lost evaluation response"
+            )
+            _redrive_item.add_argument(
+                # Escalate repeated substantive failures before another paid retry burns the same work.
                 "--budget", type=int, default=3, help="Re-drive budget (default 3)"
             )
         _redrive_item.set_defaults(func=cmd_redrive)
@@ -3015,6 +3101,9 @@ def build_parser() -> argparse.ArgumentParser:
         _learn_item.add_argument("--file", required=True, help="Path to the learnings file")
         _learn_item.add_argument("--run-id", default=None, help="Run id recorded in history")
         _learn_item.add_argument("--json", action="store_true")
+        if _learn_name in ("apply", "rollback"):
+            _learn_item.add_argument("--history-max-records", type=int, default=HISTORY_MAX_RECORDS)
+            _learn_item.add_argument("--history-max-bytes", type=int, default=HISTORY_MAX_BYTES)
         if _learn_name == "apply":
             _learn_item.add_argument(
                 "--edits-file", required=True, help="JSON file: {\"edits\": [...]}"
@@ -3090,7 +3179,7 @@ def build_parser() -> argparse.ArgumentParser:
     continuity_install.add_argument(
         "--auto-resume",
         action="store_true",
-        help="Opt in to actual relaunch; default is detect-and-report (--check)",
+        help="Opt in to actual relaunch; default is read-only inspection",
     )
     continuity_install.add_argument("--json", action="store_true")
     continuity_install.set_defaults(func=cmd_continuity)
@@ -3099,6 +3188,7 @@ def build_parser() -> argparse.ArgumentParser:
         ("remove", "Delete config and templates (log kept); idempotent"),
     ):
         _cont_item = continuity_sub.add_parser(_cont_name, help=_cont_help)
+        _cont_item.add_argument("--session-id")
         _cont_item.add_argument("--repo-root", default=None)
         _cont_item.add_argument("--json", action="store_true")
         _cont_item.set_defaults(func=cmd_continuity)
@@ -3179,7 +3269,7 @@ def build_parser() -> argparse.ArgumentParser:
     native_worker.add_argument(
         "native_worker_action",
         nargs="?",
-        choices=("spec", "launch", "follow", "status", "prewalk-capabilities", "_supervise"),
+        choices=("spec", "launch", "follow", "status", "stop", "prewalk-capabilities", "_supervise"),
         default="spec",
     )
     native_worker.add_argument("--host", choices=("codex", "claude", "fixture", "grok", "omp"))
@@ -3211,6 +3301,9 @@ def build_parser() -> argparse.ArgumentParser:
     native_worker.add_argument("--fixture-script", help="Explicit no-model subprocess fixture (tests only)")
     native_worker.add_argument("--execution-fixture-script", help="Second no-model subprocess fixture for prewalk lifecycle tests")
     native_worker.add_argument("--host-view-visible", action="store_true", help="Record a capability-proven user-visible native host agent view")
+    native_worker.add_argument("--timeout", type=float, help="Bound follow or stop in seconds")
+    native_worker.add_argument("--stale-after", type=float, help="Report inactivity after this many seconds")
+    native_worker.add_argument("--source-run-id", help="Verify the failed source attempt for this exact session")
     native_worker.add_argument("--no-wait", action="store_true", help="For follow: print currently available lines and return")
     native_worker.add_argument("--json", action="store_true")
     native_worker.set_defaults(func=cmd_native_worker)
@@ -3546,6 +3639,16 @@ def build_parser() -> argparse.ArgumentParser:
     )
     w_prepare.set_defaults(func=cmd_worker)
 
+    w_abandon = worker_sub.add_parser(
+        "abandon-prepared", help="Retire a host reservation after verifying the prepare process exited"
+    )
+    _add_common_flags(w_abandon)
+    w_abandon.add_argument("--lease-id", required=True)
+    w_abandon.add_argument("--session-id", required=True)
+    w_abandon.add_argument("--expected-revision", required=True, type=int)
+    w_abandon.add_argument("--reason", required=True)
+    w_abandon.set_defaults(func=cmd_worker)
+
     w_audit = worker_sub.add_parser("audit", help="Post-turn audit of worker checkout")
     _add_common_flags(w_audit)
     w_audit.add_argument("--lease-id", required=True)
@@ -3674,7 +3777,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     i_fr_prepare.add_argument("--worktree", default=None)
     i_fr_prepare.add_argument("--check", action="store_true")
-    i_fr_prepare.add_argument("--max-turns", type=int, default=80)
+    i_fr_prepare.add_argument("--max-turns", type=int, default=DEFAULT_MAX_TURNS)
     i_fr_prepare.add_argument(
         "--resume",
         action="store_true",
@@ -3828,6 +3931,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_common_flags(i_fr_reconcile)
     i_fr_reconcile.add_argument("--session-id", required=True)
+    i_fr_reconcile.add_argument("--acceptance-proof", help="JSON map from each criterion ID to host evidence")
     i_fr_reconcile.add_argument(
         "--host-tests-pass",
         action="store_true",

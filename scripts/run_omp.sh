@@ -45,14 +45,15 @@ fi
 WRITE_MODE="${ELVES_OMP_WRITE:-0}"
 MODEL="${ELVES_OMP_MODEL:-}"
 PROFILE="elves-omp-shortcut-$$"
+# Bound the interactive wait so a silent local worker cannot keep its snapshot indefinitely.
 MAX_WAIT="${ELVES_OMP_MAX_WAIT_SECONDS:-600}"
 
 exec python3 - "$PROMPT_CONTENT" "$REPO_ROOT" "$WRITE_MODE" "$MODEL" "$PROFILE" "$MAX_WAIT" "$SCRIPT_DIR" <<'PY'
 import os
 import shutil
-import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 prompt, repo_root_s, write_mode, model, profile, max_wait_s, script_dir = sys.argv[1:8]
@@ -81,7 +82,14 @@ from cobbler_runtime.review_routes import (
     classify_review_route_failure,
     route_unavailable_directive,
 )
+from cobbler_runtime.subprocess_output import (
+    DIAGNOSTIC_TAIL_BYTES, OutputLimitExceeded, ShortcutCancelled, run_bounded, shortcut_signals, shortcut_write,
+)
 from cobbler_runtime.schema import ValidationIssue
+
+
+def diagnostic(message):
+    shortcut_write("stderr", (message + "\n").encode("utf-8", "replace"))
 
 
 def _route_unavailable(status: int, text: str = "") -> None:
@@ -89,7 +97,7 @@ def _route_unavailable(status: int, text: str = "") -> None:
     if status == 0:
         return
     reason = classify_review_route_failure(exit_code=status, text=text) or "provider"
-    print(route_unavailable_directive("omp", reason), file=sys.stderr)
+    diagnostic(route_unavailable_directive("omp", reason))
 
 
 def _route_exit(message: str, reason: str, status: int = 2) -> None:
@@ -166,7 +174,7 @@ def resolve_credential(model_id: str) -> tuple[str, str]:
 credential_name, credential_value = resolve_credential(model)
 
 try:
-    with isolated_lane(
+    with shortcut_signals() as check_cancel, isolated_lane(
         IsolationSpec(
             repo_root=repo_root,
             lane_id=f"omp-shortcut-{os.getpid()}",
@@ -177,7 +185,7 @@ try:
         )
     ) as lane:
         for line in context_bundle_report(lane, label="omp"):
-            print(line, file=sys.stderr)
+            diagnostic(line)
         home = lane.home
         # Empty tools dir so omp does not scan host Claude binary trees.
         claude_tools = home / ".claude" / "tools"
@@ -211,25 +219,23 @@ try:
         )
         command = wrap_argv_with_sandbox(argv, lane, mount_proc=False)
 
-        def _alarm(signum, frame):
-            raise TimeoutError(f"omp shortcut exceeded {max_wait}s wall")
+        deadline = time.monotonic() + max_wait
 
-        if hasattr(signal, "SIGALRM"):
-            signal.signal(signal.SIGALRM, _alarm)
-            signal.alarm(max_wait)
-        try:
-            proc = subprocess.run(
-                command,
-                cwd=str(lane.snapshot),
-                env=lane.env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        finally:
-            if hasattr(signal, "SIGALRM"):
-                signal.alarm(0)
+        def forward(name, text):
+            try:
+                shortcut_write(name, text.encode("utf-8"), deadline=deadline, check_cancel=check_cancel)
+            except (ShortcutCancelled, subprocess.TimeoutExpired) as exc:
+                # A blocked output pipe can interrupt delivery before the
+                # captured provider diagnostics reach the user.
+                # Capture already has a byte budget. Redact the whole value
+                # before clipping or a partial credential can survive.
+                exc.stderr = (proc.stderr or "").encode("utf-8")
+                raise
+
+        proc = run_bounded(
+            command, cwd=str(lane.snapshot), env=lane.env, darwin_profile=lane.sandbox_profile_path, text=True,
+            timeout=max_wait, check_cancel=check_cancel,
+        )
 
         # Validate JSONL when present; exit zero alone is insufficient.
         stdout = proc.stdout or ""
@@ -239,21 +245,33 @@ try:
 
                 decode_omp_jsonl(stdout)
             except Exception as exc:  # noqa: BLE001 — surface decoder as nonzero exit
-                sys.stderr.write(f"omp shortcut transport invalid: {exc}\n")
+                diagnostic(f"omp shortcut transport invalid: {exc}")
                 if stdout:
-                    sys.stdout.write(stdout)
+                    forward("stdout", stdout)
                 _route_unavailable(2, f"transport invalid: {exc}")
                 raise SystemExit(2) from exc
         if stdout:
-            sys.stdout.write(stdout)
+            forward("stdout", stdout)
         if proc.stderr:
-            sys.stderr.write(proc.stderr)
+            forward("stderr", proc.stderr)
         _route_unavailable(proc.returncode, proc.stderr or "")
         raise SystemExit(proc.returncode)
 except ValidationIssue as exc:
     _route_unavailable(2, f"{exc.code}: {exc.message}")
     raise SystemExit(f"Error: omp shortcut isolation failed: {exc}") from exc
-except TimeoutError as exc:
-    _route_unavailable(124, str(exc))
-    raise SystemExit(str(exc)) from exc
+except (ShortcutCancelled, subprocess.TimeoutExpired, OutputLimitExceeded) as exc:
+    from cobbler_runtime.context import redact_text
+
+    if isinstance(exc, subprocess.TimeoutExpired):
+        code, reason = 124, f"omp shortcut timed out after {max_wait}s"
+    else:
+        code, reason = getattr(exc, "code", 125), str(exc)
+    diagnostic(reason)
+    # Partial JSONL must never reach stdout as an accepted result.
+    for data in (exc.output, exc.stderr):
+        if data:
+            tail = redact_text(data.decode("utf-8", "replace"), exact_values={credential_value})
+            diagnostic(tail.text[-DIAGNOSTIC_TAIL_BYTES:])
+    _route_unavailable(code, reason)
+    raise SystemExit(code)
 PY

@@ -171,21 +171,28 @@ For API-key auth, replace `--grant-grok-auth` with `--grant-env XAI_API_KEY`. Th
 shows sanitized progress, bounded usage, terminal state, and typed errors; unknown event types are
 reported safely. Shared OAuth never exposes raw transcript text.
 
-After an interrupted run, recover the same exact identity. `full-run-prepare` revalidates the
-registered session, packet, branch, and worktree before the resumed process starts:
+After an interruption, stop the exact session and resume its stored attempt.
+Launch verifies the registered worktree, packet, original start and current
+pushed descendant. Prepare refuses to replace a stopped attempt.
 
 ```bash
-python3 scripts/cobbler_agents.py implement full-run-prepare --json \
-  --session-id <uuid> --branch <feature-branch> --start-head <start-head> \
-  --worktree <path> --packet <packet.json> --session .elves-session.json \
-  --adapter grok-build --model auto --resume
+python3 scripts/cobbler_agents.py implement full-run-stop --json --session-id <uuid>
 
 python3 scripts/cobbler_agents.py implement full-run-launch --json \
-  --session-id <uuid> --resume --grant-grok-auth --grant-github-push
+  --session-id <uuid> --resume
 
 python3 scripts/cobbler_agents.py implement full-run-await --json \
   --session-id <uuid>
 ```
+
+When a supervisor disappears, use full-run-stop to record an interruption.
+The host checks the supervisor, process group and marked descendants. A live
+or uncertain domain blocks recovery. Stop preserves any terminal outcome.
+Use full-run-launch --resume with the same session and driver key. A refusal
+before provider handoff can retry the prepared successor. Interrupted archive
+moves resume only when their recorded digests match. A changed checkpoint
+or material change needs new review. An unchanged accepted checkpoint carries
+to the next attempt with its original evidence.
 
 If the process exits cleanly after committing and pushing but omits a valid final report, do not
 resume it. Run the affected host tests, then reconstruct only the independently provable report
@@ -193,8 +200,15 @@ fields:
 
 ```bash
 python3 scripts/cobbler_agents.py implement full-run-reconcile --json \
-  --session-id <uuid> --host-tests-pass
+  --session-id <uuid> --host-tests-pass --acceptance-proof <proof.json>
 ```
+
+Supply a JSON object that maps each staged criterion ID to independent host evidence.
+A test result alone cannot prove the rows. Resolve contested rows or missing provider
+identity first. The host preserves a valid running report in a private file named
+report.worker-ATTEMPT-DIGEST.json before replacement. Invalid and terminal reports
+require driver review. After clean exit each reader ignores an incomplete final event
+line and uses the complete records. Reconstruction marks this evidence partial.
 
 A successful host reconstruction also returns the same `review_context`; attach its prompt block
 before Final Readiness just as on the ordinary terminal monitor/await path. Invalid optional
@@ -229,3 +243,21 @@ Goal-enhanced recovery uses `/goal resume`; it never resends `/goal <packet>`. U
 only for bounded diagnosis and `full-run-stop` only for explicit cancellation or recovery of a
 live/wedged process. The host still owns cumulative review, acceptance proof, protected refs, PR
 actions, and any user-authorized merge.
+
+## The worker reports progress during long calls.
+
+Emit a heartbeat in events.jsonl before the stale window expires when a tool or
+provider call is still making progress. Use the configured --stale-after value.
+The default is 300 seconds. Report observable progress in the summary. Host
+discovery and repeated polls do not refresh liveness. A stale run retains its
+pending checkpoint. Await parks again until the next material change or timeout.
+A validated nonzero exit can include `provider_quota` or `provider_transport`
+in the blocker. The monitor reads typed errors from the private transcript
+tail and saves only the category for that attempt. It ignores ordinary output.
+A signal on a stale, live run does not prove exit. The driver must verify
+settlement and the exact session before recovery. A class grants no restart.
+
+Monitor and await return a nonzero exit for a driver wake. Inspect next_action.
+Healthy progress and final_readiness have different meanings. A follow safety
+failure persists across restart. Review uses only confidence records for this
+session and its proved commits. Missing confidence stays unknown.

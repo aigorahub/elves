@@ -72,6 +72,11 @@ class WorktreeGcTests(unittest.TestCase):
         self.run_git(cwd, "add", filename)
         self.run_git(cwd, "commit", "-m", message)
 
+    def release(self, path: Path) -> None:
+        tip = self.run_git(path, "rev-parse", "HEAD").stdout.strip()
+        result = self.run_helper(path, "--release", tip)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def make_merged_worktree(self, repo: Path, name: str, branch: str) -> Path:
         """Clean worktree whose branch is pushed and fully merged into origin/main."""
         worktree = self.add_worktree(repo, name, branch)
@@ -80,6 +85,7 @@ class WorktreeGcTests(unittest.TestCase):
         self.run_git(repo, "push", "origin", f"{branch}:main")
         self.run_git(repo, "fetch", "origin")
         self.run_git(repo, "merge", "--ff-only", "origin/main")
+        self.release(worktree)
         return worktree
 
     def run_helper(
@@ -153,6 +159,174 @@ class WorktreeGcTests(unittest.TestCase):
     # ------------------------------------------------------------------
     # B2-A1: refusal predicate, clause by clause
     # ------------------------------------------------------------------
+
+    def test_ignored_recovery_copy_and_new_peer_at_base_survive_apply(self):
+        repo = self.create_repo()
+        owned = self.make_merged_worktree(repo, "repo-owned", "codex/owned")
+        peer = self.add_worktree(repo, "repo-peer", "codex/peer")
+        self.assertEqual(self.run_git(peer, "rev-parse", "HEAD").stdout,
+                         self.run_git(owned, "rev-parse", "HEAD").stdout)
+        with (repo / ".git/info/exclude").open("a") as exclude:
+            exclude.write("\n.elves-session.json\n")
+        evidence = owned / ".elves-session.json"
+        evidence.write_bytes(b"unique recovery copy")
+        preview = self.run_helper(repo)
+        result = self.run_helper(repo, "--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with self.subTest(reason="ignored"):
+            self.assertTrue(evidence.exists(), result.stdout)
+            self.assertEqual(evidence.read_bytes(), b"unique recovery copy")
+            self.assertIn("ignored", preview.stdout)
+        with self.subTest(reason="peer"):
+            self.assertTrue(peer.exists(), result.stdout)
+            self.assertIn("ownership", preview.stdout)
+
+    def test_local_merge_and_missing_upstream_are_not_remote_proof(self):
+        repo = self.create_repo()
+        path = self.add_worktree(repo, "repo-private", "codex/private")
+        self.commit_in(path, "never-pushed.txt", "local change")
+        self.run_git(repo, "merge", "--ff-only", "codex/private")
+        self.release(path)
+        preview = self.run_helper(repo, "--base", "main")
+        result = self.run_helper(repo, "--base", "main", "--apply", "--path", str(path))
+        self.assertTrue(path.exists(), result.stdout)
+        self.assertIn("remote", preview.stdout)
+        self.assertEqual(self.run_git(path, "rev-parse", "HEAD").stdout,
+                         self.run_git(repo, "rev-parse", "main").stdout)
+
+    def test_apply_rechecks_evidence_and_exact_tip_after_selection(self):
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(HELPER_SCRIPT.parent), *sys.path]):
+            import worktree_gc as gc
+
+        repo = self.create_repo()
+        first = self.make_merged_worktree(repo, "repo-first", "codex/first")
+        second = self.make_merged_worktree(repo, "repo-second", "codex/second")
+        with patch.dict(os.environ, self.env(), clear=True):
+            selected = [tree for tree in gc.parse_worktrees(repo) if tree.path in (first, second)]
+            with (repo / ".git/info/exclude").open("a") as exclude:
+                exclude.write("\nrecovery.bin\n")
+            (first / "recovery.bin").write_bytes(b"keep")
+            self.commit_in(second, "new.txt", "new work after selection")
+            self.run_git(second, "push", "origin", "codex/second", "codex/second:main")
+            self.run_git(repo, "merge", "--ff-only", "origin/main")
+            gc.apply_removals(repo, "origin/main", selected)
+        self.assertTrue(first.is_dir())
+        self.assertTrue(second.is_dir())
+
+    def test_release_preserves_trailing_space_in_checkout_name(self):
+        repo = self.create_repo()
+        peer = self.add_worktree(repo, "peer", "codex/peer")
+        target = self.add_worktree(repo, "peer ", "codex/space")
+        self.release(target)
+        result = self.run_helper(repo, "--apply")
+        self.assertTrue(peer.is_dir(), result.stdout)
+        self.assertFalse(target.exists(), result.stdout)
+
+    def test_hidden_index_modifications_survive_release_and_apply(self):
+        repo = self.create_repo()
+        trees = [self.make_merged_worktree(repo, name, "codex/" + name)
+                 for name in ("assume-unchanged", "skip-worktree")]
+        for tree in trees:
+            self.run_git(tree, "update-index", "--" + tree.name, "README.md")
+            (tree / "README.md").write_bytes(b"only copy")
+            self.assertFalse(self.run_git(tree, "status", "--porcelain").stdout)
+            with self.subTest(release=tree.name):
+                head = self.run_git(tree, "rev-parse", "HEAD").stdout.strip()
+                self.assertNotEqual(self.run_helper(tree, "--release", head).returncode, 0)
+        result = self.run_helper(repo, "--apply")
+        for tree in trees:
+            with self.subTest(apply=tree.name):
+                self.assertTrue(tree.exists(), result.stdout)
+                self.assertEqual((tree / "README.md").read_bytes(), b"only copy")
+
+    def test_skip_worktree_with_carriage_return_keeps_its_hidden_edit(self):
+        repo = self.create_repo()
+        name = "notes\rfile.txt"
+        self.commit_in(repo, name, "base")
+        tree = self.make_merged_worktree(repo, "peer", "codex/hidden")
+        self.run_git(tree, "update-index", "--skip-worktree", "--", name)
+        (tree / name).write_text("private")
+        result = self.run_helper(repo, "--apply")
+        self.assertTrue((tree / name).exists(), result.stdout)
+        self.assertEqual((tree / name).read_text(), "private")
+
+    def test_offline_peer_keeps_unpublished_detached_tip_index_and_log(self):
+        repo = self.create_repo()
+        candidate = self.make_merged_worktree(repo, "repo-owned", "codex/owned")
+        peer = self.add_worktree(repo, "peer", "codex/peer")
+        self.run_git(peer, "switch", "--detach")
+        self.commit_in(peer, "private", "unpublished")
+        (peer / "staged").write_text("uncommitted")
+        self.run_git(peer, "add", "staged")
+        admin = Path(self.run_git(peer, "rev-parse", "--absolute-git-dir").stdout.strip())
+        records = [admin / name for name in ("HEAD", "index", "logs/HEAD")]
+        before = [record.read_bytes() for record in records]
+        peer.rename(self.root / "offline")
+        result = self.run_helper(repo, "--apply")
+        self.assertFalse(candidate.exists(), result.stdout)
+        self.assertTrue(admin.exists(), result.stdout)
+        self.assertEqual([record.read_bytes() for record in records], before)
+
+    def test_local_graft_cannot_publish_a_private_branch(self):
+        repo = self.create_repo()
+        tree = self.add_worktree(repo, "repo-private", "codex/private")
+        self.commit_in(tree, "unpublished", "private work")
+        self.commit_in(repo, "unrelated", "public work")
+        self.run_git(repo, "push", "origin", "main")
+        self.release(tree)
+        head = self.run_git(repo, "rev-parse", "main").stdout.strip()
+        private = self.run_git(tree, "rev-parse", "HEAD").stdout.strip()
+        (repo / ".git/info/grafts").write_text(f"{head} {private}\n")
+        self.run_git(repo, "merge-base", "--is-ancestor", private, head)
+        result = self.run_helper(repo, "--apply")
+        self.assertTrue(tree.exists(), result.stdout)
+        self.assertEqual(self.run_git(repo, "rev-parse", "codex/private").stdout.strip(), private)
+
+    def test_branch_switch_during_final_status_keeps_checkout(self):
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(HELPER_SCRIPT.parent), *sys.path]):
+            import worktree_gc as gc
+        repo = self.create_repo()
+        tree = self.make_merged_worktree(repo, "repo-original", "codex/original")
+        run = subprocess.run
+
+        def switch_after_status(command, **kwargs):
+            result = run(command, **kwargs)
+            if "status" in command and kwargs.get("cwd") == tree:
+                run(["git", "switch", "-q", "-c", "codex/peer"], cwd=tree, check=True)
+            return result
+
+        with patch.dict(os.environ, self.env(), clear=True):
+            selected = [item for item in gc.parse_worktrees(repo) if item.path == tree]
+            with patch.object(subprocess, "run", switch_after_status):
+                gc.apply_removals(repo, "origin/main", selected)
+        self.assertTrue(tree.is_dir())
+        self.assertEqual(self.run_git(tree, "branch", "--show-current").stdout.strip(), "codex/peer")
+
+    def test_branch_switch_after_symbolic_ref_keeps_the_new_peer(self):
+        from unittest.mock import patch
+        with patch.object(sys, "path", [str(HELPER_SCRIPT.parent), *sys.path]):
+            import worktree_gc as gc
+        repo = self.create_repo()
+        tree = self.make_merged_worktree(repo, "peer", "codex/original")
+        run = subprocess.run
+        changed = False
+
+        def switch(command, **kwargs):
+            nonlocal changed
+            result = run(command, **kwargs)
+            if not changed and "symbolic-ref" in command and kwargs.get("cwd") == tree:
+                run(["git", "switch", "-q", "-c", "codex/peer"], cwd=tree, check=True)
+                changed = True
+            return result
+
+        with patch.dict(os.environ, self.env(), clear=True):
+            selected = [item for item in gc.parse_worktrees(repo) if item.path == tree]
+            with patch.object(subprocess, "run", switch):
+                gc.apply_removals(repo, "origin/main", selected)
+        self.assertTrue(tree.is_dir())
+        self.assertEqual(self.run_git(tree, "branch", "--show-current").stdout.strip(), "codex/peer")
 
     def test_refuses_dirty_tracked_worktree(self) -> None:
         repo = self.create_repo()
@@ -400,6 +574,7 @@ class WorktreeGcTests(unittest.TestCase):
         dirty = self.make_merged_worktree(repo, "repo-only-dirty", "codex/only-dirty")
         (dirty / "scratch.txt").write_text("untracked\n")
         prunable = self.add_worktree(repo, "repo-stale", "codex/stale")
+        self.release(prunable)
         shutil.rmtree(prunable)
 
         result = self.run_helper(repo, "--apply")
@@ -412,6 +587,7 @@ class WorktreeGcTests(unittest.TestCase):
         repo = self.create_repo()
         candidate = self.make_merged_worktree(repo, "repo-good", "codex/good")
         prunable = self.add_worktree(repo, "repo-stale", "codex/stale")
+        self.release(prunable)
         shutil.rmtree(prunable)
 
         result = self.run_helper(repo, "--apply")
@@ -435,6 +611,7 @@ class WorktreeGcTests(unittest.TestCase):
         self.run_git(repo, "fetch", "origin")
         self.run_git(repo, "push", "origin", "--delete", "codex/gone")
         self.run_git(repo, "fetch", "--prune", "origin")
+        self.release(worktree)
         # Local main is intentionally left behind origin/main so `git branch -d`
         # (which falls back to HEAD containment when the upstream is gone) refuses.
 
@@ -464,6 +641,7 @@ class WorktreeGcTests(unittest.TestCase):
         self.run_git(repo, "push", "origin", "codex/develop-work:develop")
         self.run_git(repo, "fetch", "origin")
 
+        self.release(worktree)
         default_result = self.run_helper(repo)
         develop_result = self.run_helper(repo, "--base", "origin/develop")
 
@@ -478,6 +656,14 @@ class WorktreeGcTests(unittest.TestCase):
             any(str(worktree) in line for line in develop_sections["candidates"]),
             develop_result.stdout,
         )
+
+        self.run_git(self.root / "remote.git", "symbolic-ref", "HEAD", "refs/heads/develop")
+        self.run_git(repo, "remote", "set-head", "origin", "-a")
+        for args, eligible in (((), True), (("--base", "origin/main"), False)):
+            result = self.run_helper(repo, *args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            candidates = self.report_sections(result.stdout)["candidates"]
+            self.assertEqual(any(str(worktree) in line for line in candidates), eligible, result.stdout)
 
 
 if __name__ == "__main__":

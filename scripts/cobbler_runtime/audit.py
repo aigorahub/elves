@@ -21,7 +21,7 @@ import shutil
 import stat
 import subprocess
 import sys
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -1085,6 +1085,12 @@ class VerifiedPatchBundle:
         return [self.output_dir / name for name, _data in self.patches]
 
 
+def observed_commands_digest(commands: Sequence[str]) -> str:
+    # Bind the exact sequence without persisting command lines or credentials.
+    data = json.dumps(list(commands), separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(data).hexdigest()
+
+
 @dataclass
 class AuditResult:
     ok: bool
@@ -1105,10 +1111,12 @@ class AuditResult:
     symlink_escapes: list[str] = field(default_factory=list)
     out_of_scope_paths: list[str] = field(default_factory=list)
     forbidden_actions_seen: list[str] = field(default_factory=list)
+    process_check: str = "unavailable"
     process_leaks: list[str] = field(default_factory=list)
     patch_paths: list[str] = field(default_factory=list)
     audited_git_surfaces: dict[str, Any] = field(default_factory=dict)
     patch_transport_digests: list[dict[str, str]] = field(default_factory=list)
+    observed_commands_digest: str | None = None
     _proof_digest: str | None = field(default=None, init=False, repr=False, compare=False)
     _proof_token: object | None = field(default=None, init=False, repr=False, compare=False)
 
@@ -1132,6 +1140,8 @@ class AuditResult:
             "symlink_escapes": list(self.symlink_escapes),
             "out_of_scope_paths": list(self.out_of_scope_paths),
             "forbidden_actions_seen": list(self.forbidden_actions_seen),
+            "observed_commands_digest": self.observed_commands_digest,
+            "process_check": self.process_check,
             "process_leaks": list(self.process_leaks),
             "patch_paths": list(self.patch_paths),
             "audited_git_surfaces": dict(self.audited_git_surfaces),
@@ -2908,7 +2918,10 @@ def audit_lease_turn(
     # violations: persisting the raw command would turn the audit log, lease
     # rejection reason, and CLI JSON into an exfiltration channel for URL
     # credentials or other command-line secrets.
-    for command in observed_commands or []:
+    commands = list(observed_commands or [])
+    if commands:
+        result.observed_commands_digest = observed_commands_digest(commands)
+    for command in commands:
         profile = classify_worker_command(command)
         # Extract subcommand roughly
         parts = command.split()
@@ -2926,10 +2939,15 @@ def audit_lease_turn(
             "forbidden actions observed: " + "; ".join(result.forbidden_actions_seen[:10])
         )
 
-    # Process leak: any observed pid/command not in baseline
-    baseline = set(process_baseline or [])
-    observed = list(process_observed or [])
-    leaks = [item for item in observed if item not in baseline]
+    # The host-import CLI does not supervise the worker process domain.
+    # A missing sample cannot establish an empty process set.
+    leaks = []
+    if process_baseline is None or process_observed is None:
+        result.warnings.append("Process check unavailable without both host process samples")
+    else:
+        baseline = set(process_baseline)
+        leaks = [item for item in process_observed if item not in baseline]
+        result.process_check = "leaked" if leaks else "checked"
     result.process_leaks = [
         "process:sha256=" + hashlib.sha256(item.encode("utf-8")).hexdigest()
         for item in leaks
@@ -2962,6 +2980,15 @@ def audit_lease_turn(
     )._seal()
 
 
+def _check_export_path(lease: WriterLease, output_dir: Path) -> None:
+    if lease.exported_patch_dir is None:
+        if lease.state.value in {"exported", "apply_checked"}:
+            raise ValidationIssue("export_path_missing", "The exported patch directory is unknown")
+        return
+    if _normalize_export_directory_path(output_dir) != Path(lease.exported_patch_dir):
+        raise ValidationIssue("export_path_immutable", "Use the original patch export directory")
+
+
 def export_binary_patches(
     lease: WriterLease,
     *,
@@ -2969,12 +2996,14 @@ def export_binary_patches(
     chain: Sequence[CommitInfo] | None = None,
     require_audited_pass: bool = True,
     audit_evidence: dict[str, Any] | None = None,
+    lease_store: LeaseStore | None = None,
 ) -> list[Path]:
     """Export binary-safe per-commit patches via format-patch.
 
     When ``require_audited_pass`` is true (default), the lease must already be in
     ``AUDITED_PASS`` (or later export states). Export never implicitly promotes
-    audit state. The export directory must be exclusive and empty.
+    audit state. A first export requires an exclusive empty directory.
+    Retries verify the original manifest and patch bytes in place.
     """
     if require_audited_pass and lease.state.value not in {
         "audited_pass",
@@ -2986,11 +3015,21 @@ def export_binary_patches(
             f"Export refused from lease state `{lease.state.value}`",
             path=f"leases.{lease.lease_id}.state",
         )
+    if require_audited_pass:
+        lease_store = lease_store or LeaseStore(Path(lease.host_checkout))
+        current = lease_store.get(lease.lease_id)
+        # A library caller can still hold the object that made the reservation.
+        # Accept only that single update, never a different session or grant.
+        if (lease.state.value == "audited_pass" and lease.exported_patch_dir is None
+                and current.exported_patch_dir is not None):
+            lease = replace(lease, exported_patch_dir=current.exported_patch_dir,
+                            updated_at=current.updated_at, revision=lease.revision + 1)
+        if lease != current or Path(lease.host_checkout) != lease_store.repo_root:
+            raise ValidationIssue("export_lease_mismatch", "Export requires the matching host lease")
+    _check_export_path(lease, output_dir)
     persisted_evidence: dict[str, Any] | None = None
     if require_audited_pass:
-        persisted_evidence = LeaseStore(
-            Path(lease.host_checkout)
-        )._read_verified_audit_evidence(lease)
+        persisted_evidence = lease_store._read_verified_audit_evidence(lease)
     if audit_evidence is not None:
         if not audit_evidence.get("ok"):
             raise ValidationIssue(
@@ -3020,6 +3059,9 @@ def export_binary_patches(
                 "export_stale_audit_evidence",
                 "Caller audit evidence does not match persisted lease authority",
             )
+
+    if lease.state.value in {"exported", "apply_checked"}:
+        return verify_patch_manifest(lease, output_dir=output_dir)
 
     worker = Path(lease.worker_checkout)
     if persisted_evidence is not None:
@@ -3095,10 +3137,20 @@ def export_binary_patches(
         # only already-verified bytes cross the held directory-fd boundary.
         assert_audited_git_surfaces(worker, persisted_evidence)
 
-    out, out_fd, out_identity = _prepare_exclusive_export_directory(Path(output_dir))
+    try:
+        out, out_fd, out_identity = _prepare_exclusive_export_directory(Path(output_dir))
+    except ValidationIssue as exc:
+        # A crash after chain.json but before the EXPORTED transition leaves
+        # a complete bundle. Never patch up a partial or altered directory.
+        if exc.code == "export_dir_not_empty" and lease.exported_patch_dir:
+            return verify_patch_manifest(lease, output_dir=output_dir)
+        raise
 
     created_names: list[str] = []
     try:
+        if lease_store is not None and lease.exported_patch_dir is None:
+            lease = lease_store.reserve_export(lease, out)
+
         def write_one(name: str, data: bytes) -> None:
             try:
                 _write_export_file(out_fd, name, data)
@@ -3192,9 +3244,11 @@ def _read_verified_patch_bundle(
     expected_directory_identity: tuple[int, int] | None = None,
 ) -> VerifiedPatchBundle:
     """Verify and retain one immutable ordered export from descriptor reads."""
-    persisted_evidence = LeaseStore(
-        Path(lease.host_checkout)
-    )._read_verified_audit_evidence(lease)
+    _check_export_path(lease, output_dir)
+    store = LeaseStore(Path(lease.host_checkout))
+    # Older reader objects can predate the destination reservation.
+    _check_export_path(store.get(lease.lease_id), output_dir)
+    persisted_evidence = store._read_verified_audit_evidence(lease)
     live_surfaces = assert_audited_git_surfaces(
         Path(lease.worker_checkout),
         persisted_evidence,
@@ -3224,7 +3278,7 @@ def _read_verified_patch_bundle(
             "patch_manifest_fields_mismatch",
             "chain.json fields do not match the canonical manifest schema",
         )
-    supplied_manifest_digest = str(manifest.get("manifest_digest") or "")
+    supplied_manifest_digest = manifest.get("manifest_digest")
     canonical = {k: v for k, v in manifest.items() if k != "manifest_digest"}
     expected_manifest_digest = hashlib.sha256(
         json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -3234,15 +3288,13 @@ def _read_verified_patch_bundle(
             "patch_manifest_digest_mismatch",
             "chain.json digest does not match its canonical payload",
         )
-    if str(manifest.get("lease_id") or "") != lease.lease_id:
+    if manifest.get("lease_id") != lease.lease_id:
         raise ValidationIssue("patch_manifest_lease_mismatch", "Manifest lease id mismatch")
-    if str(manifest.get("base_head") or "") != lease.base_head:
+    if manifest.get("base_head") != lease.base_head:
         raise ValidationIssue("patch_manifest_base_mismatch", "Manifest base head mismatch")
-    if str(manifest.get("worker_tip") or "") != str(lease.worker_tip or ""):
+    if manifest.get("worker_tip") != lease.worker_tip:
         raise ValidationIssue("patch_manifest_tip_mismatch", "Manifest audited tip mismatch")
-    if str(manifest.get("audit_evidence_digest") or "") != str(
-        lease.audit_evidence_digest or ""
-    ):
+    if manifest.get("audit_evidence_digest") != lease.audit_evidence_digest:
         raise ValidationIssue(
             "patch_manifest_audit_digest_mismatch",
             "Manifest is not bound to the lease's immutable audit evidence",
@@ -3292,6 +3344,7 @@ def _read_verified_patch_bundle(
         match = _PATCH_NAME_RE.fullmatch(name)
         if (
             match is None
+            or name != f"{index:04d}-{commit.sha[:12]}.patch"
             or int(match.group("order")) != index
             or Path(name).name != name
         ):
@@ -3301,7 +3354,7 @@ def _read_verified_patch_bundle(
             )
         path = out / name
         digest = hashlib.sha256(data).hexdigest()
-        if str(digests.get(name) or "") != digest:
+        if digests.get(name) != digest:
             raise ValidationIssue(
                 "patch_manifest_patch_digest_mismatch",
                 "Patch bytes do not match chain.json",
@@ -3321,6 +3374,8 @@ def _read_verified_patch_bundle(
                 "Patch header does not match the audited commit order",
                 path=str(path),
             )
+    if manifest_bytes != (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        raise ValidationIssue("patch_manifest_bytes_mismatch", "Expected the original chain.json bytes")
     return VerifiedPatchBundle(
         output_dir=out,
         directory_identity=directory_identity,

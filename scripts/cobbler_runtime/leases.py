@@ -359,6 +359,8 @@ class WriterLease:
     worker_tip: str | None = None
     integrated_tip: str | None = None
     exported_patch_dir: str | None = None
+    preparer_pid: int | None = None
+    preparer_host: str | None = None
     # Negative fixture: workspace sandbox cannot be assumed commit-capable.
     workspace_sandbox_commit_capable: bool = False
 
@@ -399,6 +401,7 @@ class WriterLease:
             "rejection_reason",
             "worker_tip",
             "integrated_tip",
+            "preparer_host",
             "exported_patch_dir",
         )
         for field_name in optional_strings:
@@ -437,6 +440,9 @@ class WriterLease:
             or revision_raw < 0
         ):
             raise TypeError("revision must be a non-negative integer")
+        preparer_pid = data.get("preparer_pid")
+        if preparer_pid is not None and (type(preparer_pid) is not int or preparer_pid <= 0):
+            raise TypeError("preparer_pid must be a positive pid")
         state_raw = data.get("state", LeaseState.PREPARED.value)
         if not isinstance(state_raw, str) or not state_raw:
             raise TypeError("state must be a non-empty string")
@@ -478,6 +484,8 @@ class WriterLease:
             rejection_reason=data.get("rejection_reason"),
             worker_tip=data.get("worker_tip"),
             integrated_tip=data.get("integrated_tip"),
+            preparer_pid=preparer_pid,
+            preparer_host=data.get("preparer_host"),
             exported_patch_dir=data.get("exported_patch_dir"),
             workspace_sandbox_commit_capable=bool(
                 data.get("workspace_sandbox_commit_capable", False)
@@ -941,6 +949,12 @@ class LeaseStore:
             ) from exc
 
     def save(self, lease: WriterLease, *, expected_revision: int | None = None) -> WriterLease:
+        return self._save(lease, expected_revision=expected_revision)
+
+    def _save(
+        self, lease: WriterLease, *, expected_revision: int | None = None,
+        evidence: Mapping[str, Any] | None = None,
+    ) -> WriterLease:
         if not self._create:
             raise ValidationIssue(
                 "lease_store_read_only",
@@ -1002,6 +1016,17 @@ class LeaseStore:
                         path=str(path),
                     )
                 next_revision = 1
+            # Publish proof only after the revision check, under the same lock.
+            # A late result must never overwrite a newer lease's evidence.
+            if evidence is not None:
+                filename = {
+                    LeaseState.AUDITED_PASS: "audit_evidence.json",
+                    LeaseState.APPLY_CHECKED: "apply_check_evidence.json",
+                }[lease.state]
+                atomic_write_json(
+                    self.snapshot_dir(lease.lease_id) / filename, evidence,
+                    repo_root=self.repo_root,
+                )
             lease.revision = next_revision
             lease.updated_at = _utc_now()
             if not lease.created_at:
@@ -1055,6 +1080,11 @@ class LeaseStore:
         )
         host_path = Path(host_checkout).resolve()
         worker_path = Path(worker_checkout).resolve()
+        if host_path != self.repo_root:
+            raise ValidationIssue(
+                "lease_host_mismatch",
+                "Prepare the lease in the host checkout that owns its recovery",
+            )
         if host_path == worker_path:
             raise ValidationIssue(
                 "worker_checkout_not_isolated",
@@ -1329,6 +1359,8 @@ class LeaseStore:
                 allowed_paths=paths,
                 detached_commits_permitted=detached_commits_permitted and workspace_capable,
                 require_detached=require_detached,
+                preparer_pid=os.getpid(),
+                preparer_host=hashlib.sha256(os.fsencode(os.uname().nodename)).hexdigest(),
                 state=LeaseState.PREPARED,
                 pre_status=pre["status_porcelain"],
                 pre_refs_digest=digest,
@@ -1369,15 +1401,45 @@ class LeaseStore:
             )
             return lease
 
+    def abandon_prepared(
+        self, lease_id: str, *, session_id: str, expected_revision: int, reason: str
+    ) -> WriterLease:
+        """The preparing host can retire a reservation before it grants write access."""
+        lease = self.get(lease_id)
+        if (lease.state != LeaseState.PREPARED or lease.revision != expected_revision
+                or lease.session_id != session_id or Path(lease.host_checkout) != self.repo_root
+                or not reason.strip()):
+            raise ValidationIssue("lease_abandon_mismatch", "Expected the exact prepared lease and host decision")
+        if (lease.preparer_pid is None
+                or lease.preparer_host != hashlib.sha256(os.fsencode(os.uname().nodename)).hexdigest()):
+            raise ValidationIssue("lease_preparer_unknown", "Cannot verify the original prepare process on this host")
+        # Only ESRCH proves absence. A recycled PID or a permission error
+        # cannot release a writer or authorize a competing activation.
+        try:
+            os.kill(lease.preparer_pid, 0)
+        except ProcessLookupError:
+            pass
+        except (OSError, OverflowError) as exc:
+            raise ValidationIssue("lease_preparer_unknown", "Cannot verify prepare process exit") from exc
+        else:
+            raise ValidationIssue("lease_preparer_live", "The prepare PID is still in use")
+        preflight_worker_checkout(
+            worker_checkout=Path(lease.worker_checkout), base_head=lease.base_head,
+            require_detached=lease.require_detached, registration_cwd=self.repo_root,
+        )
+        lease.state = transition_lease_state(lease.state, LeaseState.REJECTED)
+        lease.rejection_reason = "Host confirmed prepare PID absent before activation. " + redact_text(reason).text
+        return self.save(lease, expected_revision=expected_revision)
+
     def activate(self, lease_id: str) -> WriterLease:
         lease = self.get(lease_id)
         lease.state = transition_lease_state(lease.state, LeaseState.ACTIVE)
         return self.save(lease)
 
-    def mark_auditing(self, lease_id: str) -> WriterLease:
+    def mark_auditing(self, lease_id: str, *, expected_revision: int | None = None) -> WriterLease:
         lease = self.get(lease_id)
         lease.state = transition_lease_state(lease.state, LeaseState.AUDITING)
-        return self.save(lease)
+        return self.save(lease, expected_revision=expected_revision)
 
     @staticmethod
     def _canonical_evidence_digest(evidence: Mapping[str, Any]) -> str:
@@ -1439,12 +1501,12 @@ class LeaseStore:
                 "audit_evidence_not_ok",
                 "Cannot trust audit evidence when evidence.ok is not exactly true",
             )
-        if str(evidence.get("lease_id") or "") != lease.lease_id:
+        if evidence.get("lease_id") != lease.lease_id:
             raise ValidationIssue(
                 "audit_evidence_lease_mismatch",
                 "Audit evidence lease_id does not match store lease",
             )
-        if str(evidence.get("base_head") or "") != lease.base_head:
+        if evidence.get("base_head") != lease.base_head:
             raise ValidationIssue(
                 "audit_evidence_base_mismatch",
                 "Audit evidence base_head does not match store lease",
@@ -1674,6 +1736,7 @@ class LeaseStore:
         lease_id: str,
         *,
         evidence: Mapping[str, Any] | None = None,
+        expected_revision: int | None = None,
     ) -> WriterLease:
         """Record immutable audit success. Requires proof evidence; never bare promote."""
         if evidence is None or not isinstance(evidence, Mapping):
@@ -1683,6 +1746,8 @@ class LeaseStore:
                 path=f"leases.{lease_id}",
             )
         lease = self.get(lease_id)
+        if lease.state != LeaseState.AUDITING:
+            raise ValidationIssue("lease_not_auditing", "An audit can publish only from its auditing revision")
         verified, evidence_digest = self._validate_audit_evidence(
             lease,
             evidence,
@@ -1691,15 +1756,25 @@ class LeaseStore:
         lease.state = transition_lease_state(lease.state, LeaseState.AUDITED_PASS)
         lease.worker_tip = str(verified["worker_tip"])
         lease.audit_evidence_digest = evidence_digest
-        # Persist evidence under store-owned snapshot path.
-        evidence_dir = self.snapshot_dir(lease_id)
-        ensure_private_dir(evidence_dir, repo_root=self.repo_root)
-        atomic_write_json(
-            evidence_dir / "audit_evidence.json",
-            verified,
-            repo_root=self.repo_root,
-        )
-        return self.save(lease)
+        return self._save(lease, expected_revision=expected_revision, evidence=verified)
+
+    def reserve_export(self, lease: WriterLease, directory: Path) -> WriterLease:
+        """Bind the first destination before publishing any bytes or granting import."""
+        current = self.get(lease.lease_id)
+        if current.state != LeaseState.AUDITED_PASS or current.exported_patch_dir is not None:
+            raise ValidationIssue("export_path_immutable", "A patch directory is already reserved")
+        if lease != current or Path(current.host_checkout) != self.repo_root:
+            raise ValidationIssue("export_lease_mismatch", "Export reservation requires the current host lease")
+        current.exported_patch_dir = str(directory)
+        try:
+            return self.save(current, expected_revision=lease.revision)
+        except OSError as exc:
+            # Replacement may already have committed before cleanup failed.
+            # Do not publish patches or undo a reservation on a lost reply.
+            raise ValidationIssue(
+                "export_reservation_failed",
+                "Cannot confirm export reservation. Check the lease and retry the same path.",
+            ) from exc
 
     def mark_exported(self, lease_id: str, patch_dir: str) -> WriterLease:
         lease = self.get(lease_id)
@@ -1710,32 +1785,13 @@ class LeaseStore:
                 f"Export refused from state `{lease.state.value}`; require audited_pass",
                 path=f"leases.{lease_id}.state",
             )
-        self._read_verified_audit_evidence(lease)
-        candidate = Path(patch_dir).expanduser()
-        # Verify the caller-visible path first so a symlink leaf is rejected,
-        # then persist only the canonical real directory identity.
-        from .audit import verify_patch_manifest  # noqa: PLC0415
+        from .audit import _read_verified_patch_bundle  # noqa: PLC0415
 
-        verify_patch_manifest(lease, output_dir=candidate)
-        try:
-            canonical_patch_dir = candidate.resolve(strict=True)
-        except OSError as exc:
-            raise ValidationIssue(
-                "patch_manifest_dir_missing",
-                "Patch export directory cannot be resolved",
-                path=str(candidate),
-            ) from exc
-        if (
-            lease.state == LeaseState.EXPORTED
-            and lease.exported_patch_dir
-            and Path(lease.exported_patch_dir) != canonical_patch_dir
-        ):
-            raise ValidationIssue(
-                "export_path_immutable",
-                "An exported lease cannot be rebound to a different patch directory",
-            )
+        bundle = _read_verified_patch_bundle(lease, output_dir=Path(patch_dir))
+        if lease.state == LeaseState.EXPORTED:
+            return lease
         lease.state = transition_lease_state(lease.state, LeaseState.EXPORTED)
-        lease.exported_patch_dir = str(canonical_patch_dir)
+        lease.exported_patch_dir = str(bundle.output_dir)
         return self.save(lease)
 
     def mark_apply_checked(
@@ -1849,16 +1905,9 @@ class LeaseStore:
         evidence_digest = hashlib.sha256(
             json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
         ).hexdigest()
-        evidence_dir = self.snapshot_dir(lease_id)
-        ensure_private_dir(evidence_dir, repo_root=self.repo_root)
-        atomic_write_json(
-            evidence_dir / "apply_check_evidence.json",
-            canonical,
-            repo_root=self.repo_root,
-        )
         lease.state = transition_lease_state(lease.state, LeaseState.APPLY_CHECKED)
         lease.apply_check_evidence_digest = evidence_digest
-        return self.save(lease)
+        return self._save(lease, evidence=canonical)
 
     def mark_integrated(self, lease_id: str, *, new_tip: str) -> WriterLease:
         """Verify host integration before recording the terminal integration state."""
@@ -1977,11 +2026,13 @@ class LeaseStore:
         lease.integrated_tip = new_tip
         return self.save(lease)
 
-    def reject(self, lease_id: str, reason: str) -> WriterLease:
+    def reject(self, lease_id: str, reason: str, *, expected_revision: int) -> WriterLease:
         lease = self.get(lease_id)
+        if lease.state not in (LeaseState.PREPARED, LeaseState.AUDITING):
+            raise ValidationIssue("lease_reject_conflict", "Only the pending operation can reject its revision")
         lease.state = transition_lease_state(lease.state, LeaseState.REJECTED)
         lease.rejection_reason = redact_text(str(reason)).text
-        return self.save(lease)
+        return self.save(lease, expected_revision=expected_revision)
 
     def close(self, lease_id: str) -> WriterLease:
         lease = self.get(lease_id)

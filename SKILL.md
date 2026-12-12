@@ -143,10 +143,20 @@ opt-in for the current PR.
    `gh pr merge --merge --match-head-commit <sha>` (never squash). On a release PR, review the diff
    against the PR base (`main`), and after it lands open the same-day back-merge PR from `main` into
    the default branch.
-9. Post-merge teardown: reclaim the run's own recorded worktree (`worktree_path` in
-   `.elves-session.json`) with `./scripts/preflight.sh --gc-worktrees --path <worktree_path>` —
-   report first, add `--apply` to remove. The gc helper is separate from the create helper and
-   removes only clean, fully merged, fully pushed worktrees.
+9. After merge, the owner verifies the recorded `worktree_path` from `.elves-session.json`
+   and confirms all writers have stopped. Creation records active ownership in the Git
+   worktree directory. To release this checkout (including an older one), run
+   `./scripts/preflight.sh --gc-worktrees --release <full-tip>` inside it. This records
+   the owner's decision for that directory, branch and commit. Preserve ignored evidence
+   before release. From the main checkout, run `./scripts/preflight.sh --gc-worktrees --path <worktree_path>`
+   for a read-only report. The default target follows `origin/HEAD`. Use `--base <ref>`
+   for an explicit target. Add `--apply` to remove. The separate gc helper rechecks the
+   release and removes only clean, fully merged, fully pushed worktrees. Ignored files,
+   unresolved ownership or a remote target that cannot confirm the local base prevent
+   removal. The helper checks tracked edits hidden by index flags and ignores local
+   grafts. A missing feature upstream gives no proof of publication. Unscoped cleanup
+   can prune after a removal only if every remaining linked registration is offline
+   with a matching owner release, tip, index and reflog. Keep older offline records.
 
 Active-run land-pr **grants driver authorization** without bypassing or restarting readiness.
 See `references/landing-authority.md`.
@@ -157,6 +167,8 @@ See `references/landing-authority.md`.
 staging -> executing -> reconciling -> reviewing <-> revising -> ready -> terminal
 ```
 
+These are host phases. The command handlers enforce permissions.
+See [host receipts and worker states](references/landing-authority.md).
 Worker state, readiness evidence, and landing authority are **independent**:
 
 - `ready=true` never grants merge permission
@@ -255,7 +267,8 @@ falls back honestly to native. See `references/adaptive-worker-routing.md` and
 lifecycle and host-owned authority; Devin CLI, OpenCode, and other adapters when configured; or
 legacy bounded batches. Host owns packets, protected refs, final gates, PR, and merge. Trusted
 full-run worker owns internal batches and feature-branch progress while the host stays **parked**.
-Untrusted lease writers remain detached with host import only. Oh My Pi as a **main driver** (`omp`
+Untrusted lease writers remain detached with host import only. The host checkout owns the lease store. The host verifies process
+exit and owns [prepared lease recovery, audit and export retries](references/cobbler-setup-recipes.md#recipe-advanced-untrusted-grok-writer-lease). Oh My Pi as a **main driver** (`omp`
 host) is separate from optional **`omp-cli` / `/omp` worker** routes under other hosts; neither is
 required for Claude/Codex/Grok native runs (`references/omp-worker.md`).
 
@@ -342,7 +355,9 @@ required capability, then execute it without an extra confirmation prompt:
   verify exact roster coverage, repair missing or duplicated items with deterministic one-task-per-
   item fan-out, and synthesize only after coverage is complete. `--fanout` skips the native attempt;
   `--resume <manifest>` continues the ignored `.elves/runtime/manus/` record without duplicating
-  successful or live tasks, while archiving and retrying only known-failed steps. Cobbler remains
+  successful or live tasks, while archiving and retrying only known-failed steps.
+  One writer checks each pending task ID and replaces obsolete synthesis after repair. Only verified structured
+  rows count toward roster coverage. Cobbler remains
   the outer orchestrator; Manus is a bounded provider subsystem. New manifests are confined to
   that runtime tree, are exclusively reserved before uploads, and never overwrite an existing
   file. Requests nest empty connector, enabled-skill, and forced-skill lists under `message`; no
@@ -384,6 +399,10 @@ required capability, then execute it without an extra confirmation prompt:
   Exact-session OMP create and resume use one stable worktree-derived profile. Isolated profiles
   do not inherit host OAuth. Auth preflight reads a loopback broker from the environment or
   persistent `auth.broker` settings and stops before any model call when provider auth is missing.
+
+On SIGINT, SIGTERM or timeout the Grok and omp shortcuts stop their process
+groups and observed detached children. They keep the snapshot if cleanup fails. Check the Devin receipt before any retry.
+A cancellation request does not prove a remote stop. See [shortcut recovery](references/provider-shortcuts.md#stop-a-shortcut-at-its-runner).
 
 The slash spellings are Claude Code managed aliases. Codex uses `$elves fugu|manus|grok|devin|omp …`
 or natural language; **never invent top-level Codex slash commands**. These are optional paid
@@ -447,8 +466,12 @@ first orientation milestone every worker maintains a **progress ledger** — an 
 `.elves/runtime/worker-progress-<batch>.md` (files read, decisions made, next exact action),
 refreshed at each milestone and never committed — so a cold re-drive starts oriented. Driver side:
 **silence is not success** — every parked wait carries a fallback watchdog, and no events while a
-gate or worker runs triggers a health check (near-zero CPU time against long wall time is the
-hang signature). After repeated transient deaths in one batch, the driver may split the batch or
+gate or worker runs triggers a driver health check. The driver investigates the
+hang signature of near-zero CPU time against long wall time. Check progress
+and blocked I/O before stopping anything. The monitor detects stale events.
+It does not measure CPU. The worker writes the ledger and the driver reads it
+on recovery. The driver also checks the Stop Gate and `continuation_guard`
+on each resume. See [recovery responsibilities](references/autonomy-guide.md#who-checks-recovery). After repeated transient deaths in one batch, the driver may split the batch or
 take it host-native without that counting against the budget; document the decision.
 For a stopped Codex worker or a clean handoff about to exhaust its quota, the registered
 lead of a Lantern team uses Lantern's saved reset helper when its team file grants resets.
@@ -456,7 +479,10 @@ Follow its wait and fallback order. Resume the same worker only when the helper 
 recovery. If the Lantern setup or grant is absent, report the usage block under the existing
 recovery rule. See [saved Codex usage resets](references/adaptive-worker-routing.md#saved-codex-usage-resets).
 Before consuming the re-drive budget for a **substantive** failure, run the deterministic futile
-re-drive guard (`cobbler_agents.py redrive record-failure|evaluate|status`): a re-drive candidate
+re-drive guard (`cobbler_agents.py redrive record-failure|evaluate|status`).
+Use `evaluate --attempt-id` once per failure. Reuse the ID on a lost reply.
+The first failure sets the baseline. Reserve `record-failure` for a prior
+attempt as described in `references/e2e-chat-to-land.md`. A re-drive candidate
 whose worktree fingerprint is identical to the previous substantive failure of the same batch is
 classified `redrive_futile:workspace_unchanged` — it still consumes one unit of the re-drive
 budget, the identical packet is never relaunched, and the driver escalates (split the batch,
@@ -475,8 +501,10 @@ same-worktree execution-route resume with only `Continue.`. The packet is sent o
 with a copied packet or summary is not prewalk; post-edit cold fallback is forbidden. `off`, `auto`,
 `required`, and `experimental` are deterministic routing requests. `required` automatically runs a
 bounded live qualification canary before task launch when matching cached proof is absent.
-Successful proof is bound to the installed version/build and exact guide/execution routes, then
-reused by `auto`; failure stops with private evidence. `experimental` accepts only the remaining
+Proof binds the installed version/build and the execution model and effort.
+The guide may change because the execution route must retain its instructions.
+`auto` reuses matching proof. The driver records compaction and withdraws
+retention claims. Failed qualification stops with private evidence. `experimental` accepts only the remaining
 qualification uncertainty and never relaxes live trajectory or authority checks. The evidence
 schema can report `pruned`, `turn_scoped`, `retained_safe`, or `unsupported`; the persisted
 cooperative guide instruction activates normally only for proven `retained_safe`. Static help proves
@@ -634,6 +662,9 @@ commands and gates: `references/agent-teams.md`. The `team` and `team-lanes` CLI
 commands work on every supported host. Saved role choices use existing preferences.
 
 Stage exact driver and helper identities. Record all substantive contributors.
+Recover session and execution identities before review. Solo reviewers also
+pass the host writer checks. Use `team resolve-delivery` to
+record evidence of an abandoned outgoing delivery without sending it again.
 The independent landing reviewer must be outside that set. A fresh same family
 reviewer is valid. Use the qualified Agy plan mode harness when selected.
 Review routing and final readiness enforce contributor exclusion and exact commit
@@ -919,7 +950,7 @@ ignores `.elves-session.json`; see `references/schema-and-acceptance.md` for the
 cleanup sequence. Independent review subagent when available. Then remove survival guide / execution
 log / `.elves-session.json` from the PR (keep plan by default; keep learnings). Post-cleanup tip
 attestation. Notify with report path. Merge only if authorized — regular merge commit only.
-After an authorized merge, tear down the run's own recorded worktree (`worktree_path`):
+After an authorized merge, follow step 9 to release the run's own `worktree_path` before using
 `./scripts/preflight.sh --gc-worktrees --path <worktree_path>`, report first, then `--apply`;
 the `cleanup.worktrees` preference in `config.json.example` records whether teardown runs
 on merge, stays report-only, or never runs.
@@ -968,10 +999,18 @@ evidence pointer (execution-log entry or commit) and may record an `(expect: …
 note; retire moves entries under Retired Learnings (creating that section at EOF when missing),
 never deletes; every applied edit appends before/after to the tracked `learnings-history.jsonl`
 sidecar with inverse-edit rollback (**one history row per edit** — one `rollback` undoes only
-the latest row; repeat to walk further); the file is written before history so a crash cannot
-invent phantom applied edits; and the bounded `## Digest` block is read first at orient, pulling
-full entries on demand. Freehand dated learnings stay fully valid; `migrate` is explicit and
-idempotent; the ledger never reflows, reorders, or rewrites content it did not edit.
+the latest reversible row for this file). Files that share a history use one lock.
+If history is full, retry the same operation with larger `--history-max-records`
+or `--history-max-bytes`. Keep all history in place.
+The ledger ignores fenced Markdown examples. It treats indented
+continuations as part of an entry and preserves line endings. Read the bounded `## Digest` first
+at orient, then pull full entries on demand. Freehand dated learnings stay valid. Migration is
+explicit and idempotent. The ledger never reflows, reorders, or rewrites content it did not edit.
+
+If `learnings validate` reports `recovery_pending`, retry the interrupted command with the same
+arguments and run ID. Preserve the pending file and any recovered result until
+the matching retry collects it. See
+[learning recovery](references/learnings-template.md#ledger-ids-history-rollback-digest).
 
 ## v2.24 run tools (host-neutral)
 

@@ -43,6 +43,7 @@ import json
 import re
 import subprocess
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -55,16 +56,18 @@ LOCAL_TEST_RECORD_RE = re.compile(r"^Local tests passed on ([0-9a-fA-F]{40})$")
 # failed or skipped gate cannot hide in notes, and notes go in a separate
 # comment.
 STRICT_GATE_RE = re.compile(r"^[-*][ \t]+`([^`\n]*[^`\s][^`\n]*)`:[ \t]+passed\.?$", re.IGNORECASE)
+# A public commenter could copy a passing record. Require a repository relationship.
 TRUSTED_AUTHOR_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 DEPENDABOT_LOGINS = frozenset({"app/dependabot", "dependabot[bot]", "dependabot"})
 RELEASE_BRANCH = "main"
 RELEASE_LABEL = "release"
 RELEASE_CHECKS: tuple[str, ...] = ("release-gate", "full-tests")
 REQUIRED_CHECK_OK_BUCKETS = frozenset({"pass", "skipping"})
+# Hooks or optional check failures can coexist with a mergeable PR. Required checks
+# are verified separately. Unknown, draft, blocked and conflicting states cannot pass.
 MERGE_STATE_OK = frozenset({"CLEAN", "HAS_HOOKS", "UNSTABLE"})
-NO_REQUIRED_CHECKS_MESSAGE = "no required checks reported"
-NO_CHECKS_MESSAGE = "no checks reported"
 _BOM = chr(0xFEFF)
+# A stalled API read must yield missing evidence instead of blocking the driver.
 GH_TIMEOUT_SECONDS = 60
 PR_URL_RE = re.compile(r"^https://github\.com/([^/\s]+/[^/\s]+)/pull/(\d+)$")
 SUITE_INVENTORY_PATH = ".github/ci-suite.json"
@@ -157,6 +160,18 @@ def local_test_record_head(body: Any) -> str | None:
 
     parsed = _parse_record(body)
     return parsed[0] if parsed else None
+
+
+def _driver_record(comment, login, exit_time):
+    if (not isinstance(login, str) or not login or not isinstance(comment, Mapping)
+            or str(comment.get("login") or "").casefold() != login.casefold()):
+        return False
+    try:
+        created, exited = [datetime.fromisoformat(value.replace("Z", "+00:00"))
+                           for value in (comment.get("created_at"), exit_time)]
+        return bool(created.tzinfo and exited.tzinfo and created > exited)
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def _trusted_records(comments: Sequence[Any]) -> list[tuple[str, frozenset[str]]]:
@@ -286,6 +301,9 @@ def evaluate_merge_evidence(
                     tested.append(f"test_job_not_passed:{name}")
     elif path == "ordinary":
         comments = snapshot.get("comments")
+        if isinstance(comments, list) and ("worker_exit" in snapshot or "driver_login" in snapshot):
+            comments = [row for row in comments if _driver_record(
+                row, snapshot.get("driver_login"), snapshot.get("worker_exit"))]
         if not isinstance(comments, list):
             tested.append("local_test_record_unavailable")
         elif local not in local_test_record_heads(comments):
@@ -349,32 +367,75 @@ def _pages(raw: Any) -> list[Any]:
     return raw if isinstance(raw, list) else []
 
 
-def _checks(
-    run: GhRunner,
-    extra: Sequence[str],
-    number: str,
-    repo: str,
-    repo_root: Path,
-    empty_messages: Sequence[str],
-) -> list[Any] | None:
-    """``gh pr checks --json``: a list, ``[]`` when none exist, ``None`` if unread.
+_CHECKS_QUERY = """
+query($owner: String!, $repo: String!, $head: GitObjectID!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $repo) {
+    object(oid: $head) {
+      ... on Commit {
+        oid
+        statusCheckRollup {
+          contexts(first: 100, after: $endCursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              ... on CheckRun {
+                name status conclusion isRequired(pullRequestNumber: $number)
+                checkSuite { workflowRun { workflow { name } } }
+              }
+              ... on StatusContext { context state isRequired(pullRequestNumber: $number) }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
 
-    gh exits 1 on failed checks and 8 on pending ones while still printing
-    JSON, and exits 1 with a message on stderr when no checks exist. With
-    ``--required`` it says "no required checks reported", or "no checks
-    reported" when the pull request has no checks at all.
-    """
 
-    _, out, err = run(
-        ["pr", "checks", number, "--repo", repo, *extra, "--json", "name,bucket,workflow"],
-        repo_root,
-    )
-    if out.strip():
-        parsed = _json(out)
-        return parsed if isinstance(parsed, list) else None
-    if any(message in err for message in empty_messages):
-        return []
-    return None
+def _checks(run, number, repo, repo_root, head):
+    # The PR can change heads and change back between reads. Each page must
+    # identify the actual commit. GitHub permits up to 100 contexts per page.
+    owner, name = repo.split("/", 1)
+    code, out, _ = run([
+        "api", "graphql", "--paginate", "--slurp", "-f", f"query={_CHECKS_QUERY}",
+        "-f", f"owner={owner}", "-f", f"repo={name}", "-f", f"head={head}",
+        "-F", f"number={number}",
+    ], repo_root)
+    pages = _pages(_json(out)) if not code else []
+    if not pages:
+        return None, None
+    required, checks = [], []
+    try:
+        for index, page in enumerate(pages):
+            commit = page["data"]["repository"]["object"]
+            if page.get("errors") or commit["oid"] != head:
+                return None, None
+            rollup = commit["statusCheckRollup"]
+            if rollup is None and len(pages) == 1:
+                return [], []
+            contexts = rollup["contexts"]
+            if contexts["pageInfo"]["hasNextPage"] is not (index + 1 < len(pages)):
+                return None, None
+            for row in contexts["nodes"]:
+                if not isinstance(row["isRequired"], bool):
+                    return None, None
+                if "context" in row:
+                    label, result, workflow = row["context"], row["state"], ""
+                else:
+                    label = row["name"]
+                    result = row["conclusion"] if row["status"] == "COMPLETED" else "PENDING"
+                    run_info = (row.get("checkSuite") or {}).get("workflowRun") or {}
+                    workflow = (run_info.get("workflow") or {}).get("name") or ""
+                bucket = {"SUCCESS": "pass", "PENDING": "pending", "EXPECTED": "pending",
+                          "NEUTRAL": "skipping", "SKIPPED": "skipping",
+                          "CANCELLED": "cancel"}.get(result, "fail")
+                item = {"name": label, "bucket": bucket, "workflow": workflow}
+                checks.append(item)
+                if row["isRequired"]:
+                    required.append(item)
+    except (TypeError, KeyError, AttributeError):
+        return None, None
+    return required, checks
 
 
 def _suite_inventory(
@@ -444,6 +505,18 @@ def fetch_pr_snapshot(
     if local_repo.lower() != repo.lower():
         return None, "pull_request_repository_mismatch"
     head = str(view.get("headRefOid") or "")
+    if not EXACT_COMMIT_RE.fullmatch(head) or str(view.get("number")) != number:
+        return None, "pull_request_identity_invalid"
+    if pr and (pr.isdigit() and pr != number or "://" in pr and pr.casefold() != view["url"].casefold()):
+        return None, "pull_request_identity_mismatch"
+
+    def same_pull_request():
+        code, out, _ = run(["pr", "view", number, "--repo", repo, "--json",
+                            "number,url,baseRefName,headRefOid"], repo_root)
+        latest = _json(out) if code == 0 else None
+        return isinstance(latest, dict) and all(latest.get(field) == view.get(field)
+            for field in ("number", "url", "baseRefName", "headRefOid"))
+
 
     code, out, _ = run(["repo", "view", repo, "--json", "defaultBranchRef"], repo_root)
     repo_view = _json(out) if code == 0 else None
@@ -455,13 +528,9 @@ def fetch_pr_snapshot(
     if not isinstance(default_branch, str) or not default_branch:
         return None, "default_branch_unavailable"
 
-    # The latest result per check on the head, as GitHub shows it on the PR.
-    # Results belong to the commit, as they do for branch protection.
-    required = _checks(
-        run, ["--required"], number, repo, repo_root,
-        (NO_REQUIRED_CHECKS_MESSAGE, NO_CHECKS_MESSAGE),
-    )
-    checks = _checks(run, [], number, repo, repo_root, (NO_CHECKS_MESSAGE,))
+    required, checks = _checks(run, number, repo, repo_root, head)
+    if not same_pull_request():
+        return None, "pull_request_changed"
 
     code, out, _ = run(
         [
@@ -476,6 +545,8 @@ def fetch_pr_snapshot(
             {
                 "body": item.get("body") or "",
                 "author_association": item.get("author_association"),
+                "login": item["user"].get("login") if isinstance(item.get("user"), dict) else None,
+                "created_at": item.get("created_at"),
             }
             for page in _pages(_json(out))
             if isinstance(page, list)
@@ -494,6 +565,8 @@ def fetch_pr_snapshot(
         if code == 0 and out.strip().isdigit():
             behind_by = int(out.strip())
 
+    if not same_pull_request():
+        return None, "pull_request_changed"
     labels = [
         item.get("name")
         for item in view.get("labels") or ()
@@ -529,9 +602,15 @@ def compute_merge_evidence(
     *,
     local_head: str,
     pr: str | None = None,
+    worker_exit: str | None = None,
     run: GhRunner = run_gh,
 ) -> MergeEvidence:
     snapshot, error = fetch_pr_snapshot(repo_root, pr=pr, run=run)
     if snapshot is None:
         return unavailable(local_head.lower(), error or "pull_request_unavailable")
+    if worker_exit is not None and snapshot.get("author") not in DEPENDABOT_LOGINS and landing_path(
+        snapshot["base"], snapshot["default_branch"]
+    ) == "ordinary":
+        code, login, _ = run(["api", "user", "--jq", ".login"], repo_root)
+        snapshot.update(driver_login=login.strip() if code == 0 else None, worker_exit=worker_exit)
     return evaluate_merge_evidence(snapshot, local_head=local_head)

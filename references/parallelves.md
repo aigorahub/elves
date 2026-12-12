@@ -199,7 +199,14 @@ refuses with `already_integrated`, and readiness fails.
 A persisted integration reservation prevents automatic repeat after interruption.
 Use `reconcile --lane L1 --outcome integrated` only when the exact merge parents
 and result tree prove completion. `--outcome not-applied` requires proof that the
-reservation made no Git change. Ambiguous results stay blocked for inspection.
+reservation never reached Git dispatch. The driver saves `merge_started`
+before spawning Git. If that flag is true or missing, a clean reflog cannot
+exclude a live child or a merge followed by a reset. Keep the reservation.
+For a confirmed prelaunch stop, the driver checks the saved branch reflog and
+each later commit. Only a continuous line of single-parent commits outside
+the lane paths can move the tip. The driver rechecks dependencies. A reset,
+a merge, a missing log or an older reservation without this proof keeps the
+lane blocked. The driver can still prove an exact merge as described below.
 
 If the driver committed after the reserved merge, inspect the driver history.
 When the exact reserved merge is on the first-parent history of the driver branch,

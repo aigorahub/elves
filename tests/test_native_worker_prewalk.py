@@ -1323,6 +1323,7 @@ class PrewalkSupervisorLifecycleTests(unittest.TestCase):
             "guide_record = {'packet_count': received.count('packet body\\n'), 'phase': phase}\n"
             "(record / 'guide.json').write_text(json.dumps(guide_record))\n"
             "(record / ('guide-' + phase + '.json')).write_text(json.dumps(guide_record))\n"
+            "if scenario == 'recovery_exit_no_end' and phase == 'prewalk_recovery': raise SystemExit(7)\n"
             "if scenario != 'guide_no_id' and not (scenario == 'recovery_no_initial_id' and phase == 'prewalk'):\n"
             "    event = {'type':'system','subtype':'init','session_id':sid} if scenario == 'claude_session_id' else {'type':'thread.started','thread_id':sid}\n"
             "    print(json.dumps(event), flush=True)\n"
@@ -1344,7 +1345,7 @@ class PrewalkSupervisorLifecycleTests(unittest.TestCase):
             "    raise SystemExit(7)\n"
             "if scenario == 'recovery_no_initial_id' and phase == 'prewalk': raise SystemExit(7)\n"
             "if scenario == 'recovery_success' and phase == 'prewalk': raise SystemExit(7)\n"
-            "if scenario == 'clean_fallback': raise SystemExit(7)\n"
+            "if scenario in {'clean_fallback','recovery_exit_no_end','fallback_wrong_id'}: raise SystemExit(7)\n"
             "if scenario == 'post_edit_failure':\n"
             "    pathlib.Path('product.txt').write_text('uncheckpointed guide edit\\n')\n"
             "    raise SystemExit(7)\n"
@@ -1374,14 +1375,21 @@ class PrewalkSupervisorLifecycleTests(unittest.TestCase):
             "count_path.write_text(str(attempt))\n"
             "(record / 'execution.json').write_text(json.dumps({'input': received, 'phase': os.environ['ELVES_NATIVE_WORKER_PHASE']}))\n"
             "(record / ('execution-' + str(attempt) + '.json')).write_text(json.dumps({'input': received, 'phase': os.environ['ELVES_NATIVE_WORKER_PHASE']}))\n"
-            "if scenario == 'clean_fallback':\n"
+            "if scenario == 'fallback_wrong_id':\n"
+            "    print(json.dumps({'type':'thread.started','thread_id':'foreign'}), flush=True)\n"
+            "    raise SystemExit(0)\n"
+            "if scenario in {'clean_fallback','recovery_exit_no_end'}:\n"
             "    pathlib.Path('product.txt').write_text('single phase fallback edit\\n')\n"
             "    raise SystemExit(0)\n"
             "identity = json.loads(pathlib.Path(os.environ['ELVES_PREWALK_SESSION_PATH']).read_text())\n"
             "sid = 'different-session' if scenario == 'mismatch' else identity['session_id']\n"
+            "if scenario == 'execution_exit_no_end': raise SystemExit(7)\n"
             "if scenario != 'execution_no_id':\n"
             "    event = {'type':'system','subtype':'init','session_id':sid} if scenario == 'claude_session_id' else {'type':'thread.started','thread_id':sid}\n"
             "    print(json.dumps(event), flush=True)\n"
+            "if scenario == 'quota_stop':\n"
+            "    print('weekly quota exceeded', file=sys.stderr, flush=True)\n"
+            "    raise SystemExit(7)\n"
             "if scenario == 'transient_recovery' and attempt == 1:\n"
             "    print('provider overloaded: 503 temporarily unavailable', file=sys.stderr, flush=True)\n"
             "    raise SystemExit(7)\n"
@@ -1450,8 +1458,10 @@ class PrewalkSupervisorLifecycleTests(unittest.TestCase):
         for path in forbidden_paths:
             command.extend(("--forbidden-path", path))
         launched = subprocess.run(command, env=env, text=True, capture_output=True, check=False)
-        self.assertEqual(launched.returncode, 0, launched.stderr or launched.stdout)
-        state: dict[str, object] = json.loads(launched.stdout)["worker"]
+        payload = json.loads(launched.stdout)
+        state: dict[str, object] = payload["worker"]
+        self.assertEqual(launched.returncode, 1 if state["status"] == "failed" else 0, launched.stderr)
+        self.assertEqual(payload["ok"], state["status"] != "failed")
         for _ in range(100):
             status = subprocess.run(
                 [
@@ -1611,8 +1621,24 @@ class PrewalkSupervisorLifecycleTests(unittest.TestCase):
         failed, _repo, record = self._launch(scenario="execution_fail")
         self.assertEqual(failed["status"], "failed")
         self.assertEqual(failed["failure_reason"], "prewalk_execution_resume_failed")
+        self.assertEqual(failed["failure"]["phase"], "execution")
         self.assertTrue((record / "execution.json").is_file())
         self.assertEqual(failed["packet"]["sent_count"], 1)
+
+    def test_exit_before_session_end_is_not_a_session_mismatch(self):
+        with self.subTest(phase="execution"):
+            failed, _, _ = self._launch(scenario="execution_exit_no_end")
+            self.assertEqual(failed["failure_reason"], "prewalk_execution_resume_failed")
+            self.assertEqual(failed["failure"]["phase"], "execution")
+        with self.subTest(phase="recovery"):
+            recovered, _, _ = self._launch(scenario="recovery_exit_no_end", mode="auto")
+            self.assertEqual(recovered["status"], "complete", recovered.get("failure_reason"))
+            self.assertEqual(recovered["mode"], "single_phase_fallback")
+
+        with self.subTest(phase="fallback"):
+            wrong, _, _ = self._launch(scenario="fallback_wrong_id", mode="auto")
+            self.assertEqual(wrong["status"], "failed")
+            self.assertEqual(wrong["failure_reason"], "native_worker_session_mismatch")
 
     def test_transient_execution_failure_backs_off_and_resumes_same_route(self) -> None:
         state, _repo, record = self._launch(scenario="transient_recovery")
@@ -1631,6 +1657,13 @@ class PrewalkSupervisorLifecycleTests(unittest.TestCase):
         self.assertEqual(state["packet"]["sent_count"], 1)
         statuses = [entry["status"] for entry in state["status_history"]]
         self.assertIn("execution_backoff", statuses)
+
+        quota, _, record = self._launch(scenario="quota_stop", mode="auto")
+        self.assertEqual(quota["failure_class"], "provider_quota")
+        self.assertEqual(quota["status"], "failed")
+        self.assertEqual(quota["session_id"], quota["observed_session_id"])
+        self.assertEqual(quota["packet"]["sent_count"], 1)
+        self.assertEqual((record / "execution-count.txt").read_text(), "1")
 
     def test_orphaned_childless_backoff_state_fails_status_instead_of_hanging(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -1804,6 +1837,50 @@ class AutomaticPrewalkQualificationTests(unittest.TestCase):
             )
             self.assertTrue(other_guide.qualified())
             self.assertEqual(len(calls), 2)
+
+            # Keep the real cache, command and canary. Replace only the two provider boundaries.
+            import cobbler_agents as cli
+            import io
+            def command(mode, *extra):
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                    result = cli.main([
+                        "native-worker", "launch", "--host", "codex", "--prewalk", mode,
+                        "--guide-model", "guide-model", "--guide-effort", "high",
+                        "--execution-model", "execution-model", "--execution-effort", "medium",
+                        "--worktree", tmp, "--repo-root", tmp, "--run-id", "local", "--packet",
+                        str(cache_root / "input"), "--json", *extra])
+                return result, json.loads(out.getvalue())
+            (cache_root / "input").write_text("fixture")
+            old = json.loads(cache_path.read_text())
+            old["schema_version"] = 1
+            cache_path.write_text(json.dumps(old))
+            with mock.patch.dict(os.environ, XDG_CACHE_HOME=tmp), \
+                 mock.patch.object(cli, "probe_installed_prewalk_capabilities", side_effect=self._probe(advertised)), \
+                 mock.patch("cobbler_runtime.native_worker._run_bounded_qualification_phase", side_effect=phase_runner), \
+                 mock.patch.object(cli, "launch_native_worker", return_value={}) as task:
+                self.assertEqual(command("auto", "--prewalk-capability-evidence", str(cache_path))[0], 1)
+                task.assert_not_called()
+                code, auto = command("auto")
+                self.assertEqual(code, 0, auto)
+                self.assertEqual(auto["prewalk"]["actual"], "off")
+                self.assertEqual(len(calls), 2)
+                for mode in ("required", "required", "auto"):
+                    code, payload = command(mode)
+                    self.assertEqual(code, 0, payload)
+                    self.assertEqual(payload["prewalk"]["actual"], "exact_session")
+                    self.assertEqual(len(calls), 4)
+                wrong = json.loads(cache_path.read_text())
+                wrong["execution_route"]["model"] = "different"
+                cache_path.write_text(json.dumps(wrong))
+                self.assertEqual(command("auto")[1]["prewalk"]["actual"], "off")
+                self.assertEqual(command("required", "--prewalk-capability-evidence", str(cache_path))[0], 1)
+                self.assertEqual(len(calls), 4)
+
+            with mock.patch("cobbler_runtime.prewalk.shutil.which", return_value=None), \
+                 mock.patch.object(cli, "launch_native_worker", return_value={}) as task:
+                code, _ = command("auto", "--prewalk-capability-evidence", str(cache_path))
+                self.assertEqual(code, 1)
+                task.assert_not_called()
 
     def test_required_canary_failure_stops_with_private_attempt_evidence(self) -> None:
         advertised = self._advertised()
@@ -2144,6 +2221,15 @@ class StaleQualificationEvidenceTests(unittest.TestCase):
     def test_current_contract_evidence_loads(self) -> None:
         self.assertTrue(self._load(self._payload()).qualified())
 
+    def test_explicit_proof_rejects_another_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "qualification.json"
+            path.write_text(json.dumps(self._payload(installed_build_commit="bbbbbbb")))
+            path.chmod(0o600)
+            with self.assertRaises(ValidationIssue):
+                load_prewalk_capability_evidence(path, host="codex", installed_version="9.9.9",
+                    advertised=replace(self._advertised(), installed_build_commit="aaaaaaa"))
+
     def test_pre_observation_evidence_is_rejected(self) -> None:
         # The cache key carries only the provider build and the requested route, so
         # without a contract version a schema-1 artifact recorded while route_change
@@ -2166,6 +2252,10 @@ class StaleQualificationEvidenceTests(unittest.TestCase):
 
     def test_recorded_route_evidence_must_be_internally_honest(self) -> None:
         dishonest = [
+            self._payload(route_change_evidence=[]),
+            self._payload(route_change_evidence="observed_effective_model",
+                          observed_execution_route={"model": "different", "effort": None,
+                                                    "source": "codex_resume_model_notice"}),
             # An unobserved tier naming a model it never observed.
             self._payload(
                 observed_execution_route={

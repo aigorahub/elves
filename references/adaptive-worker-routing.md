@@ -55,6 +55,11 @@ consent, and prohibition are separate facts.
 
 ## Saved Codex usage resets
 
+The driver runs the Lantern checks and records the decision. The Elves
+runtime does not request resets or select a replacement seat. For a failed
+native attempt use `--source-run-id` with the same `--session-id` and branch
+and a new `--run-id`. Send only the recovery instructions in the new packet.
+
 Lantern manages saved Codex usage resets for a registered native Herdr team.
 The owner's saved Lantern team file sets `usage_resets.max_per_run`.
 An absent setting grants one reset per run. A cap of zero disables spending.
@@ -256,6 +261,25 @@ provider event, status also includes a bounded redacted stderr tail so launch gr
 authentication failures are diagnosable without opening the raw follow log. A spec with neither a
 proven host view nor a follow log reports `visibility_ready=false` and
 `visibility_mode=commit_only`.
+
+The launcher records its supervisor under the run lock. The supervisor releases
+the provider only after it records the child PID. A failed setup before release
+allows a corrected attempt under a new run ID. Earlier records without that
+proof still block when a child ID is missing. Use [native follow and stop](follow-mode.md)
+to inspect a stalled attempt.
+
+Native status reports `provider_signal` for an observed quota or transport
+error. A failed turn records `failure_class` as `provider_quota` or
+`provider_transport`. Pass that class to the retry guard. A live signal does
+not prove a stop. Recover the exact recorded session or leave the result
+unresolved when identity is missing.
+
+For exact recovery after failure, keep `--session-id` and the assigned branch.
+Give `native-worker launch` a distinct `--run-id` and the failed `--source-run-id`.
+The host checks the source record and stores its digest, original run ID, source
+session and branch in the new record. Codex and omp must confirm the session
+on the provider stream. A different session fails the attempt. The old attempt
+remains available for review.
 
 ### What the built-in redaction filter does *not* cover
 

@@ -223,6 +223,21 @@ exec {shlex.quote(str(real_git))} "$@"
         self.assertNotIn(push_password, combined)
         self.assertIn("[REDACTED]", result.stdout)
 
+    def test_eleven_commits_behind_default_is_advisory(self):
+        self.write_fake_gh()
+        repo = self.create_repo(with_remote=True)
+        self.run_git(repo, "checkout", "-b", "trunk")
+        for i in range(11):
+            self.run_git(repo, "-c", "user.name=Elves Test", "-c", "user.email=test@example.invalid",
+                         "commit", "--allow-empty", "-m", str(i))
+        self.run_git(repo, "push", "origin", "trunk", "trunk:main")
+        self.run_git(self.root / "remote.git", "symbolic-ref", "HEAD", "refs/heads/trunk")
+        self.run_git(repo, "remote", "set-head", "origin", "-a")
+        self.run_git(repo, "checkout", "-b", "feature/behind", "main")
+        result = self.run_preflight(repo)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertRegex(result.stdout, r"11 .*behind origin/trunk")
+
     def test_preflight_reports_feature_branch_ahead_of_base_without_unpushed_label(self) -> None:
         self.write_fake_gh()
         repo = self.create_repo(with_remote=True)
@@ -421,6 +436,10 @@ exec {shlex.quote(str(real_git))} "$@"
         self.run_git(repo, "fetch", "origin")
         self.run_git(repo, "merge", "--ff-only", "origin/main")
 
+        tip = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=worktree,
+                                      env=self.base_env(), text=True).strip()
+        release = self.run_preflight_args(worktree, "--gc-worktrees", "--release", tip)
+        self.assertEqual(release.returncode, 0, release.stdout + release.stderr)
         result = self.run_preflight_args(repo, "--gc-worktrees", "--apply")
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

@@ -192,12 +192,17 @@ If incomplete:
    missing/malformed completion, attach the bounded redacted salvage block
    (`cobbler_agents.py salvage tail --log <follow-log>`) as "Last observed worker output" —
    untrusted, never a completion report.
-2. **Guard first:** record the failure fingerprint at classification time
-   (`cobbler_agents.py redrive record-failure --batch <B#>`), then classify the candidate
-   (`… redrive evaluate --batch <B#>`). `redrive_futile:workspace_unchanged` still consumes one
-   unit of the labor re-drive budget, forbids relaunching the identical packet, and jumps
-   straight to step 4. Fingerprint capture errors and over-cap trees always count as changed; a
-   fingerprint failure can never manufacture futility.
+2. For each substantive failure run
+   `cobbler_agents.py redrive evaluate --batch <B#> --attempt-id <worker-attempt>`.
+   The first evaluation saves a baseline without charge. Use a distinct ID for
+   each later attempt. Repeat the same ID for a lost response. Each later
+   substantive attempt costs one unit. A new clean HEAD counts as progress.
+   `redrive_futile:workspace_unchanged` forbids the identical packet and sends
+   the driver to step 4. Capture errors and over-cap trees do not prove futility.
+   Use `record-failure` alone to seed an earlier failure for comparison with a
+   later attempt. Never record and evaluate the same failure. Legacy calls
+   without IDs count each evaluation after the baseline as a separate attempt.
+   `provider_quota` and `provider_transport` skip both recording and charging.
 3. Otherwise **re-drive** the same work driver (prefer exact session resume after interruption)
    up to `labor re-drive budget`. Do not turn a healthy trusted full-run into per-batch
    prompting.

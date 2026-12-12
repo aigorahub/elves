@@ -875,8 +875,18 @@ def _run_git(
     )
 
 
-def _resolve_commit(repo_root: Path, ref: str) -> str | None:
-    result = _run_git(repo_root, "rev-parse", "--verify", f"{ref}^{{commit}}")
+def _resolve_commit(repo_root: Path, ref: str | None) -> str | None:
+    if ref is None:
+        # Profile evidence is local. A dangling default must fail instead of
+        # substituting a different branch. Legacy clones can lack origin/HEAD.
+        default = _run_git(repo_root, "symbolic-ref", "-q", "refs/remotes/origin/HEAD")
+        if default.returncode == 1:
+            return (_resolve_commit(repo_root, "refs/remotes/origin/main")
+                    or _resolve_commit(repo_root, "refs/remotes/origin/master"))
+        if default.returncode or not default.output.startswith(b"refs/remotes/origin/"):
+            return None
+        ref = "refs/remotes/origin/HEAD"
+    result = _run_git(repo_root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}")
     if result.returncode != 0 or result.output_truncated:
         return None
     resolved = result.output.decode("ascii", errors="ignore").strip().lower()
@@ -920,7 +930,7 @@ def _result_digest(**kwargs: Any) -> str:
 def evaluate_landing_profile(
     repo_root: Path,
     *,
-    base_ref: str = "origin/main",
+    base_ref: str | None = None,
     expected_head: str | None = None,
 ) -> ProjectLandingResult:
     """Evaluate the tracked profile at the exact current HEAD.
@@ -932,6 +942,14 @@ def evaluate_landing_profile(
     root = Path(repo_root).resolve()
     loaded = load_landing_profile(root)
     if loaded.status == "missing":
+        if (root / ".git").exists():
+            listing = _run_git(root, "ls-tree", "-z", "HEAD", "--", PROFILE_RELATIVE_PATH.as_posix())
+            if listing.returncode or listing.output_truncated or listing.output:
+                return ProjectLandingResult(
+                    "invalid", False, True, diagnostics=_schema_diagnostic(
+                        "profile_missing_locally", "Cannot verify absence of the tracked profile at HEAD.",
+                    ),
+                )
         return ProjectLandingResult("missing", True, False)
     if loaded.status == "invalid":
         return ProjectLandingResult(

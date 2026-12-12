@@ -25,6 +25,20 @@ def session():
     return {'team': {'version': 1, 'driver': DRIVER, 'contributors': [{**DRIVER, 'role':'lead'}], 'helpers': {}}}
 
 
+def team_command(root, state, *args, data=None):
+    import argparse
+    from cobbler_runtime import teams
+
+    parser = argparse.ArgumentParser()
+    teams.add_parser(parser.add_subparsers())
+    source = root / "input.json"
+    if data is not None:
+        source.write_text(json.dumps(data))
+        args = (*args, "--input", str(source))
+    parsed = parser.parse_args(["team", *args, "--repo-root", str(root)])
+    return teams._run(parsed, state, lambda: (root / "session.json").write_text(json.dumps(state)))
+
+
 class TeamTests(unittest.TestCase):
     def test_contributors_cannot_review_same_family_fresh_can(self):
         state = session()
@@ -36,6 +50,40 @@ class TeamTests(unittest.TestCase):
         result = reviewer_check(state, REVIEWER)
         self.assertTrue(result['independent'])
         self.assertFalse(result['different_family'])
+
+    def test_clone_helper_and_interrupted_discussion_exclude_the_original_sessions(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(root), str(clone)], check=True,
+                           stderr=subprocess.PIPE)
+            state = dict(session(), worktree_path=str(root), run_id="r")
+            result, code = team_command(root, state, "add-helper", data={
+                "task_id": "independent", "task": f"Write in {clone}", "role": "implementer",
+                "identity": HELPER, "owned_surfaces": ["src"]})
+            self.assertEqual(code, 0, result)
+            with self.assertRaises(ValidationIssue):
+                reviewer_check(state, HELPER)
+            runs = state["team"]["discussion_runs"] = {"d": {"state": "running", "phases": {}}}
+            artifact = root / ".elves/runtime/team-discussions" / hashlib.sha256(b"d").hexdigest()
+            artifact.mkdir(parents=True)
+            (artifact / "proposals.json").write_text(json.dumps({"lane_results": [{
+                "process_launched": True, "adapter": "codex", "actual_model": DRIVER["model"],
+                "native_session_id": "proposer", "execution_id": "first"}]}))
+            result, code = team_command(root, state, "discussion-resolve", "--discussion-id", "d",
+                                        data={"outcome": "cancelled", "evidence": "checked stopped sessions",
+                                              "contributors": [dict(HELPER, session_id="critic", execution_id="second")]})
+            self.assertEqual(code, 0, result)
+            self.assertEqual(runs["d"]["state"], "cancelled")
+            saved = json.loads((root / "session.json").read_text())
+            for candidate in (dict(DRIVER, session_id="proposer"), dict(HELPER, session_id="critic"),
+                              dict(REVIEWER, execution_id="first"), dict(REVIEWER, execution_id="second")):
+                with self.subTest(candidate=candidate), self.assertRaises(ValidationIssue):
+                    reviewer_check(saved, candidate)
+            self.assertTrue(reviewer_check(saved, REVIEWER)["independent"])
 
     def test_worker_report_cannot_remove_ledger_or_callback(self):
         state = {**session(), 'team_callback': {'protocol':1}}
@@ -250,6 +298,154 @@ class CallbackTests(unittest.TestCase):
 
     def tearDown(self): self.tmp.cleanup()
 
+    def local_mailbox(self):
+        root = self.root.resolve()
+        state = dict(session(), worktree_path=str(root), run_id="r1")
+        self.config["timeout_seconds"] = 10
+        mailbox = Path(self.config["state_dir"])
+        mailbox.mkdir()
+        Path(self.config["actor_credential"]).write_text(json.dumps({"actor": dict(DRIVER, role="driver")}))
+        Path(self.config["executable"]).write_text("""import json, sys
+from pathlib import Path
+args = sys.argv
+root = Path(args[2])
+action = args[3]
+with (root / "calls").open("a") as log:
+    print(action, file=log)
+def arg(name):
+    return args[args.index("--" + name) + 1]
+if action == "capabilities":
+    reply = {"protocol": 1, "delivery": "checkpoint", "automatic_wake": False}
+elif action == "receive":
+    messages = []
+    for path in root.glob("*.queued"):
+        messages.append(dict(json.loads(path.read_bytes()), receipt="claim", status="claimed"))
+        path.rename(path.with_suffix(".claimed"))
+    reply = {"messages": messages, "unresolved": []}
+elif action == "post":
+    raw = Path(arg("input")).read_bytes()
+    mid = json.loads(raw)["message_id"]
+    old = next(root.glob(mid + ".*"), None)
+    if old:
+        assert old.read_bytes() == raw
+    else:
+        (root / (mid + ".queued")).write_bytes(raw)
+    reply = {"message_id": mid, "status": old.suffix[1:] if old else "queued"}
+elif action in ("ack", "reconcile"):
+    mid = arg("message-id")
+    if action == "ack" and mid == "expired-ack":
+        print(json.dumps({"error": "expired"}))
+        sys.exit(1)
+    if action == "reconcile":
+        assert arg("outcome") == "consumed"
+    (root / (mid + ".claimed")).rename(root / (mid + ".consumed"))
+    reply = {"message_id": mid, "status": "consumed"}
+else:
+    raise AssertionError(action)
+print(json.dumps(reply))
+""")
+        env = patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.assertEqual(team_command(root, state, "configure-callback", data=self.config)[1], 0)
+        helper = root / "helper.json"
+        helper.write_text(json.dumps({"actor": dict(HELPER, role="helper")}))
+        sender = CallbackAdapter(dict(self.config, actor_credential=str(helper)), root / "sender")
+        return root, state, sender, callback_for(state, root), mailbox
+
+    def test_protocol_receives_explicit_positive_expiry(self):
+        _, _, sender, _, mailbox = self.local_mailbox()
+        for invalid in (0, -1, True):
+            with self.assertRaises(ValidationIssue):
+                sender.post(dict(self.msg, ttl_seconds=invalid))
+        sender.post(dict(self.msg, ttl_seconds=604801))
+        self.assertEqual(json.loads((mailbox / "m1.queued").read_bytes())["ttl_seconds"], 604801)
+
+    def test_explicit_retry_observes_consumption_and_later_expiry(self):
+        _, _, sender, driver, mailbox = self.local_mailbox()
+        self.assertEqual(sender.post(self.msg)["status"], "queued")
+        driver.checkpoint("before-review")
+        driver.consume("m1", {"recorded": True})
+        with self.subTest(result="consumed"):
+            self.assertEqual(sender.retry("m1")["status"], "consumed")
+        sender.post(dict(self.msg, message_id="m2"))
+        (mailbox / "m2.queued").rename(mailbox / "m2.expired")
+        with self.assertRaises(ValidationIssue):
+            sender.retry("m2")
+        self.assertEqual(sender.status()["outbox"][-1]["status"], "expired")
+
+    def test_driver_credential_cannot_acknowledge_through_team_report(self):
+        root, state, sender, driver, mailbox = self.local_mailbox()
+        sender.post(self.msg)
+        driver.checkpoint("before-review")
+        state["team_parked"] = True
+        config, decision = root / "config.json", root / "decision.json"
+        config.write_text(json.dumps(self.config))
+        decision.write_text('{"decision": "done"}')
+        calls = (mailbox / "calls").read_bytes()
+        script = Path(__file__).resolve().parents[1] / "scripts/cobbler_agents.py"
+        for action in (["checkpoint", "--checkpoint", "before-review"],
+                       ["reconcile", "--message-id", "m1", "--outcome", "consumed"],
+                       ["consume", "--message-id", "m1", "--input", str(decision)]):
+            with self.subTest(action=action[0]):
+                result = subprocess.run([sys.executable, str(script), "team-report", *action,
+                                         "--config", str(config), "--runtime", str(driver.path.parent)],
+                                        cwd=root, capture_output=True, timeout=30)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(b"team_helper_credential", result.stdout)
+        self.assertEqual((mailbox / "calls").read_bytes(), calls)
+        self.assertEqual(driver.status()["inbox"][0]["status"], "received")
+
+    def test_lost_receive_and_reconcile_replies_retain_the_decision(self):
+        def protocol(*args):
+            if args[0] == "capabilities":
+                return {"protocol": 1, "delivery": "checkpoint", "automatic_wake": False}
+            if args[0] == "receive":
+                return {"messages": [], "unresolved": ["m1"]}
+            self.assertEqual(args[0], "reconcile")
+            raise ValidationIssue("team_callback_ambiguous", "lost reply")
+
+        with patch.object(self.adapter, "call", side_effect=protocol):
+            self.assertEqual(self.adapter.checkpoint("before-review")["unresolved"], ["m1"])
+            with self.assertRaises(ValidationIssue) as unknown:
+                self.adapter.reconcile("typo", "consumed")
+            self.assertEqual(unknown.exception.code, "team_callback_message_missing")
+            self.assertEqual(self.adapter.status()["inbox"], [])
+            with self.assertRaises(ValidationIssue):
+                self.adapter.reconcile("m1", "consumed")
+        restarted = CallbackAdapter(self.config, self.root / "runtime")
+        self.assertEqual(restarted.status()["inbox"], [{"message_id": "m1", "status": "decided"}])
+        reply = {"message_id": "m1", "status": "consumed"}
+        with patch.object(restarted, "call", return_value=reply) as call:
+            self.assertEqual(restarted.reconcile("m1", "consumed"), reply)
+            self.assertTrue(restarted.reconcile("m1", "consumed")["duplicate"])
+            call.assert_called_once()
+        self.assertEqual(restarted.status()["inbox"][0]["status"], "consumed")
+
+    def test_reconcile_consumed_settles_received_and_decided_inbox(self):
+        root, state, sender, driver, mailbox = self.local_mailbox()
+        for mid in ("m1", "expired-ack"):
+            sender.post(dict(self.msg, message_id=mid))
+        driver.checkpoint("before-review")
+        with self.assertRaises(ValidationIssue):
+            driver.consume("expired-ack", {"decision": "done"})
+        for mid in ("m1", "expired-ack"):
+            result, code = team_command(root, state, "reconcile", "--message-id", mid,
+                                        "--outcome", "consumed")
+            self.assertEqual(code, 0, result)
+        recovered = callback_for(state, root)
+        with self.subTest(state="received"):
+            self.assertEqual(recovered.checkpoint("before-readiness")["messages"], [])
+        with self.subTest(state="decided"):
+            self.assertEqual({r["status"] for r in recovered.status()["inbox"]}, {"consumed"})
+        import hashlib
+        artifact = root / "review.md"
+        artifact.write_text("PASS @ " + "a" * 40)
+        state["team"]["review"] = {"identity": REVIEWER, "head": "a" * 40, "clean": True,
+                                   "artifact": str(artifact), "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}
+        readiness_check(state, "a" * 40)
+        self.assertEqual((mailbox / "calls").read_text().splitlines().count("ack"), 1)
+
     def test_ambiguous_send_persists_id_and_retry_uses_same_content(self):
         sent = []
         def call(*args):
@@ -267,6 +463,66 @@ class CallbackTests(unittest.TestCase):
     def test_duplicate_id_mismatch_rejected_before_call(self):
         with patch.object(self.adapter,'retry',return_value={}): self.adapter.post(self.msg)
         with self.assertRaises(ValidationIssue): self.adapter.post({**self.msg,'body':{'text':'changed'}})
+
+    def test_parked_driver_cannot_ack_and_lost_reply_preserves_one_decision(self):
+        from cobbler_runtime.teams import callback_for
+        root = self.root.resolve()
+        state = dict(session(), worktree_path=str(root), run_id="r1")
+        incoming = {**self.msg, "receipt": "first", "sender": HELPER, "status": "claimed"}
+        acks = []
+
+        def call(*args):
+            if args[0] == "capabilities":
+                return {"protocol": 1, "delivery": "checkpoint", "automatic_wake": False}
+            if args[0] == "receive":
+                return {"messages": [incoming]}
+            acks.append(args)
+            if len(acks) == 1:
+                raise ValidationIssue("team_callback_ambiguous", "reply lost")
+            return {"message_id": "m1", "status": "consumed"}
+
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root)}), patch.object(CallbackAdapter, "call", side_effect=call):
+            self.assertEqual(team_command(root, state, "configure-callback", data=self.config)[1], 0)
+            adapter = callback_for(state, root)
+            adapter.checkpoint("before-review")
+            args = ("consume", "--message-id", "m1")
+            state["team_parked"] = True
+            self.assertEqual(team_command(root, state, *args, data={"decision": "held"})[1], 1)
+            self.assertEqual(acks, [])
+            self.assertEqual(adapter.status()["inbox"][0]["status"], "received")
+            state["team_parked"] = False
+            self.assertEqual(team_command(root, state, *args, data={"decision": "done"})[1], 1)
+            self.assertEqual(adapter.status()["inbox"][0]["status"], "decided")
+            self.assertEqual(team_command(root, state, *args, data={"decision": "changed"})[1], 1)
+            self.assertEqual(team_command(root, state, *args, data={"decision": "done"})[1], 0)
+            self.assertEqual(acks, [("ack", "--actor", self.config["actor_credential"],
+                                     "--message-id", "m1", "--receipt", "first")] * 2)
+            self.assertEqual(adapter.status()["inbox"][0]["status"], "consumed")
+
+    def test_driver_can_resolve_failed_delivery_without_posting_again(self):
+        from cobbler_runtime.teams import callback_for
+        root = self.root.resolve()
+        state = dict(session(), worktree_path=str(root), run_id="r1")
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root)}), patch.object(CallbackAdapter, "call") as call:
+            call.return_value = {"protocol": 1, "delivery": "checkpoint", "automatic_wake": False}
+            self.assertEqual(team_command(root, state, "configure-callback", data=self.config)[1], 0)
+            adapter = callback_for(state, root)
+            for status in ("expired", "retired", "unresolved"):
+                call.side_effect = [call.return_value, {"message_id": status, "status": status}]
+                with self.assertRaises(ValidationIssue):
+                    adapter.post(dict(self.msg, message_id=status))
+                call.reset_mock()
+                args = ("resolve-delivery", "--message-id", status)
+                proof = {"driver": DRIVER, "outcome": "abandoned", "status": status,
+                         "evidence": "inspected transport and stopped task"}
+                for invalid in (dict(proof, driver=HELPER), dict(proof, evidence="")):
+                    self.assertEqual(team_command(root, state, *args, data=invalid)[1], 1)
+                self.assertEqual(team_command(root, state, *args, data=proof)[1], 0)
+                self.assertEqual(team_command(root, state, *args, data=proof)[1], 0)
+                self.assertEqual(adapter.retry(status)["status"], "resolved")
+                self.assertEqual(adapter.post(dict(self.msg, message_id=status))["status"], "resolved")
+                call.assert_not_called()
+            self.assertEqual({row["status"] for row in adapter.status()["outbox"]}, {"resolved"})
 
     def test_busy_checkpoint_never_calls_transport(self):
         with patch.object(self.adapter,'call') as call:

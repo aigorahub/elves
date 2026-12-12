@@ -42,7 +42,13 @@ per-host slash surfaces for them** — do not invent top-level Codex or Grok com
 workflow contracts that mandate them (SKILL.md worker-failure recovery, labor completeness,
 Skill Memory) apply to all four hosts unchanged. Usage is filled only by
 `usage aggregate --records-file`; close and reconcile do not write `usage_observed`.
-See the guide's "v2.24 run tools" section.
+See the guide's "v2.24 run tools" section and `references/e2e-chat-to-land.md`
+for the retry guard and attempt IDs.
+
+For interrupted learning edits, check `learnings validate` and follow the
+[ledger recovery steps](references/learnings-template.md#ledger-ids-history-rollback-digest).
+Keep indented continuation lines with their entry. Fenced examples stay outside
+the ledger. Retry with the original file, arguments and run ID.
 
 The `board` verb uses the same host-neutral CLI for run messages and owner questions.
 See [the run message board contract](references/message-board.md).
@@ -124,7 +130,8 @@ assume `./scripts` belongs to the target repository and do not execute mappings 
   native-Wide-first research with exact coverage repair; use `--fanout` for deterministic
   one-task-per-item execution and `--resume <manifest>` for duplicate-safe continuation; new
   manifests are reserved before provider uploads, and ambiguous paid creates fail closed pending
-  operator reconciliation
+  operator reconciliation. A single writer checks each pending task ID and verifies structured
+  roster rows before it replaces an obsolete synthesis.
 - Grok Build task → `run_grok.sh <instructions>` (headless, non-bypass permissions, disposable
   tracked-source snapshot in a required outer kernel sandbox, built-in inner `strict`, isolated `dontAsk`
   plus bypass lock, explicit `XAI_API_KEY`, a key-scrubbing tool shell, and no Linux procfs; no
@@ -149,11 +156,20 @@ assume `./scripts` belongs to the target repository and do not execute mappings 
   never `opm`; omp is also a supported main driver via `~/.omp/agent/skills/elves`; run-scoped
   profile isolation; Linux omits procfs and has no Codex `/proc/self/exe` view)
 
+On SIGINT, SIGTERM or timeout the Grok and omp shortcuts stop their process
+groups and observed detached children. They keep the snapshot if cleanup fails. Check the Devin receipt before any retry.
+A cancellation request does not prove a remote stop. See [shortcut recovery](references/provider-shortcuts.md#stop-a-shortcut-at-its-runner).
+
 Codex uses the `$elves` or natural-language forms above, not invented top-level `/fugu`, `/manus`,
 `/grok`, `/devin`, or `/omp` commands. Explicit invocation authorizes the provider call and any associated
 provider usage, but not merge, protected-ref, secret, or approval-bypass authority.
 
+The host checkout owns the lease store. The host verifies detached writer inactivity. See [prepared lease recovery, audit and export retries](references/cobbler-setup-recipes.md#recipe-advanced-untrusted-grok-writer-lease).
+
 ## Workflow pointers (SKILL.md owns every contract)
+
+See [host receipt commands](references/landing-authority.md) for independent
+review, strict grants and the check after cleanup.
 
 - **Default path:** one kickoff; **chat-to-work** stops at a landable PR, **chat-to-land** merges
   only with explicit authorization; the default worker is a separate
@@ -191,20 +207,26 @@ provider usage, but not merge, protected-ref, secret, or approval-bypass authori
 - **Worker failure recovery:** transient provider errors back off and resume without consuming
   the re-drive budget; workers keep an untracked progress ledger under `.elves/runtime/`
   (SKILL.md Worker failure recovery). See that rule for saved Codex usage resets on Lantern teams.
+  See [driver and runtime recovery duties](references/autonomy-guide.md#who-checks-recovery).
 - **Confidence-guided review:** attach the terminal full-run
   `review_context.review_prompt_block` verbatim, or derive the identical table from native
   `Confidence:` trailers; Claude Code/Codex semantics are identical
   (`references/review-subagent.md`; `references/host-parity.md`)
 - **Driver and helper teams:** `team` and `team-lanes` use optional Lantern callbacks,
-  independent proposals, contributor exclusion, and persistent writer gates. Canonical
+  independent proposals, contributor exclusion, and persistent writer gates.
+  Use `team resolve-delivery` for a verified local abandonment. Only helper
+  credentials can use `team-report`. Canonical
   contract: `references/agent-teams.md`; no separate Codex workflow.
 - **Parallel lanes (Parallelves):** serial default; `worker.parallel=auto` is recommend-only and
   nothing auto-launches (`references/parallelves.md`; SKILL.md Parallel lanes)
 - **Prewalk:** exact-session guide→execution continuity only; a cold packet handoff is not prewalk,
-  and post-edit cold fallback is forbidden (`references/prewalk.md`; SKILL.md Exact-session prewalk)
+  and post-edit cold fallback is forbidden. See `references/prewalk.md` and SKILL.md
+  Exact-session prewalk for execution proof and driver handling of compaction.
 - **Worktree lifecycle:** One run owns one branch and one checkout; staging records
   `worktree_path`; post-merge teardown uses the separate gc helper
-  (`./scripts/preflight.sh --gc-worktrees`)
+  (`./scripts/preflight.sh --gc-worktrees`). Follow SKILL.md step 9 for owner release
+  at the exact tip, hidden edits, ignored evidence, remote history and the
+  conditions for preserving offline registrations.
 - **Unattended:** gates and helper subprocesses run with closed stdin and explicit timeouts
   (`references/autonomy-guide.md`)
 - **Public API surface snapshots:** optional regression evidence; `required: true` only by

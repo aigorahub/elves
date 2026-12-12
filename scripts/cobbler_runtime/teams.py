@@ -15,7 +15,7 @@ import sys
 from typing import Any
 
 from .schema import ValidationIssue
-from .storage import atomic_write_json
+from .storage import StorageError, atomic_write_json, guard_repo_path
 from .team_callbacks import CallbackAdapter, CHECKPOINTS, validate_callback
 
 ROLES = ('lead', 'proposer', 'investigator', 'implementer', 'critic', 'reviewer')
@@ -25,10 +25,26 @@ CONTRIBUTORS = frozenset(ROLES) - {'reviewer'}
 _SESSION_LOCKS = threading.local()
 
 
+def _session_locks(target):
+    # Reuse any existing lock directory so an upgrade cannot split active writers.
+    old = guard_repo_path(target.parent, Path(".elves/runtime/team-session-locks"))
+    if old.exists():
+        return old
+    for parent in target.parents:
+        if (parent / ".git").exists():
+            # Git metadata stays outside the clean checkout, including linked worktrees.
+            directory = subprocess.check_output(
+                ["git", "rev-parse", "--absolute-git-dir"], cwd=parent,
+                stdin=subprocess.DEVNULL, text=True, timeout=10,
+            ).rstrip("\n")
+            return guard_repo_path(Path(directory), Path("elves/runtime/team-session-locks"))
+    return old
+
+
 @contextmanager
 def session_lock(path):
     """Serialize canonical session changes across processes and nested callers."""
-    target = Path(os.path.abspath(path))
+    target = Path(path).parent.resolve(strict=True) / Path(path).name
     lock_key = str(target)
     held = getattr(_SESSION_LOCKS, 'held', None)
     if held is None:
@@ -41,7 +57,7 @@ def session_lock(path):
         finally:
             held[lock_key] -= 1
         return
-    directory = target.parent / '.elves/runtime/team-session-locks'
+    directory = _session_locks(target)
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     lock_path = directory / (hashlib.sha256(lock_key.encode()).hexdigest() + '.sqlite3')
     if lock_path.is_symlink():
@@ -60,6 +76,48 @@ def session_lock(path):
     finally:
         held.pop(lock_key, None)
         connection.close()
+
+
+def save_session(path, document, *, repo_root):
+    target = guard_repo_path(repo_root, path)
+    if str(target) not in getattr(_SESSION_LOCKS, "held", {}):
+        raise StorageError("session_unlocked", "Lock the session before loading or saving it")
+    atomic_write_json(target, document, repo_root=repo_root)
+
+
+def session_object(pairs):
+    value = {}
+    for key, child in pairs:
+        if key in value:
+            raise ValueError(f"duplicate JSON object key: {key}")
+        value[key] = child
+    return value
+
+
+@contextmanager
+def session_update(path, *, repo_root=None, create=False):
+    """Hold the canonical lock across validation and every explicit checkpoint."""
+    path = Path(path).expanduser()
+    if repo_root is None:
+        repo_root, path = path.parent, Path(path.name)
+    target = guard_repo_path(repo_root, path)
+    try:
+        with session_lock(target):
+            if create and not target.exists():
+                session = {}
+            else:
+                if not target.is_file() or target.is_symlink():
+                    raise ValueError("Session must be a regular file")
+                session = json.loads(target.read_text(encoding="utf-8"), object_pairs_hook=session_object)
+                if not isinstance(session, dict):
+                    raise ValueError("Session must contain a JSON object")
+
+            def save(updated=session):
+                save_session(target, updated, repo_root=repo_root)
+
+            yield session, save
+    except (sqlite3.Error, subprocess.SubprocessError) as exc:
+        raise StorageError("session_lock_failed", str(exc)) from exc
 
 
 def canonical_root(session, supplied=None):
@@ -130,14 +188,32 @@ def contributor(session, agent, role):
 
 
 def reviewer_check(session, reviewer, *, head=None, require_report=False):
+    # Landing receipts use this check for solo runs too. Both writer stores
+    # can exist independently of the optional team ledger.
+    candidate = identity(reviewer)
+    if session.get('worktree_path'):
+        from .leases import LeaseStore
+        from .team_lanes import writer_record
+        root = canonical_root(session)
+        leases = LeaseStore.open_readonly(root)
+        if leases.root.exists() and any(row.session_id == key(candidate)
+                                        for row in leases.list_leases_strict()):
+            issue('team_reviewer_contributor', 'A lease writer cannot review its own work')
+        if session.get('run_id') and (root / '.git').exists():
+            git_dir, record = writer_record(root, session['run_id'], key(candidate))
+            if guard_repo_path(git_dir, record).exists():
+                issue('team_reviewer_contributor', 'A standalone lane writer cannot review its own work')
     if 'team' not in session:
         return {'independent': True, 'team_enabled': False}
     team = team_block(session)
-    candidate = identity(reviewer)
     authors = team['contributors']
+    if any(run.get('state') not in ('complete', 'cancelled') for run in team.get('discussion_runs', {}).values()):
+        issue('team_discussion_pending', 'Recover interrupted discussion identities before review')
     if key(team['driver']) not in [key(row) for row in authors]:
         issue('team_driver_missing', 'Contributor ledger must include the driver')
-    if candidate.get('execution_id') and any(row.get('execution_id') == candidate['execution_id'] for row in team.get('contributor_executions', [])):
+    executions = team.get('contributor_executions', [])
+    if candidate.get('execution_id') and any(row.get('execution_id') == candidate['execution_id']
+                                             for row in (*authors, *executions)):
         issue('team_reviewer_contributor', 'A contributing execution cannot review its own work')
     if candidate['session_id'] in team.get('unqualified_contributor_sessions', []):
         issue('team_reviewer_contributor', 'A launched contributor session cannot be its independent reviewer')
@@ -177,7 +253,7 @@ def readiness_check(session, head):
     if session.get('team_callback'):
         adapter = callback_for(session, canonical_root(session))
         states = adapter.status()
-        if any(row['status'] != 'stored' for row in states['outbox']) or any(row['status'] != 'consumed' for row in states['inbox']):
+        if any(row['status'] not in ('stored', 'resolved') for row in states['outbox']) or any(row['status'] != 'consumed' for row in states['inbox']):
             issue('team_callback_pending', 'Consume pending reports and reconcile outgoing reports before readiness')
 
 
@@ -205,7 +281,7 @@ def read_json(path):
     try:
         if target.is_symlink() or not target.is_file() or target.stat().st_size > 1024 * 1024:
             issue('team_input_invalid', 'Team input must be a bounded regular JSON file')
-        value = json.loads(target.read_text())
+        value = json.loads(target.read_text(), object_pairs_hook=session_object)
     except (OSError, ValueError) as exc:
         issue('team_input_invalid', f'Cannot read team JSON input {target}: {exc}')
     if not isinstance(value, dict):
@@ -356,17 +432,50 @@ def helper_packet(session, task_id, root):
     return '\n'.join(lines) + '\n'
 
 
-def _run(args):
+def _record_phase(session, phase, evidence):
+    team = team_block(session)
+    for lane in evidence.get('lane_results', []):
+        if lane.get('process_launched') and lane.get('native_session_id'):
+            model = lane.get('actual_model') or lane.get('requested_model')
+            if model:
+                contributor(session, {'kind': lane['adapter'], 'session_id': lane['native_session_id'], 'model': model}, 'proposer' if phase == 'proposals' else 'critic')
+            else:
+                team.setdefault('unqualified_contributor_sessions', []).append(lane['native_session_id'])
+        if lane.get('process_launched') and lane.get('execution_id'):
+            team.setdefault('contributor_executions', []).append({'execution_id':lane['execution_id'], 'adapter':lane['adapter'], 'model':lane.get('actual_model'), 'artifact_dir':lane.get('artifact_dir')})
+
+
+def _recover_discussion(root, session, discussion_id, run, decision):
+    # A phase file can survive a stop before the canonical session replacement.
+    directory = root / '.elves/runtime/team-discussions' / hashlib.sha256(discussion_id.encode()).hexdigest()
+    for phase in ('proposals', 'critique'):
+        path = guard_repo_path(root, directory / (phase + '.json'))
+        if phase not in run['phases'] and path.exists():
+            evidence = read_json(path)
+            _record_phase(session, phase, evidence)
+            run['phases'][phase] = {'artifact': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest(),
+                                    'ok': evidence.get('ok')}
+    recovered = decision.get('contributors', [])
+    if not isinstance(recovered, list) or (run['state'] == 'running' and not recovered
+                                           and decision.get('no_other_launches') is not True):
+        issue('team_discussion_resolution', 'Identify the remaining sessions or verify no other launches')
+    for agent in recovered:
+        contributor(session, agent, agent.get('role', 'critic') if isinstance(agent, dict) else 'critic')
+        if agent.get('execution_id'):
+            # The session may already be listed for another contribution.
+            executions = team_block(session).setdefault('contributor_executions', [])
+            if not any(row.get('execution_id') == agent['execution_id'] for row in executions):
+                executions.append({'execution_id': agent['execution_id'], 'adapter': agent['kind'],
+                                   'model': agent['model']})
+
+
+def _run(args, session, save_session_state):
     try:
         root = Path(args.repo_root).resolve()
-        session_path = Path(args.session)
-        if not session_path.is_absolute():
-            session_path = root / session_path
-        session = read_json(session_path)
         action = args.team_action
         data = read_json(args.input) if args.input else None
         save = False
-        if action not in ('init', 'configure-callback', 'post', 'retry', 'checkpoint', 'consume', 'callback-status', 'reconcile', 'inspect', 'status', 'route'):
+        if action not in ('init', 'configure-callback', 'post', 'retry', 'checkpoint', 'consume', 'callback-status', 'reconcile', 'resolve-delivery', 'inspect', 'status', 'route'):
             checkpoint_guard(root, 'before-review' if action in ('check-reviewer','record-review','brainstorm') else 'batch-boundary', session=session)
         if action in ('init', 'configure-callback'):
             if session.get('worktree_path') is not None:
@@ -466,16 +575,18 @@ def _run(args):
             payload = reviewer_check(session, data.get('identity'))
             if data.get('head') != head or data.get('clean') is not True:
                 issue('team_review_incomplete', 'Review must be clean at the current commit')
-            artifact = Path(data.get('artifact', '')).resolve()
-            if not artifact.is_file() or artifact.stat().st_size > 1024 * 1024:
-                issue('team_review_artifact', 'Review requires a bounded report artifact')
-            session['team']['review'] = {**data, 'artifact': str(artifact), 'sha256': hashlib.sha256(artifact.read_bytes()).hexdigest()}
-            save = True
+            from .landing_receipts import Receipts, checked_review
+            review = checked_review(session, data, head, new=True)
+            receipts = Receipts(root, session, args.session)
+            receipts.write("review", review)
+            payload["receipt"] = str(receipts.path("review"))
         elif action == 'discussion-resolve':
             team = team_block(session)
             run_state = team.get('discussion_runs', {}).get(args.discussion_id)
             if not run_state or run_state.get('state') in ('complete', 'cancelled') or data.get('outcome') != 'cancelled' or not data.get('evidence'):
                 issue('team_discussion_resolution', 'Cancel an incomplete discussion only after recording process and result reconciliation evidence')
+            canonical_root(session, root)
+            _recover_discussion(root, session, args.discussion_id, run_state, data)
             run_state.update(state='cancelled', resolution=data)
             payload, save = run_state, True
         elif action == 'brainstorm':
@@ -494,36 +605,34 @@ def _run(args):
             if discussion_id in runs:
                 issue('team_discussion_exists', 'Discussion already exists; inspect stored phase evidence and resume exact adapter sessions before starting another round')
             runs[discussion_id] = {'state': 'running', 'task': args.task, 'routes': selections, 'phases': {}}
-            atomic_write_json(session_path, session, repo_root=root)
+            save_session_state()
             def save_phase(phase, evidence):
                 artifact = root / '.elves/runtime/team-discussions' / hashlib.sha256(discussion_id.encode()).hexdigest() / (phase + '.json')
                 atomic_write_json(artifact, evidence, repo_root=root)
                 runs[discussion_id]['phases'][phase] = {'artifact':str(artifact), 'sha256':hashlib.sha256(artifact.read_bytes()).hexdigest(), 'ok':evidence.get('ok')}
-                for lane in evidence.get('lane_results', []):
-                    if lane.get('process_launched') and lane.get('native_session_id'):
-                        model = lane.get('actual_model') or lane.get('requested_model')
-                        if model:
-                            contributor(session, {'kind': lane['adapter'], 'session_id': lane['native_session_id'], 'model': model}, 'proposer' if phase == 'proposals' else 'critic')
-                        else:
-                            team.setdefault('unqualified_contributor_sessions', []).append(lane['native_session_id'])
-                    if lane.get('process_launched') and lane.get('execution_id'):
-                        team.setdefault('contributor_executions', []).append({'execution_id':lane['execution_id'], 'adapter':lane['adapter'], 'model':lane.get('actual_model'), 'artifact_dir':lane.get('artifact_dir')})
-                atomic_write_json(session_path, session, repo_root=root)
+                _record_phase(session, phase, evidence)
+                save_session_state()
             payload = brainstorm(lanes, repo_root=root, task=args.task, progress=save_phase)
             runs[discussion_id]['state'] = 'complete' if payload['ok'] else 'needs-reconciliation'
             save = True
         else:
             adapter = callback_for(session, root)
-            if action == 'post': payload = adapter.post(data)
+            if action in ('consume', 'reconcile', 'resolve-delivery') and driver_parked(session, root):
+                issue('team_callback_unsafe_checkpoint', 'Wait for driver control before deciding a delivery')
+            if action == 'resolve-delivery':
+                if identity(data.get('driver')) != identity(team_block(session)['driver']):
+                    issue('team_driver_required', 'Only the exact team driver can abandon delivery')
+                payload = adapter.resolve_delivery(args.message_id, data, run_id=session['run_id'])
+            elif action == 'post': payload = adapter.post(data)
             elif action == 'retry': payload = adapter.retry(args.message_id)
             elif action == 'checkpoint': payload = adapter.checkpoint(args.checkpoint, parked=driver_parked(session, root))
             elif action == 'consume': payload = adapter.consume(args.message_id, data)
             elif action == 'callback-status': payload = adapter.status()
             elif action == 'inspect': payload = adapter.call('inspect', '--actor', adapter.config['actor_credential'], '--message-id', args.message_id)
-            elif action == 'reconcile': payload = adapter.call('reconcile', '--actor', adapter.config['actor_credential'], '--message-id', args.message_id, '--outcome', args.outcome)
+            elif action == 'reconcile': payload = adapter.reconcile(args.message_id, args.outcome)
             else: issue('team_action', 'Unknown team action')
         if save:
-            atomic_write_json(session_path, session, repo_root=root)
+            save_session_state()
         return payload, (0 if payload.get('ok', True) else 1)
     except (ValidationIssue, OSError, ValueError, TypeError) as exc:
         return {'error': getattr(exc, 'code', 'team_failed'), 'message': str(exc)}, 1
@@ -537,11 +646,11 @@ def run(args):
         from .storage import guard_repo_path
         target = guard_repo_path(Path(args.repo_root), target)
         args.session = str(target)
-        with session_lock(target):
-            payload, code = _run(args)
+        with session_update(target, repo_root=root) as transaction:
+            payload, code = _run(args, *transaction)
         print(json.dumps({'ok':code == 0,'result':payload},sort_keys=True))
         return code
-    except (ValidationIssue, OSError, sqlite3.Error, ValueError) as exc:
+    except (StorageError, ValidationIssue, OSError, sqlite3.Error, ValueError) as exc:
         print(json.dumps({'ok':False,'error':getattr(exc,'code','team_session_failed'),'message':str(exc)}))
         return 1
 
@@ -549,17 +658,17 @@ def run(args):
 def add_parser(sub):
     parser = sub.add_parser('team', help='Driver helpers, independent proposals, and optional Lantern callbacks')
     actions = parser.add_subparsers(dest='team_action', required=True)
-    for action in ('init','configure-callback','status','add-helper','helper-state','check-reviewer','record-review','brainstorm','post','retry','checkpoint','consume','callback-status','reconcile','inspect','route','discussion-resolve','helper-packet'):
+    for action in ('init','configure-callback','status','add-helper','helper-state','check-reviewer','record-review','brainstorm','post','retry','checkpoint','consume','callback-status','reconcile','inspect','resolve-delivery','route','discussion-resolve','helper-packet'):
         p = actions.add_parser(action)
         p.add_argument('--repo-root', default='.')
         p.add_argument('--session', default='.elves-session.json')
-        p.add_argument('--input', required=action in ('init','configure-callback','add-helper','helper-state','check-reviewer','record-review','post','consume','discussion-resolve'))
+        p.add_argument('--input', required=action in ('init','configure-callback','add-helper','helper-state','check-reviewer','record-review','post','consume','resolve-delivery','discussion-resolve'))
         p.add_argument('--json', action='store_true')
         if action == 'add-helper': p.add_argument('--max-helpers', type=int, choices=range(1,9), default=3)
         if action == 'discussion-resolve': p.add_argument('--discussion-id', required=True)
         if action in ('helper-state','helper-packet'): p.add_argument('--task-id', required=True)
         if action == 'helper-packet': p.add_argument('--output', required=True)
-        if action in ('retry','consume','reconcile','inspect'): p.add_argument('--message-id', required=True)
+        if action in ('retry','consume','reconcile','inspect','resolve-delivery'): p.add_argument('--message-id', required=True)
         if action == 'reconcile': p.add_argument('--outcome', required=True, choices=('consumed','retry'))
         if action == 'checkpoint': p.add_argument('--checkpoint', required=True, choices=CHECKPOINTS)
         if action == 'route':
