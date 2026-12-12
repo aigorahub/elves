@@ -5,6 +5,7 @@ import contextlib
 import concurrent.futures
 import os
 import threading
+import hashlib
 import io
 import json
 import subprocess
@@ -92,7 +93,10 @@ class SharedRefsTests(unittest.TestCase):
     def test_missing_identity_is_terminal_and_distinct_run_binds_source(self):
         self.git(self.repo, "config", "--unset", "user.email")
         script = self.root / "local.py"
-        script.write_text('print(1)\n')
+        def provider(session):
+            event = json.dumps({"type": "thread.started", "thread_id": session})
+            script.write_text(f"print({event!r})\\n")
+        provider("fixture-source")
         packet = self.root / "packet.md"
         packet.write_text("input")
         spec = worker.NativeWorkerSpec(host="codex", profile="codex", effort="high",
@@ -111,10 +115,18 @@ class SharedRefsTests(unittest.TestCase):
         second = launch("continued", source_run_id="first")
         self.assertEqual(second["source_run_id"], "first")
         self.assertEqual(second["source_session_id"], "fixture-source")
+        self.assertEqual(second["source_state_sha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(second["original_run_id"], "first")
+        self.assertEqual(second["source_branch"], "feature/a")
+        self.assertEqual(second["observed_session_id"], "fixture-source")
         self.assertEqual(second["run_id"], "continued")
         self.assertEqual(second["assigned_branch"], "feature/a")
         self.assertEqual(worker.follow_native_worker(self.repo, "continued", output=io.StringIO(),
                                                      timeout_seconds=5)["status"], "complete")
+        provider("foreign-session")
+        launch("wrong", source_run_id="first")
+        wrong = worker.follow_native_worker(self.repo, "wrong", output=io.StringIO(), timeout_seconds=5)
+        self.assertEqual(wrong["failure_reason"], "native_worker_session_mismatch")
         self.assertEqual(original, worker.native_worker_paths(self.repo, "first")[0].read_bytes())
 
     def test_second_launch_from_linked_worktree_is_refused(self):

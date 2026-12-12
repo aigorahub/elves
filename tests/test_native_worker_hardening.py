@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -352,6 +353,12 @@ class SupervisorRobustnessTests(unittest.TestCase):
             with mock.patch.object(native_worker, "_process_identity_matches", side_effect=[False, False]):
                 self.assertEqual(native_worker.native_worker_status(repo, "lost")["status"], "failed")
             self.assertEqual(json.loads(path.read_text())["failure_reason"], "supervisor_and_child_identity_lost")
+            self._state_file(repo, {"run_id": "orphan", "status": "running",
+                                    "supervisor_pid": 999999999, "pid": 42})
+            with mock.patch.object(native_worker, "_process_identity_matches", side_effect=[False, True]):
+                live = native_worker.native_worker_status(repo, "orphan")
+            self.assertTrue(live["outstanding_child"])
+            self.assertEqual(live["status"], "running")
             uncertain = {"run_id": "unknown", "status": "running", "supervisor_pid": 999999999}
             self._state_file(repo, uncertain)
             self.assertEqual(native_worker.native_worker_status(repo, "unknown")["status"], "running")
@@ -390,9 +397,15 @@ class SupervisorRobustnessTests(unittest.TestCase):
                 requested_model="fixture", separate_session=True, cwd=str(repo),
                 argv=(sys.executable, "-c", "import time; time.sleep(10)"),
                 stdin_packet=True, session_id_source="stream")
-            with mock.patch.object(native_worker, "NATIVE_IDENTITY_TIMEOUT_SECONDS", 0.5, create=True), \
+            path = native_worker.native_worker_paths(repo, "no-id")[0]
+            def after_publication():
+                # Expire the launch deadline only when there is a child to settle.
+                bound = path.is_file() and json.loads(path.read_text()).get("pid")
+                return time.monotonic() + (native_worker.NATIVE_IDENTITY_TIMEOUT_SECONDS if bound else 0)
+            with mock.patch.object(native_worker, "time", wraps=time) as clock, \
                  mock.patch.object(native_worker, "host_profile_or_none",
                                    return_value=mock.Mock(identity_from_stream_required=True)):
+                clock.monotonic.side_effect = after_publication
                 with self.assertRaises(ValidationIssue) as caught:
                     native_worker.launch_native_worker(repo_root=repo, run_id="no-id", spec=spec,
                                                        packet=packet, cli_path=SCRIPTS / "cobbler_agents.py")
