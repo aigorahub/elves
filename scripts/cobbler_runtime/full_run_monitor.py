@@ -89,6 +89,8 @@ def monitor_full_run(
                 if acknowledge_high_risk_checkpoint is not None:
                     persisted.acknowledged_high_risk_checkpoints = state.acknowledged_high_risk_checkpoints
                     persisted.pending_high_risk_checkpoint = state.pending_high_risk_checkpoint
+                    persisted.checkpoint_approvals = state.checkpoint_approvals
+                    persisted.carried_checkpoints = state.carried_checkpoints
                 if acknowledge_remote_ref_delta is not None:
                     persisted.protected_refs = state.protected_refs
                     persisted.pending_remote_ref_delta = None
@@ -238,9 +240,10 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
             and isinstance(cached_event_summary, Mapping)
         )
     partial_tail = []
+    checkpoint_bindings = {}
     def _load_events() -> tuple[list[dict[str, Any]], list[str]]:
         return _read_events(
-            events_path, partial_tail=partial_tail,
+            events_path, partial_tail=partial_tail, checkpoint_bindings=checkpoint_bindings,
             expected_session_id=session_id,
             expected_branch=state.branch,
             expected_high_risk_checkpoints=state.planned_high_risk_checkpoints,
@@ -584,11 +587,13 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
             if key in state.acknowledged_high_risk_checkpoints:
                 state.acknowledged_high_risk_checkpoints.remove(key)
         state.carried_checkpoints.clear()
-    for event in events:
-        key = event.get("checkpoint_id")
-        if (event.get("type") == "high_risk_checkpoint" and key in state.carried_checkpoints
-                and state.carried_checkpoints[key] != _checkpoint_binding(state, event)):
-            state.carried_checkpoints.pop(key)
+        state.checkpoint_approvals.clear()
+        state.acknowledged_high_risk_checkpoints.clear()
+    for key, digest in checkpoint_bindings.items():
+        existing = state.checkpoint_approvals.get(key, state.carried_checkpoints.get(key))
+        if existing is not None and existing != digest:
+            state.carried_checkpoints.pop(key, None)
+            state.checkpoint_approvals.pop(key, None)
             if key in state.acknowledged_high_risk_checkpoints:
                 state.acknowledged_high_risk_checkpoints.remove(key)
     observed_high_risk_checkpoints = list(dict.fromkeys(
@@ -606,7 +611,11 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
                 "full_run_checkpoint_ack_invalid",
                 "Checkpoint acknowledgement must match the exact pending validated event",
             )
-        authorize_ack(state, "checkpoint", checkpoint_id)
+        binding = checkpoint_bindings.get(checkpoint_id)
+        if not binding or binding != cache.get("pending_checkpoint_binding"):
+            raise ValidationIssue("full_run_checkpoint_ack_changed", "Inspect the changed checkpoint before accepting")
+        authorize_ack(state, "checkpoint", binding)
+        state.checkpoint_approvals[checkpoint_id] = binding
         state.acknowledged_high_risk_checkpoints = sorted(
             {*state.acknowledged_high_risk_checkpoints, checkpoint_id}
         )
@@ -915,6 +924,8 @@ def _monitor_once(repo_root, session_id, stale_after_seconds, acknowledge_high_r
         if pending not in unacknowledged_high_risk_checkpoints:
             pending = unacknowledged_high_risk_checkpoints[0]
         state.pending_high_risk_checkpoint = pending
+        if not events_reused:
+            cache["pending_checkpoint_binding"] = checkpoint_bindings.get(pending)
         if state.status != "stale":
             state.next_action = "driver_wake_high_risk_checkpoint"
     elif state.status == "complete":

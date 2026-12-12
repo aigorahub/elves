@@ -1849,6 +1849,7 @@ class FullRunState:
     resume_archive: dict[str, Any] | None = None
     resume_parent: str | None = None
     carried_checkpoints: dict[str, str] = field(default_factory=dict)
+    checkpoint_approvals: dict[str, str] = field(default_factory=dict)
     interruption_evidence: dict[str, Any] | None = None
     process_history: list[dict[str, Any]] = field(default_factory=list)
     exit_code: int | None = None
@@ -2040,6 +2041,7 @@ class FullRunState:
             "credential_grant_digests",
             "protected_refs",
             "carried_checkpoints",
+            "checkpoint_approvals",
         ):
             value = data.get(field_name)
             if value is not None and (not isinstance(value, dict) or not all(
@@ -4497,6 +4499,14 @@ def _archive_and_reset_resume_attempt(
     if state.driver_ack_verifier and not hmac.compare_digest(
             driver_ack_verifier(state) or "", state.driver_ack_verifier):
         raise ValidationIssue("full_run_ack_authority_required", "Restore the original driver key")
+    # Validate before the first move. A stopped writer can leave only the
+    # last record incomplete. Preserve all original bytes in the archive.
+    events, errors = _read_events(
+        _resume_file(repo_root, state, "events.jsonl"), expected_session_id=state.session_id,
+        expected_branch=state.branch, repo_root=repo_root, allow_partial_final=True,
+        expected_high_risk_checkpoints=state.planned_high_risk_checkpoints)
+    if errors:
+        raise ValidationIssue("full_run_resume_event_log_unverifiable", "; ".join(errors))
     if not state.resume_archive:
         if archive.exists() or archive.is_symlink():
             raise conflict
@@ -4530,18 +4540,19 @@ def _archive_and_reset_resume_attempt(
             moves.append((source, dest))
     for source, dest in moves:
         move_repo_regular_file(repo_root, source, dest, replace=False)
-    events, errors = _read_events(archive / "events.jsonl", expected_session_id=state.session_id,
-                                  expected_branch=state.branch, repo_root=repo_root,
-                                  expected_high_risk_checkpoints=state.planned_high_risk_checkpoints)
-    if errors:
-        raise ValidationIssue("full_run_resume_event_log_unverifiable", "; ".join(errors))
     proof = dict(state.carried_checkpoints)
     for event in events:
         if event["type"] == "high_risk_checkpoint":
-            proof[event["checkpoint_id"]] = _checkpoint_binding(state, event)
+            key = event["checkpoint_id"]
+            binding = _checkpoint_binding(state, event)
+            if binding == state.checkpoint_approvals.get(key, proof.get(key)):
+                proof[key] = binding
+            else:
+                proof.pop(key, None)
         if event["type"] == "material_scope_or_assumption_change":
             proof.clear()
     state.carried_checkpoints = {k: proof[k] for k in state.acknowledged_high_risk_checkpoints if k in proof}
+    state.checkpoint_approvals = {}
     state.resume_parent = _identity_digest(read_json(archived, repo_root=repo_root))
     state.resume_archive = None
     state.report_provenance = None
@@ -5490,6 +5501,7 @@ def _read_events(
     shared_oauth_safe_projection: bool = False,
     allow_partial_final: bool = False,
     partial_tail: list[bool] | None = None,
+    checkpoint_bindings: dict[str, str] | None = None,
     repo_root: Path | None = None,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     if repo_root is not None:
@@ -5614,6 +5626,9 @@ def _read_events(
             seen_terminal = True
         if event.get("type") == "high_risk_checkpoint":
             seen_high_risk_checkpoints.add(str(event.get("checkpoint_id")))
+            # Bind the original event before omitting text from the public view.
+            if checkpoint_bindings is not None and credential_grant_state is not None:
+                checkpoint_bindings[event["checkpoint_id"]] = _checkpoint_binding(credential_grant_state, event)
         rows.append(
             {
                 key: value
