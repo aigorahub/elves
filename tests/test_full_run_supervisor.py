@@ -7573,7 +7573,8 @@ class FullRunLifecycleTests(unittest.TestCase):
             full_run_module._prepare_resume_attempt(self.repo, failed)
 
     @mock.patch.dict(os.environ, {"ELVES_DRIVER_ACK_KEY": "fixture-only-driver-secret"})
-    def test_resume_archive_recovers_after_move_and_keeps_checkpoint(self):
+    @mock.patch.object(full_run_module, "_launch_evidence_context", return_value=(True, frozenset()))
+    def test_resume_archive_recovers_after_move_and_keeps_checkpoint(self, _auth):
         m = full_run_module
         state = self._lost_supervisor()
         root = full_run_root(self.repo, self.session)
