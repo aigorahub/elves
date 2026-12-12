@@ -95,6 +95,13 @@ user configured in the survival guide under `## Tool Configuration`.
 3. **E2E / browser** for UI flows you touched when configured (strongly recommended for UI work).
    Prefer the flows you changed, not every browser project, mid-run.
 
+Repository consistency checks keep commands, required fields and scope
+boundaries that the helpers read. Use the current release version for
+cross-file checks. Historical titles and example model versions can change.
+For workflow updates, preserve the required actions and their supported
+runtime. The version rules enforce minimum majors. Check actual `uses` steps
+and the `VERIFY_VERSION` assignment when a workflow check fails.
+
 ### Terminal / high-risk gate order
 
 Run the full project gate set (lint, typecheck, build, full test, E2E as configured), then preview

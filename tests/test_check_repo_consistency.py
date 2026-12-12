@@ -1396,7 +1396,7 @@ Cobbler
         self.assertIn("fetch-depth: 0", phrases)
         self.assertIn("--base-ref", phrases)
         self.assertIn("Unreleased", phrases)
-        self.assertIn("Development commits verify Unreleased", phrases)
+        self.assertIn('VERIFY_VERSION="Unreleased"', phrases)
         self.assertIn("scripts/release_checklist.py", phrases)
         self.assertIn("read_frontmatter_version", phrases)
         self.assertIn(
@@ -1428,21 +1428,33 @@ Cobbler
 
     def test_repo_consistency_workflow_requires_node24_action_majors(self) -> None:
         label = ".github/workflows/repo-consistency.yml"
-        phrases = self.consistency.REPO_CONSISTENCY_WORKFLOW_PHRASES[label]
+        phrases = self.consistency.WORKFLOW_ACTION_FLOORS[label]
         forbidden = self.consistency.REPO_CONSISTENCY_WORKFLOW_FORBIDDEN_PHRASES[label]
 
         self.assertIn("actions/checkout@v6", phrases)
         self.assertIn("actions/setup-python@v6", phrases)
         self.assertIn("actions/checkout@v4", forbidden)
         self.assertIn("actions/setup-python@v5", forbidden)
+        from consistency_engine import workflow_action_errors
+
+        workflow = (REPO_ROOT / label).read_text()
+        self.assertEqual(workflow_action_errors(label, workflow), [])
+        for action in ("checkout", "setup-python"):
+            stale = workflow.replace(f"actions/{action}@", f"actions/{action}@v5 # ")
+            self.assertTrue(workflow_action_errors(label, stale))
 
     def test_pages_workflow_uses_current_actions_and_publishes_only_the_guide(self) -> None:
         workflow = (REPO_ROOT / ".github" / "workflows" / "pages.yml").read_text()
 
-        self.assertIn("actions/checkout@v6", workflow)
-        self.assertIn("actions/configure-pages@v6", workflow)
-        self.assertIn("actions/upload-pages-artifact@v5", workflow)
-        self.assertIn("actions/deploy-pages@v5", workflow)
+        from consistency_engine import workflow_action_errors
+
+        label = ".github/workflows/pages.yml"
+        floors = self.consistency.WORKFLOW_ACTION_FLOORS[label]
+        for floor in ("actions/checkout@v6", "actions/configure-pages@v6",
+                      "actions/upload-pages-artifact@v5", "actions/deploy-pages@v5"):
+            self.assertIn(floor, floors)
+        self.assertEqual(workflow_action_errors(label, workflow), [])
+        self.assertTrue(workflow_action_errors(label, workflow.replace("actions/checkout@", "other@")))
         self.assertIn("path: guide", workflow)
         self.assertIn("pages: write", workflow)
         self.assertIn("id-token: write", workflow)
@@ -1469,11 +1481,15 @@ Cobbler
         original = self.consistency.read_text
         changes = {
             "SKILL.md": [("## Discovery", "## Survey the repository"),
+                         ("Default user path: one kickoff", "Start with one kickoff"),
+                         ("Work as hard as you can", "Keep working"),
                          ("same GPT-6 Astra model at `medium`", "same GPT-6.3 Astra model at `medium`")],
             "CHANGELOG.md": [("Explicit delegation route identity and Grok highest-effort default",
                               "Delegation and Grok defaults")],
-            ".github/workflows/repo-consistency.yml": [("checkout@v6", "checkout@v7"),
-                                                       ("setup-python@v6", "setup-python@v7.0.1")],
+            ".github/workflows/repo-consistency.yml": [
+                ("Development commits verify Unreleased", "Check the development version"),
+                ("checkout@v6", "checkout@v7"), ("setup-python@v6", "setup-python@v7.0.1"),
+            ],
         }
 
         def changed(path):
