@@ -1891,22 +1891,78 @@ class LocalCliRunnerTests(unittest.TestCase):
         self.assertNotIn("descendant absence", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
+    def shortcut_environment(self, root, name):
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        (root / "source").write_text("fixture")
+        subprocess.run(["git", "add", "source"], cwd=root, check=True)
+        # Supply a local stand-in for the kernel boundary. Keep the actual
+        # runner, snapshot, subprocess group and cleanup on both platforms.
+        (root / "sitecustomize.py").write_text(
+            "from cobbler_runtime import isolation as iso\n"
+            "iso.resolve_fs_sandbox_backend = lambda: None\n"
+            "iso.prepare_fs_sandbox = lambda *a, **k: ('fixture', None)\n"
+            "iso.wrap_argv_with_sandbox = lambda argv, *a, **k: argv\n"
+        )
+        return {
+            "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
+            "PYTHONPATH": f"{root}{os.pathsep}{SCRIPTS}",
+            "TMPDIR": str(root), "GROK_HOME": str(root),
+            "XAI_API_KEY": "fixture-key", "ELVES_OMP_MODEL": "xai/test",
+            f"ELVES_{name.upper()}_MAX_WAIT_SECONDS": "1",
+        }
+
+    def test_grok_signal_during_probe_stops_the_probe(self):
+        for flag in ("--help", "--version", "models"):
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                env = self.shortcut_environment(root, "grok")
+                env["ELVES_GROK_MODEL"] = "grok-4.6"
+                fake = self.make_fake(root, "grok")
+                fake.write_text(fake.read_text().replace("#!/bin/sh", f"""#!/bin/sh
+if [ "$1" = "{flag}" ]; then
+    kill -TERM "$PPID"
+    sleep 0.4
+    touch "{root}/orphan"
+    exit 0
+fi"""))
+                result = run_script("run_grok.sh", "fixture", cwd=root, env=env)
+                time.sleep(0.6)
+                self.assertFalse((root / "orphan").exists(), result.stderr)
+                self.assertEqual(result.returncode, 143, result.stderr)
+
+    def test_shortcut_cancellation_breaks_output_backpressure(self):
+        for name in ("grok", "omp"):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp).resolve()
+                env = self.shortcut_environment(root, name)
+                fake = self.make_fake(root, name)
+                fake.write_text(fake.read_text().split("printf 'unrelated-secret")[0]
+                                + f'exec "{sys.executable}" "{root}/provider.py"\n')
+                (root / "provider.py").write_text(
+                    "import os, json\nfrom pathlib import Path\n"
+                    f"Path({str(root / 'location')!r}).write_text(os.getcwd())\n"
+                    "print(json.dumps({'type':'agent_end', 'data':'x' * 2097152}), flush=True)\n"
+                )
+                env["PATH"] = f"{_SUITE_PYTHON_SHIM.name}{os.pathsep}{env['PATH']}"
+                with subprocess.Popen([str(SCRIPTS / f"run_{name}.sh"), "fixture"],
+                                      cwd=root, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE) as runner:
+                    try:
+                        import select
+                        self.assertTrue(select.select([runner.stdout], [], [], 5)[0])
+                        runner.terminate()
+                        self.assertEqual(runner.wait(timeout=2), 143)
+                    finally:
+                        runner.communicate(timeout=5)
+                self.assertFalse(Path((root / "location").read_text()).parent.exists())
+
     def test_shortcut_cancel_and_timeout_stop_descendants_and_release_snapshot(self):
         for name in ("grok", "omp"):
-            for action, code in (("TERM", 143), ("timeout", 124)):
+            for action, code in (("TERM", 143), ("timeout", 124), ("detached", 143),
+                                 ("detached_timeout", 124), ("exit", 143)):
                 with self.subTest(name=name, action=action), tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp).resolve()
-                    subprocess.run(["git", "init", "-q", str(root)], check=True)
-                    (root / "source").write_text("fixture")
-                    subprocess.run(["git", "add", "source"], cwd=root, check=True)
-                    # Supply a local stand-in for the kernel boundary. Keep the actual
-                    # runner, snapshot, subprocess group and cleanup on both platforms.
-                    (root / "sitecustomize.py").write_text(
-                        "from cobbler_runtime import isolation as iso\n"
-                        "iso.resolve_fs_sandbox_backend = lambda: None\n"
-                        "iso.prepare_fs_sandbox = lambda *a, **k: ('fixture', None)\n"
-                        "iso.wrap_argv_with_sandbox = lambda argv, *a, **k: argv\n"
-                    )
+                    env = self.shortcut_environment(root, name)
                     fake = self.make_fake(root, name)
                     fake.write_text(
                         fake.read_text().split("printf 'unrelated-secret")[0]
@@ -1916,23 +1972,21 @@ class LocalCliRunnerTests(unittest.TestCase):
                         "import os, signal, sys, time\nfrom pathlib import Path\n"
                         f"root = Path({str(root)!r})\n"
                         "(root / 'location').write_text(os.getcwd())\n"
+                        f"action = {action!r}\n"
+                        "print('diagnostic', file=sys.stderr, flush=True)\n"
+                        "if action == 'exit': os.close(1); os.close(2)\n"
                         "if os.fork() == 0:\n"
+                        "    if action.startswith('detached'): os.setsid()\n"
                         "    time.sleep(1.6)\n"
                         "    (root / 'orphan').touch()\n"
                         "    os._exit(0)\n"
-                        "print('diagnostic', file=sys.stderr, flush=True)\n"
                         "time.sleep(0.1)\n"
-                        f"if {action!r} == 'TERM': os.kill(os.getppid(), signal.SIGTERM)\n"
+                        "if action in ('TERM','detached','exit'): os.kill(os.getppid(), signal.SIGTERM)\n"
+                        "if action == 'exit': os._exit(0)\n"
                         "time.sleep(2)\n"
                     )
                     result = run_script(
-                        f"run_{name}.sh", "fixture", cwd=root, env={
-                            "PATH": f"{root}{os.pathsep}{os.environ['PATH']}",
-                            "PYTHONPATH": f"{root}{os.pathsep}{SCRIPTS}",
-                            "TMPDIR": str(root), "GROK_HOME": str(root),
-                            "XAI_API_KEY": "fixture-key", "ELVES_OMP_MODEL": "xai/test",
-                            f"ELVES_{name.upper()}_MAX_WAIT_SECONDS": "1",
-                        },
+                        f"run_{name}.sh", "fixture", cwd=root, env=env,
                     )
                     self.assertTrue((root / "location").exists(), result.stderr)
                     snapshot = Path((root / "location").read_text())
