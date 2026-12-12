@@ -272,8 +272,8 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B14-A1] A preview reports ignored evidence, active ownership and missing remote proof. Apply rechecks the exact intended path and tip. It preserves a peer at base, an ignored recovery copy, unpushed work and any ambiguous case.
-- [ ] [B14-A2] An explicitly owned clean merged checkout with verified remote history can still be reclaimed. A missing upstream alone never proves publication. Keep preview free of writes.
+- [x] [B14-A1] A preview reports ignored evidence, active ownership and missing remote proof. Apply rechecks the exact intended path and tip. It preserves a peer at base, an ignored recovery copy, unpushed work and any ambiguous case.
+- [x] [B14-A2] An explicitly owned clean merged checkout with verified remote history can still be reclaimed. A missing upstream alone never proves publication. Keep preview free of writes.
 
 ### Batch 15 [B15]: Learning edits remain reversible after interruption.
 
