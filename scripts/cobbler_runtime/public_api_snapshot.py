@@ -818,7 +818,7 @@ _CLI_INSPECTOR = textwrap.dedent(
             "const": stable_value(getattr(action, "const", None)),
             "default": stable_value(action.default),
             "dest": action.dest,
-            "flags": list(action.option_strings),
+            "flags": sorted(action.option_strings),
             "help": None if action.help is argparse.SUPPRESS else action.help,
             "nargs": stable_value(action.nargs),
             "required": bool(getattr(action, "required", False)),
@@ -859,8 +859,10 @@ _CLI_INSPECTOR = textwrap.dedent(
         command = str(path_parts[-1]) if path_parts else ""
         contracts.append(
             {
-                    "arguments": sorted(
-                        arguments,
+                    # Positionals consume argv in parser order. Only named options
+                    # can be sorted without changing the invocation contract.
+                    "arguments": [arg for arg in arguments if not arg["flags"]] + sorted(
+                        (arg for arg in arguments if arg["flags"]),
                         key=lambda item: (item["dest"], item["flags"]),
                     ),
                     "description": current.description,
@@ -1876,6 +1878,11 @@ def _cli_break_reasons(baseline_signature: str, current_signature: str) -> list[
         reasons.append("baseline argument contract is malformed")
     if len(current_arguments) != len(current.get("arguments") or []):
         reasons.append("current argument contract is malformed")
+
+    old_positions = [arg.get("dest") for arg in baseline_arguments if not arg.get("flags")]
+    new_positions = [arg.get("dest") for arg in current_arguments if not arg.get("flags")]
+    if new_positions[:len(old_positions)] != old_positions:
+        reasons.append("positional argument order changed")
 
     used_current: set[int] = set()
     current_to_baseline: dict[int, int] = {}

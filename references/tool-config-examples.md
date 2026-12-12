@@ -520,6 +520,11 @@ requirement. Never infer it from provider config, Quick Cobbler, or legacy Counc
 
 ## Public API Surface Snapshot
 
+The CLI comparison preserves positional argument order. Changing that order
+can send a value to the wrong input. Named options can move without changing
+the contract. Recapture older snapshots from their exact commits if they
+sorted positional arguments.
+
 > Use this when a run should capture consumer-facing contracts as regression evidence. Keep it
 > optional by default. `enabled: auto` should continue with `unavailable` when no credible source
 > exists; `required: true` is only valid when the survival guide explicitly opts in.

@@ -163,6 +163,13 @@ python3 scripts/cobbler_agents.py implement resume-batch \
 python3 scripts/cobbler_agents.py implement status
 ```
 
+The legacy gate records `tests_ok` separately from `report_complete`. A blocked
+or partial report, an open blocker or an unmet row fails the gate even on green
+tests. A missing report still gives the legacy warning. Only a complete report
+with evidence for the tested batch and tip can advance progress after the first
+launch hint. Printing resume arguments or gating an older batch cannot undo it.
+The host still checks acceptance.
+
 To cancel a legacy worker, stop it with the host's own process control, because Elves does not
 track legacy workers. Then gate the batch that the legacy worker was on, and resume that batch in
 the same session with the exact session id (never `latest` or `continue`):

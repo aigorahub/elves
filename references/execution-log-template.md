@@ -197,7 +197,7 @@ never renumber them afterward.
 - `[command]` → [result / exit code / summary]
 
 **Validate:** _(required for stable batch id `B#` before `status: complete`; if closing multiple
-batches, repeat a labeled section per id, e.g. `**Validate for B3:**`)_
+batches, repeat a labeled section per id, e.g. `**Validate for B3:**` or `**Validate for batch 3:**`)_
 - Evidence dir: `[scratch/batch-N/ or N/A]`
 - Lint: [PASS / FAIL (N errors)] → transcript `[path or inline summary]`
 - Typecheck: [PASS / FAIL (N errors)] → transcript `[path or inline summary]`

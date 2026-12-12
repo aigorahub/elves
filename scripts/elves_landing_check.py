@@ -115,7 +115,7 @@ MASTER_ACCEPTANCE_HEADING = re.compile(
 MARKDOWN_HEADING = re.compile(r"(?m)^(#{1,6})\s+.+$")
 STABLE_BATCH_ACCEPTANCE_ID = STABLE_BATCH_ACCEPTANCE_ID_RE
 VALIDATE_SECTION = re.compile(
-    r"(?im)^\*\*Validate(?:\s+section)?(?:\s+for\s+batch\s+(\d+))?:\*\*"
+    r"(?im)^\*\*Validate(?:\s+section)?(?:\s+for\s+(?:batch\s+|B)(\d+))?:\*\*"
 )
 MULTI_BATCH_CLOSE = re.compile(
     r"(?i)(close\s+remaining|batches?\s+\d+\s*[-–—,/&]\s*\d+|multi[\s-]?batch\s+close)"
@@ -1036,7 +1036,7 @@ def check_execution_log(
             report.error(
                 "multi_batch_close",
                 "Execution log mentions multi-batch close / close remaining without "
-                "separate `**Validate for batch N:**` sections per completed batch."
+                "separate `**Validate for batch N:**` or `**Validate for BN:**` sections per completed batch."
                 + suffix,
             )
 

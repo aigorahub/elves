@@ -396,7 +396,9 @@ def check_unit_test_modules(
     ordered = list(dict.fromkeys(module for module in modules if module))
     if not ordered:
         return True, "focused unit tests skipped (no mapped modules)"
-    proc = _run([sys.executable, "-m", "unittest", *ordered], cwd=repo_root)
+    # The union may contain long-running suites, including supervision fixtures.
+    proc = _run([sys.executable, "-m", "unittest", *ordered], cwd=repo_root,
+                timeout=_SUITE_STEP_TIMEOUT_SECONDS)
     output = (proc.stderr or "") + "\n" + (proc.stdout or "")
     summary = next(
         (
@@ -413,52 +415,19 @@ def check_unit_test_modules(
     return True, f"focused unit tests ok ({len(ordered)} modules; {summary or 'OK'})"
 
 
-def _focused_unit_modules(changed_paths: list[str]) -> list[str]:
-    """Map changed evidence to concrete test modules without broad discovery."""
-    normalized = [path.replace("\\", "/") for path in changed_paths]
-    modules: list[str] = []
-    for path in normalized:
-        if path.startswith("tests/test_") and path.endswith(".py"):
-            modules.append(path[:-3].replace("/", "."))
-        elif path.endswith(".py") and (
-            Path(path).name.startswith("test_")
-            or Path(path).name.endswith("_test.py")
-        ):
-            modules.append(path[:-3].replace("/", "."))
-        if not path.startswith("scripts/"):
-            continue
-        name = Path(path).stem
-        if name in {"audit", "leases"}:
-            modules.extend(
-                ["tests.test_cobbler_agents_leases", "tests.test_worker_cli_lifecycle"]
-            )
-        if name in {"dispatch", "dispatch_external", "dispatch_lane_attempt", "isolation"}:
-            modules.extend(
-                ["tests.test_dispatch_isolation", "tests.test_cobbler_agents_dispatch"]
-            )
-        if name == "full_run":
-            modules.append("tests.test_full_run_supervisor")
-        if name == "implement":
-            modules.append("tests.test_cobbler_agents_implement")
-        if name == "storage":
-            modules.append("tests.test_storage_isolation_git")
-        if name in {"preflight_cache", "evidence_review", "verify_repo"}:
-            modules.extend(["tests.test_architecture_evidence", "tests.test_verify_repo"])
-        if name == "cobbler_agents":
-            modules.extend(
-                [
-                    "tests.test_cobbler_agents_dispatch",
-                    "tests.test_cobbler_agents_implement",
-                    "tests.test_cobbler_agents_leases",
-                    "tests.test_cobbler_agents_sessions",
-                    "tests.test_worker_cli_lifecycle",
-                ]
-            )
-        if name in {"context", "config"}:
-            modules.append("tests.test_dispatch_isolation")
-    if not modules:
-        modules.append("tests.test_architecture_evidence")
-    return list(dict.fromkeys(modules))
+def _focused_unit_modules(changed_paths: list[str], checks: tuple[str, ...] | None = None) -> list[str]:
+    """Resolve the whole selection before deduplicating the focused gate."""
+    if checks is None:
+        from cobbler_runtime.evidence_review import plan_review
+
+        checks = plan_review(changed_paths=changed_paths).focused_checks
+    paths = [name.removeprefix("unit:") for name in checks if name.startswith("unit:tests/")]
+    for changed in changed_paths:
+        path = changed.replace("\\", "/")
+        if path.endswith(".py") and (Path(path).name.startswith("test_") or path.endswith("_test.py")):
+            paths.append(path)
+    modules = [path.removesuffix(".py").replace("/", ".") for path in paths]
+    return list(dict.fromkeys(modules)) or ["tests.test_architecture_evidence"]
 
 
 def check_installed_smokes(repo_root: Path) -> tuple[bool, str]:
@@ -1719,6 +1688,14 @@ def check_evidence_review_plan(
             )
         executed: list[str] = []
         if execute_focused:
+            # Unit labels can overlap. Execute their union once, including
+            # explicit modules selected after other non-unit gates.
+            def focused_units() -> tuple[bool, str]:
+                modules = _focused_unit_modules(paths, plan.focused_checks)
+                ok, summary = check_unit_test_modules(repo_root, modules)
+                return ok, f"{summary} modules={','.join(modules)}"
+
+            unit_gate = ("unit-focused", focused_units)
             concrete_checks = {
                 "full_unittest": ("unit-tests", lambda: check_unit_tests(repo_root)),
                 "consistency": ("consistency", lambda: check_consistency(repo_root)),
@@ -1734,30 +1711,10 @@ def check_evidence_review_plan(
                     "secret-patterns",
                     lambda: check_secret_patterns(repo_root),
                 ),
-                "isolation_smoke": (
-                    "unit-focused",
-                    lambda: check_unit_test_modules(
-                        repo_root, _focused_unit_modules(paths)
-                    ),
-                ),
-                "unit:security": (
-                    "unit-focused",
-                    lambda: check_unit_test_modules(
-                        repo_root, _focused_unit_modules(paths)
-                    ),
-                ),
-                "unit:runtime": (
-                    "unit-focused",
-                    lambda: check_unit_test_modules(
-                        repo_root, _focused_unit_modules(paths)
-                    ),
-                ),
-                "unit:focused": (
-                    "unit-focused",
-                    lambda: check_unit_test_modules(
-                        repo_root, _focused_unit_modules(paths)
-                    ),
-                ),
+                "isolation_smoke": unit_gate,
+                "unit:security": unit_gate,
+                "unit:runtime": unit_gate,
+                "unit:focused": unit_gate,
                 "compileall_scripts": ("compileall", lambda: compile_scripts(repo_root)),
                 "installed_bundle_smoke": (
                     "installed-smokes",
@@ -1770,23 +1727,11 @@ def check_evidence_review_plan(
                 "ci_workflow": ("consistency", lambda: check_consistency(repo_root)),
             }
             completed_gates: set[str] = set()
-            for raw_check in list(plan.focused_checks or [])[:8]:
+            for raw_check in plan.focused_checks:
                 name = str(raw_check)
                 mapped = concrete_checks.get(name)
                 if mapped is None and name.startswith("unit:tests/"):
-                    test_path = name.removeprefix("unit:")
-                    test_module = {
-                        "tests/test_consistency_policy.py": "tests.test_check_repo_consistency",
-                    }.get(
-                        test_path,
-                        test_path.removesuffix(".py").replace("/", "."),
-                    )
-                    mapped = (
-                        "unit-focused",
-                        lambda module=test_module: check_unit_test_modules(
-                            repo_root, [module]
-                        ),
-                    )
+                    mapped = unit_gate
                 if mapped is None:
                     return False, f"evidence-review check has no concrete runner: {name}"
                 gate_name, runner = mapped

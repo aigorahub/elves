@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from .risk_policy import (
@@ -117,6 +118,28 @@ def _digest(payload: Mapping[str, Any]) -> str:
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
 
+# These implementation files use suites with different names. Keep the plan
+# and the verifier on the same mapping instead of synthesizing import paths.
+_SCRIPT_TESTS = {
+    "audit": ("cobbler_agents_leases", "worker_cli_lifecycle"),
+    "leases": ("cobbler_agents_leases", "worker_cli_lifecycle"),
+    "full_run": ("full_run_supervisor",),
+    "implement": ("cobbler_agents_implement",),
+    "storage": ("storage_isolation_git",),
+    "preflight_cache": ("architecture_evidence", "verify_repo"),
+    "evidence_review": ("architecture_evidence", "verify_repo", "evidence_impact"),
+    "verify_repo": ("architecture_evidence", "verify_repo"),
+    "consistency_policy": ("check_repo_consistency",),
+    "consistency_engine": ("check_repo_consistency",),
+    "cobbler_agents": ("cobbler_agents_dispatch", "cobbler_agents_implement",
+                       "cobbler_agents_leases", "cobbler_agents_sessions", "worker_cli_lifecycle"),
+    "context": ("dispatch_isolation",),
+    "config": ("dispatch_isolation",),
+    **dict.fromkeys(("dispatch", "dispatch_external", "dispatch_lane_attempt", "isolation"),
+                    ("dispatch_isolation", "cobbler_agents_dispatch")),
+}
+
+
 def map_surface_to_consumers(path: str) -> tuple[str, ...]:
     """Conservative static consumer map for impact selection."""
     p = path.replace("\\", "/")
@@ -131,13 +154,11 @@ def map_surface_to_consumers(path: str) -> tuple[str, ...]:
             ]
         )
     if p.startswith("scripts/") and p.endswith(".py"):
-        name = p.rsplit("/", 1)[-1]
-        stem = name[:-3] if name.endswith(".py") else name
-        consumers.append(
-            "tests/test_check_repo_consistency.py"
-            if stem == "consistency_policy"
-            else f"tests/test_{stem}.py"
-        )
+        stem = Path(p).stem
+        consumers.extend(f"tests/test_{name}.py" for name in _SCRIPT_TESTS.get(stem, ()))
+        direct = f"tests/test_{stem}.py"
+        if (Path(__file__).resolve().parents[2] / direct).is_file():
+            consumers.append(direct)
     if p in {"SKILL.md", "AGENTS.md", "README.md"}:
         consumers.extend(
             [
@@ -172,11 +193,8 @@ def map_surface_to_consumers(path: str) -> tuple[str, ...]:
 def select_tests_for_consumers(consumers: Sequence[str]) -> tuple[str, ...]:
     tests: list[str] = []
     for c in consumers:
-        if c.startswith("tests/") and c.endswith(".py"):
+        if c.startswith("tests/") and c.endswith(".py") and Path(c).name.startswith("test_"):
             tests.append(c)
-        elif c.endswith(".py") and c.startswith("scripts/"):
-            stem = c.rsplit("/", 1)[-1][:-3]
-            tests.append(f"tests/test_{stem}.py")
     seen: set[str] = set()
     ordered: list[str] = []
     for t in tests:

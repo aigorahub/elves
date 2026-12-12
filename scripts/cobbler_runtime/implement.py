@@ -1150,7 +1150,9 @@ def launch_payload(
         state.permission_mode = perm if is_opencode else _normalize_permission(perm)
         state.executable = exe
     state.last_packet = str(Path(packet).expanduser().resolve())
-    if normalized_batch is not None:
+    # Keep the initial launch hint for legacy status readers. After that,
+    # printing argv cannot advance or undo the result of a completed gate.
+    if state.last_batch is None and normalized_batch is not None:
         state.last_batch = normalized_batch
     save_state(repo_root, state)
 
@@ -1210,7 +1212,7 @@ def resume_batch_payload(
         permission_mode=permission_mode,
         executable=executable,
         create=False,
-        batch=normalized_batch,
+        batch=None,
         effort=effort,
         check=check,
     )
@@ -1312,6 +1314,29 @@ def _read_done_report(
             return True, None, "done report is not valid JSON"
         raise _storage_issue(exc, path=path, operation="read") from exc
     return True, payload, None
+
+
+def _report_issues(report: Mapping[str, Any]) -> list[str]:
+    """Report explicit negative evidence even when the test subprocess passed."""
+    issues = []
+    status = report.get("status")
+    if status in ("blocked", "partial"):
+        issues.append(f"done report status is {status}")
+    elif status != "complete":
+        issues.append("done report has missing or invalid status")
+    if report.get("blockers"):
+        issues.append("done report lists unresolved blockers")
+    rows = report.get("acceptance")
+    if not isinstance(rows, list) or not rows:
+        issues.append("done report lacks acceptance rows")
+    else:
+        for index, row in enumerate(rows, 1):
+            if not isinstance(row, dict) or row.get("met") is not True:
+                issues.append(f"done report acceptance row {index} is unmet")
+            elif any(not isinstance(row.get(key), str) or not row[key].strip()
+                     for key in ("criterion", "evidence")):
+                issues.append(f"done report acceptance row {index} lacks a criterion or evidence")
+    return issues
 
 
 def _done_report_confidence_warnings(report: Mapping[str, Any]) -> list[str]:
@@ -1629,7 +1654,9 @@ def run_gate(
     )
     if done_warning:
         warnings.append(done_warning)
+    report_issues = _report_issues(done_report) if done_report is not None else []
     if done_report is not None:
+        warnings.extend(report_issues)
         warnings.extend(_done_report_confidence_warnings(done_report))
     if not done_present:
         warnings.append(
@@ -1637,14 +1664,26 @@ def run_gate(
         )
 
     gate_path = gates_dir(repo_root) / f"batch-{int(batch)}.json"
+    tests_ok = (
+        proc.returncode == 0
+        and counts["failed"] == 0
+        and not timed_out
+        and tested_tip is not None
+        and tip_after == tested_tip
+    )
+    # Legacy reports can be absent. A passing test alone cannot mark a batch
+    # complete, and a receipt for another commit cannot establish progress.
+    report_complete = (
+        done_report is not None and not report_issues
+        and type(done_report.get("batch")) is int and done_report["batch"] == batch
+        and tested_tip is not None and done_report.get("head") == tested_tip
+    )
+    if done_report is not None and not report_issues and not report_complete:
+        warnings.append("done report does not match the tested batch and tip")
     record = {
-        "ok": (
-            proc.returncode == 0
-            and counts["failed"] == 0
-            and not timed_out
-            and tested_tip is not None
-            and tip_after == tested_tip
-        ),
+        "ok": tests_ok and not report_issues,
+        "tests_ok": tests_ok,
+        "report_complete": report_complete,
         "action": "gate",
         "batch": int(batch),
         "tip": tested_tip,
@@ -1690,8 +1729,9 @@ def run_gate(
         ) from exc
 
     state = load_state(repo_root)
-    if state is not None:
-        state.last_batch = int(batch)
+    if (state is not None and tests_ok and report_complete
+            and (state.last_batch is None or batch > state.last_batch)):
+        state.last_batch = batch
         save_state(repo_root, state)
 
     return record
