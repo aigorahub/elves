@@ -6,16 +6,18 @@ helper from the create helper (preflight_worktree.py), which does not reuse,
 delete, or repair existing worktrees. Report mode is the default and strictly
 read-only; removal happens only with an explicit --apply and only through
 git's own guarded commands: `git worktree remove` (never --force),
-`git branch -d` (never -D), and `git worktree prune` only after at least one
-successful removal. Unregistered sibling directories are operator-owned: they
-are listed in the report and never deleted.
+`git branch -d` (never -D), and `git worktree prune` only after a successful
+removal when all remaining registrations have unchanged release evidence.
+The helper lists unregistered sibling directories and never deletes them.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -37,6 +39,8 @@ def run_git(
 ) -> subprocess.CompletedProcess[str]:
     env = os.environ.copy()
     env["GIT_OPTIONAL_LOCKS"] = "0"
+    # Local history overrides cannot prove the remote contains this tip.
+    env["GIT_GRAFT_FILE"] = os.devnull
     env["GIT_NO_REPLACE_OBJECTS"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
     env["GCM_INTERACTIVE"] = "never"
@@ -62,7 +66,7 @@ def repo_root() -> Path:
     result = run_git(["rev-parse", "--show-toplevel"])
     if result.returncode != 0:
         raise WorktreeError("Not inside a git repository.")
-    return Path(result.stdout.strip()).resolve()
+    return Path(result.stdout.removesuffix("\n")).resolve()
 
 
 def resolve_base(root: Path, base_ref: str, explicit: bool) -> str:
@@ -112,12 +116,17 @@ def parse_worktrees(root: Path) -> list[Worktree]:
     return worktrees
 
 
+def checkout_link(admin: Path) -> Path:
+    # With worktree.useRelativePaths Git anchors the backlink at the admin directory.
+    return (admin / (admin / "gitdir").read_text().removesuffix("\n")).resolve()
+
+
 def owner_record(worktree: Worktree) -> tuple[Path, dict]:
     path = worktree.path
-    admin = Path(run_git(["rev-parse", "--absolute-git-dir"], cwd=path, check=True).stdout.strip())
+    admin = Path(run_git(["rev-parse", "--absolute-git-dir"], cwd=path, check=True).stdout.removesuffix("\n"))
     if (path.resolve() != path or not (path / ".git").is_file()
             or (path / ".git").is_symlink() or admin.parent.name != "worktrees"
-            or Path((admin / "gitdir").read_text().rstrip("\n")).resolve() != path / ".git"):
+            or checkout_link(admin) != path / ".git"):
         raise WorktreeError(f"Cannot verify the linked checkout at {path}")
     # A moved path or a different checkout at the same name needs a new release.
     info = path.stat()
@@ -127,10 +136,29 @@ def owner_record(worktree: Worktree) -> tuple[Path, dict]:
     }
 
 
+def recovery_files(admin: Path) -> dict[str, str]:
+    # An offline registration can hold the only copy of a staged change or
+    # detached commit. Save the state the owner actually released.
+    hashes = {}
+    for name in ("HEAD", "index", "logs/HEAD"):
+        source = admin / name
+        if source.is_symlink():
+            raise WorktreeError(f"Unexpected link at {source}")
+        if source.exists():
+            h = hashlib.sha256()
+            with source.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(65536), b""):
+                    h.update(chunk)
+            hashes[name] = h.hexdigest()
+    return hashes
+
+
 def record_owner(worktree: Worktree, state: str) -> None:
     from cobbler_runtime.storage import StorageError, atomic_write_json
     try:
         marker, binding = owner_record(worktree)
+        if state == "released":
+            binding["recovery"] = recovery_files(marker.parent)
         atomic_write_json(marker, {**binding, "state": state}, repo_root=marker.parent)
     except (OSError, StorageError) as exc:
         raise WorktreeError(f"Cannot record checkout ownership at {worktree.path}: {exc}") from exc
@@ -141,6 +169,8 @@ def ownership_refusal(worktree: Worktree) -> str | None:
         marker, binding = owner_record(worktree)
         if not marker.is_symlink() and marker.is_file():
             owner = json.loads(marker.read_bytes())
+            if isinstance(owner, dict):
+                owner.pop("recovery", None)  # Older releases cover online checkouts only.
             if owner == {**binding, "state": "released"}:
                 return None
             if isinstance(owner, dict) and owner.get("state") == "active":
@@ -148,6 +178,30 @@ def ownership_refusal(worktree: Worktree) -> str | None:
     except (OSError, ValueError, WorktreeError):
         pass
     return "ownership unknown or release does not match this path, branch and tip"
+
+
+def hidden_edits(path: Path) -> bool:
+    # Status and worktree remove both trust these index flags. Compare the
+    # flagged files to the actual blobs without running clean filters.
+    entries = run_git(["ls-files", "-v", "--stage", "-z"], cwd=path, check=True)
+    for row in entries.stdout.split("\0"):
+        if not row or (row[0] != "S" and not row[0].islower()):
+            continue
+        header, name = row.split("\t", 1)
+        flag, mode, oid, stage = header.split()
+        try:
+            info = (path / name).lstat()
+        except FileNotFoundError:
+            if flag.upper() == "S":  # Sparse entries can have no local file.
+                continue
+            return True
+        expected = "100755" if info.st_mode & stat.S_IXUSR else "100644"
+        if stage != "0" or not stat.S_ISREG(info.st_mode) or mode != expected:
+            return True
+        blob = run_git(["hash-object", "--no-filters", "--", name], cwd=path)
+        if blob.returncode or blob.stdout.strip() != oid:
+            return True
+    return False
 
 
 def checkout_refusals(worktree: Worktree) -> list[str]:
@@ -162,8 +216,17 @@ def checkout_refusals(worktree: Worktree) -> list[str]:
         reasons.append("dirty (uncommitted or untracked changes)")
     if any(row.startswith("!! ") for row in result.stdout.split("\0")):
         reasons.append("ignored files or directories may contain recovery evidence")
+    if hidden_edits(worktree.path):
+        reasons.append("hidden edit or unverifiable assume-unchanged or skip-worktree file")
     if (worktree.path / ".elves-session.json").exists():
         reasons.append("active session record")
+    # Read the live checkout last. Status may have examined a new branch
+    # after the worktree list and release marker were read.
+    branch = run_git(["symbolic-ref", "--quiet", "HEAD"], cwd=worktree.path)
+    tip = run_git(["rev-parse", "--verify", "HEAD"], cwd=worktree.path)
+    if (branch.returncode or branch.stdout.removesuffix("\n") != "refs/heads/" + worktree.branch
+            or tip.returncode or tip.stdout.strip() != worktree.head):
+        reasons.append("checkout branch or tip changed")
     return reasons
 
 
@@ -355,6 +418,35 @@ def print_report(
         print("  (none)")
 
 
+def released_registrations_only(root: Path, base_commit: str) -> bool:
+    # Prune is global. Never invoke it while a peer or an unknown registration
+    # could also be removed. A missing directory alone proves no release.
+    common = run_git(["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                     cwd=root, check=True)
+    directory = Path(common.stdout.removesuffix("\n")) / "worktrees"
+    remaining = {item.path: item for item in parse_worktrees(root) if not item.is_main}
+    if not remaining:
+        return False
+    try:
+        for admin in directory.iterdir():
+            marker = admin / "elves-worktree-owner.json"
+            if admin.is_symlink() or marker.is_symlink() or not marker.is_file():
+                return False
+            owner = json.loads(marker.read_bytes())
+            link = checkout_link(admin)
+            tree = remaining.pop(link.parent, None)
+            if (not tree or not tree.prunable or tree.locked or not tree.branch
+                    or link.name != ".git" or tree.path.exists() or not isinstance(owner, dict)
+                    or owner.get("state") != "released" or owner.get("git_dir") != str(admin)
+                    or owner.get("path") != str(tree.path) or owner.get("branch") != tree.branch
+                    or owner.get("head") != tree.head or owner.get("recovery") != recovery_files(admin)
+                    or not is_ancestor(root, tree.head, base_commit)):
+                return False
+    except (OSError, ValueError, WorktreeError):
+        return False
+    return not remaining
+
+
 def apply_removals(root: Path, base_label: str, candidates: list[Worktree], *,
                    base_commit: str | None = None, prune_stale: bool = False) -> int:
     failures = 0
@@ -395,14 +487,7 @@ def apply_removals(root: Path, base_label: str, candidates: list[Worktree], *,
             )
         else:
             print(f"removed worktree {worktree.path}; deleted branch {worktree.branch}")
-    if removed_any and prune_stale:
-        # Git prune is global. Preserve owner evidence for inaccessible peers.
-        common = run_git(["rev-parse", "--path-format=absolute", "--git-common-dir"],
-                         cwd=root, check=True)
-        for marker in (Path(common.stdout.strip()) / "worktrees").glob("*/elves-worktree-owner.json"):
-            if not Path((marker.parent / "gitdir").read_text().rstrip("\n")).is_file():
-                print("kept stale registrations with checkout ownership evidence")
-                return failures
+    if removed_any and prune_stale and released_registrations_only(root, current_base):
         prune = run_git(["worktree", "prune"], cwd=root)
         if prune.returncode != 0:
             failures += 1

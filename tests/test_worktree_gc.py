@@ -539,6 +539,7 @@ class WorktreeGcTests(unittest.TestCase):
         dirty = self.make_merged_worktree(repo, "repo-only-dirty", "codex/only-dirty")
         (dirty / "scratch.txt").write_text("untracked\n")
         prunable = self.add_worktree(repo, "repo-stale", "codex/stale")
+        self.release(prunable)
         shutil.rmtree(prunable)
 
         result = self.run_helper(repo, "--apply")
@@ -551,6 +552,7 @@ class WorktreeGcTests(unittest.TestCase):
         repo = self.create_repo()
         candidate = self.make_merged_worktree(repo, "repo-good", "codex/good")
         prunable = self.add_worktree(repo, "repo-stale", "codex/stale")
+        self.release(prunable)
         shutil.rmtree(prunable)
 
         result = self.run_helper(repo, "--apply")

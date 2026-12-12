@@ -54,7 +54,7 @@ def repo_root() -> Path:
     result = run_git(["rev-parse", "--show-toplevel"])
     if result.returncode != 0:
         raise WorktreeError("Not inside a git repository.")
-    return Path(result.stdout.strip()).resolve()
+    return Path(result.stdout.removesuffix("\n")).resolve()
 
 
 def ensure_clean(root: Path) -> None:

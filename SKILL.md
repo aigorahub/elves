@@ -152,7 +152,10 @@ opt-in for the current PR.
    for a read-only report. Add `--apply` to remove. The separate gc helper rechecks the
    release and removes only clean, fully merged, fully pushed worktrees. Ignored files,
    unresolved ownership or a remote target that cannot confirm the local base prevent
-   removal. A missing feature upstream gives no proof of publication.
+   removal. The helper checks tracked edits hidden by index flags and ignores local
+   grafts. A missing feature upstream gives no proof of publication. Unscoped cleanup
+   can prune after a removal only if every remaining linked registration is offline
+   with a matching owner release, tip, index and reflog. Keep older offline records.
 
 Active-run land-pr **grants driver authorization** without bypassing or restarting readiness.
 See `references/landing-authority.md`.
