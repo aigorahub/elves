@@ -404,6 +404,12 @@ print(json.dumps(reply))
             self.assertEqual(recovered.checkpoint("before-readiness")["messages"], [])
         with self.subTest(state="decided"):
             self.assertEqual({r["status"] for r in recovered.status()["inbox"]}, {"consumed"})
+        import hashlib
+        artifact = root / "review.md"
+        artifact.write_text("PASS @ " + "a" * 40)
+        state["team"]["review"] = {"identity": REVIEWER, "head": "a" * 40, "clean": True,
+                                   "artifact": str(artifact), "sha256": hashlib.sha256(artifact.read_bytes()).hexdigest()}
+        readiness_check(state, "a" * 40)
         self.assertEqual((mailbox / "calls").read_text().splitlines().count("ack"), 1)
 
     def test_ambiguous_send_persists_id_and_retry_uses_same_content(self):

@@ -16,7 +16,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 import uuid
 
 from .parallel_lanes import validate_lane_partition
@@ -39,7 +39,10 @@ def identity(session: str, kind: str, model: str) -> dict[str, str]:
     return result
 
 
-def _git(path: str | Path, *args: str, codes: tuple[int, ...] = (0,)) -> str:
+def _git(path: str | Path, *args: str, codes: tuple[int, ...] = (0,),
+         before_spawn: Callable[[], None] | None = None) -> str:
+    if before_spawn is not None:
+        before_spawn()
     try:
         result = subprocess.run(
             ["git", "-C", str(path), *args], stdin=subprocess.DEVNULL,
@@ -120,6 +123,10 @@ def _log_digest(entries):
 def _prove_unapplied(state, lane, head):
     driver, reservation = state["driver"], lane["integration"]
     repo, base = driver["worktree"], reservation["driver_head"]
+    # A surviving child or an expired merge/reset pair can leave the old log
+    # intact. Older reservations have no proof that dispatch never started.
+    _require(reservation.get("merge_started") is False, "reconcile_ambiguous",
+             "Git may have started. Preserve the reservation and prove the exact merge.")
     log = _driver_log(driver)
     reason = "Cannot prove an intact driver history without the reserved integration."
     _require(log and log[0] == head and reservation["lane_head"] == lane["result_head"]
@@ -534,7 +541,7 @@ class LaneStore:
     def integrate(self, *, actor: dict[str, str], lane_id: str) -> dict[str, Any]:
         with self._transaction() as (db, state):
             self._driver(state, actor)
-            reservation = {**self._gate(state, lane_id), "id": str(uuid.uuid4())}
+            reservation = {**self._gate(state, lane_id), "id": str(uuid.uuid4()), "merge_started": False}
             lane = state["lanes"][lane_id]
             log = _driver_log(state["driver"])
             if log:
@@ -546,9 +553,7 @@ class LaneStore:
             self._save(db, state)
         # Persist before touching Git. Failure or process death leaves a visible
         # reservation. Another invocation must reconcile, never retry blindly.
-        # Do not let a concurrent reconciliation release the reservation
-        # between the final check and Git taking ownership of the merge.
-        with self._transaction() as (_, state):
+        with self._transaction() as (db, state):
             self._driver(state, actor)
             lane = self._lane(state, lane_id)
             _require(lane["status"] == "integrating" and lane["integration"] == reservation,
@@ -557,7 +562,16 @@ class LaneStore:
             _require(current["head"] == reservation["driver_head"],
                      "branch_drift", "The driver changed after the integration reservation.")
             self._result(lane, driver["common"])
-            _git(worktree, "merge", "--no-ff", "--no-edit", reservation["lane_head"])
+
+            def mark_started():
+                # Commit before handing control to Git. A crash can release
+                # SQLite's lock while the merge child continues to run.
+                lane["integration"]["merge_started"] = True
+                self._save(db, state)
+                db.commit()
+
+            _git(worktree, "merge", "--no-ff", "--no-edit", reservation["lane_head"],
+                 before_spawn=mark_started)
         return self.reconcile(actor=actor, lane_id=lane_id, outcome="integrated")
 
     def reconcile(self, *, actor: dict[str, str], lane_id: str, outcome: str,

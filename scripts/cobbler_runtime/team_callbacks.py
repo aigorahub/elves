@@ -141,7 +141,9 @@ class CallbackAdapter:
             row = db.execute('SELECT message,status FROM outbox WHERE id=?', (mid,)).fetchone()
         if not row:
             raise fail('team_callback_message_missing', 'No persisted message has this ID')
-        if row[1] in ('stored', 'resolved'):
+        # Explicit retry asks for the current protocol receipt using the
+        # original idempotency key. A local abandonment must never post again.
+        if row[1] == 'resolved':
             return {'message_id': mid, 'status': row[1], 'duplicate': True}
         self.probe()
         fd, filename = tempfile.mkstemp(prefix='elves-message-', suffix='.json')
@@ -153,7 +155,9 @@ class CallbackAdapter:
                 raise fail('team_callback_receipt', 'Callback did not return a storage receipt for the expected message')
             delivery = result['status']
             with self.db() as db:
-                db.execute("UPDATE outbox SET status=? WHERE id=? AND status NOT IN ('resolved','stored')", ('stored' if delivery in ('queued','claimed','stored','consumed') else delivery, mid))
+                status = 'stored' if delivery in ('queued','claimed','stored','consumed') else delivery
+                db.execute("UPDATE outbox SET status=? WHERE id=? AND status IN (?, 'stored')",
+                           (status, mid, row[1]))
             if delivery in ('expired','unresolved','retired'):
                 raise fail('team_callback_delivery_incomplete', 'Message is ' + delivery + '; inspect and resolve it before readiness')
             return result
@@ -240,6 +244,27 @@ class CallbackAdapter:
         # reconciliation is explicit and does not repeat the host action.
         return self._ack(mid, message['receipt'])
 
+    def reconcile(self, mid: str, outcome: str) -> dict[str, Any]:
+        if outcome == 'consumed':
+            # An expired claim may never have reached consume. Save the
+            # operator's disposition first, preserving any earlier decision.
+            with self.db() as db:
+                db.execute('BEGIN IMMEDIATE')
+                row = db.execute('SELECT status FROM inbox WHERE id=?', (mid,)).fetchone()
+                if row == ('consumed',):
+                    return {'message_id': mid, 'status': 'consumed', 'duplicate': True}
+                if row == ('received',):
+                    decision = json.dumps({'outcome': outcome, 'source': 'reconcile'}, sort_keys=True)
+                    db.execute("UPDATE inbox SET status='decided',result=? WHERE id=?", (decision, mid))
+        reply = self.call('reconcile', '--actor', self.config['actor_credential'],
+                          '--message-id', mid, '--outcome', outcome)
+        if outcome == 'consumed':
+            if reply.get('message_id') != mid or reply.get('status') != 'consumed' or reply.get('ok') is False:
+                raise fail('team_callback_receipt', 'Expected confirmation for the reconciled message')
+            with self.db() as db:
+                db.execute("UPDATE inbox SET status='consumed' WHERE id=? AND status='decided'", (mid,))
+        return reply
+
     def status(self):
         with self.db() as db:
             outgoing = []
@@ -259,7 +284,11 @@ def report_command(args):
     """Scoped helper transport. Does not load or mutate the driver session."""
     try:
         from .teams import read_json
-        adapter = CallbackAdapter(read_json(args.config), Path(args.runtime))
+        config = validate_callback(read_json(args.config))
+        actor = read_json(config['actor_credential']).get('actor')
+        if not isinstance(actor, dict) or actor.get('role') != 'helper':
+            raise fail('team_helper_credential', 'Use a helper credential for team-report')
+        adapter = CallbackAdapter(config, Path(args.runtime))
         action = args.report_action
         if action == 'post':
             payload = adapter.post(read_json(args.input))
@@ -274,7 +303,7 @@ def report_command(args):
         elif action == 'inspect':
             payload = adapter.call('inspect','--actor',adapter.config['actor_credential'],'--message-id',args.message_id)
         elif action == 'reconcile':
-            payload = adapter.call('reconcile','--actor',adapter.config['actor_credential'],'--message-id',args.message_id,'--outcome',args.outcome)
+            payload = adapter.reconcile(args.message_id, args.outcome)
         else:
             payload = adapter.probe()
         print(json.dumps({'ok':True,'result':payload},sort_keys=True))

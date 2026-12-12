@@ -212,7 +212,8 @@ review, strict grants and the check after cleanup.
   (`references/review-subagent.md`; `references/host-parity.md`)
 - **Driver and helper teams:** `team` and `team-lanes` use optional Lantern callbacks,
   independent proposals, contributor exclusion, and persistent writer gates.
-  Use `team resolve-delivery` for a verified local abandonment. Canonical
+  Use `team resolve-delivery` for a verified local abandonment. Only helper
+  credentials can use `team-report`. Canonical
   contract: `references/agent-teams.md`; no separate Codex workflow.
 - **Parallel lanes (Parallelves):** serial default; `worker.parallel=auto` is recommend-only and
   nothing auto-launches (`references/parallelves.md`; SKILL.md Parallel lanes)

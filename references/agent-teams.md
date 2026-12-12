@@ -161,7 +161,9 @@ The sender stores the message ID and content before calling Lantern. Messages
 are limited to 64 KiB. Expired, unresolved, or retired deliveries remain blocked
 until the driver inspects and resolves the outcome. A timeout
 keeps that ID. `team callback-status` lists pending IDs. `team retry --message-id ID`
-reuses the exact message. A storage receipt proves storage only.
+sends the same ID and bytes to get the current receipt, even after storage.
+The recipient may have consumed the message or the delivery may have expired.
+A local abandonment stops retries.
 
 After checking the external effect, the driver can use
 `team resolve-delivery --message-id ID --input resolution.json` for an expired,
@@ -183,9 +185,13 @@ Record the decision and external result first. Then use
 `team consume --message-id ID --input result.json`. The adapter stores the result
 before it acknowledges the transport receipt. A lost reply leaves `decided`.
 Retry `consume` with the same message ID and decision. The runner sends only
-the acknowledgement. A parked driver cannot consume or reconcile. Receipt expiry leaves an unresolved delivery. Inspect actual effects with
+the acknowledgement. A parked driver cannot consume or reconcile. The
+`team-report` command accepts only a helper credential. If a claim expires,
+inspect actual effects with
 `team inspect --message-id ID` and the relevant external tool. Use `team reconcile
---message-id ID --outcome consumed` or `retry` only after that inspection. Never
+--message-id ID --outcome consumed` or `retry` only after that inspection. The consumed outcome stores
+the local decision first. A matching confirmation closes that inbox row.
+A missing or mismatched confirmation leaves the decision pending. Never
 repeat a launch, PR action, permission response, or integration because a prompt
 or transport call timed out.
 
@@ -199,6 +205,9 @@ all reports before removing the run checkout.
 ## Review and writer integration
 
 Contributors include the driver, writers, investigators, proposers, and critics.
+Include the `execution_id` of each recovered participant when available.
+The same execution cannot review under a different session ID. Solo review
+receipts also check the host lease and standalone writer records.
 `review-route` detects a team session and requires `--reviewer-identity FILE`.
 `team check-reviewer --input identity.json` rejects any contributor session.
 For an independent clone, register its exact identity with `team add-helper`

@@ -188,13 +188,9 @@ def contributor(session, agent, role):
 
 
 def reviewer_check(session, reviewer, *, head=None, require_report=False):
-    if 'team' not in session:
-        return {'independent': True, 'team_enabled': False}
-    team = team_block(session)
+    # Landing receipts use this check for solo runs too. Both writer stores
+    # can exist independently of the optional team ledger.
     candidate = identity(reviewer)
-    authors = team['contributors']
-    if any(run.get('state') not in ('complete', 'cancelled') for run in team.get('discussion_runs', {}).values()):
-        issue('team_discussion_pending', 'Recover interrupted discussion identities before review')
     if session.get('worktree_path'):
         from .leases import LeaseStore
         from .team_lanes import writer_record
@@ -207,9 +203,17 @@ def reviewer_check(session, reviewer, *, head=None, require_report=False):
             git_dir, record = writer_record(root, session['run_id'], key(candidate))
             if guard_repo_path(git_dir, record).exists():
                 issue('team_reviewer_contributor', 'A standalone lane writer cannot review its own work')
+    if 'team' not in session:
+        return {'independent': True, 'team_enabled': False}
+    team = team_block(session)
+    authors = team['contributors']
+    if any(run.get('state') not in ('complete', 'cancelled') for run in team.get('discussion_runs', {}).values()):
+        issue('team_discussion_pending', 'Recover interrupted discussion identities before review')
     if key(team['driver']) not in [key(row) for row in authors]:
         issue('team_driver_missing', 'Contributor ledger must include the driver')
-    if candidate.get('execution_id') and any(row.get('execution_id') == candidate['execution_id'] for row in team.get('contributor_executions', [])):
+    executions = team.get('contributor_executions', [])
+    if candidate.get('execution_id') and any(row.get('execution_id') == candidate['execution_id']
+                                             for row in (*authors, *executions)):
         issue('team_reviewer_contributor', 'A contributing execution cannot review its own work')
     if candidate['session_id'] in team.get('unqualified_contributor_sessions', []):
         issue('team_reviewer_contributor', 'A launched contributor session cannot be its independent reviewer')
@@ -457,6 +461,12 @@ def _recover_discussion(root, session, discussion_id, run, decision):
         issue('team_discussion_resolution', 'Identify the remaining sessions or verify no other launches')
     for agent in recovered:
         contributor(session, agent, agent.get('role', 'critic') if isinstance(agent, dict) else 'critic')
+        if agent.get('execution_id'):
+            # The session may already be listed for another contribution.
+            executions = team_block(session).setdefault('contributor_executions', [])
+            if not any(row.get('execution_id') == agent['execution_id'] for row in executions):
+                executions.append({'execution_id': agent['execution_id'], 'adapter': agent['kind'],
+                                   'model': agent['model']})
 
 
 def _run(args, session, save_session_state):
@@ -619,7 +629,7 @@ def _run(args, session, save_session_state):
             elif action == 'consume': payload = adapter.consume(args.message_id, data)
             elif action == 'callback-status': payload = adapter.status()
             elif action == 'inspect': payload = adapter.call('inspect', '--actor', adapter.config['actor_credential'], '--message-id', args.message_id)
-            elif action == 'reconcile': payload = adapter.call('reconcile', '--actor', adapter.config['actor_credential'], '--message-id', args.message_id, '--outcome', args.outcome)
+            elif action == 'reconcile': payload = adapter.reconcile(args.message_id, args.outcome)
             else: issue('team_action', 'Unknown team action')
         if save:
             save_session_state()
