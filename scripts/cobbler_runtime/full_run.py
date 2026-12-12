@@ -1068,7 +1068,7 @@ def build_worker_confidence_review_context(
 
     proved_heads = {final_head, *_report_commit_shas(report)}
     for event in events:
-        if event.get("head") not in proved_heads and (event_evidence_partial or "head" in event):
+        if "head" in event and event["head"] not in proved_heads:
             continue
         if event.get("type") not in {"batch_complete", "run_complete"}:
             continue
