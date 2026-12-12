@@ -257,6 +257,17 @@ authentication failures are diagnosable without opening the raw follow log. A sp
 proven host view nor a follow log reports `visibility_ready=false` and
 `visibility_mode=commit_only`.
 
+The launcher records its supervisor under the run lock. The supervisor releases
+the provider only after it records the child PID. A failed setup before release
+allows a corrected attempt under a new run ID. Earlier records without that
+proof still block when a child ID is missing. Use [native follow and stop](follow-mode.md)
+to inspect a stalled attempt.
+
+For exact recovery after failure, keep `--session-id` and the assigned branch.
+Give `native-worker launch` a distinct `--run-id` and the failed `--source-run-id`.
+The host checks the source record and stores its digest, original run ID, source
+session and branch in the new record. The old attempt remains available for review.
+
 ### What the built-in redaction filter does *not* cover
 
 Elves redacts and bounds streams that pass through its **transport helpers** (native-worker follow

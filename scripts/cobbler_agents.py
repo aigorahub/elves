@@ -204,6 +204,7 @@ from cobbler_runtime.native_worker import (  # noqa: E402
     native_worker_profiles,
     prewalk_qualification_cache_path,
     qualify_installed_prewalk_transport,
+    stop_native_worker,
     supervise_native_worker,
 )
 
@@ -1009,6 +1010,7 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
     action = args.native_worker_action or "spec"
     repo_root = Path(args.repo_root or ".").resolve()
     action_required = {
+        "stop": ("run_id",),
         "follow": ("run_id",),
         "status": ("run_id",),
         "_supervise": ("run_id", "packet"),
@@ -1017,21 +1019,28 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
     if action_missing:
         issue = ValidationIssue("native_worker_arguments_required", f"Missing native worker arguments: {', '.join(action_missing)}")
         return _emit_json({"ok": False, "issues": [issue.to_dict()]}, exit_code=1)
-    if action == "follow":
+    if action in {"follow", "status", "stop"}:
+        timeout = {"timeout_seconds": args.timeout} if args.timeout is not None else {}
+        stale = {"stale_after_seconds": args.stale_after} if args.stale_after is not None else {}
         try:
-            state = follow_native_worker(repo_root, args.run_id, wait=not args.no_wait)
-        except ValidationIssue as issue:
-            return _emit_json({"ok": False, "issues": [issue.to_dict()]}, exit_code=1)
-        return 0 if state.get("status") != "failed" else 1
-    if action == "status":
-        try:
-            state = native_worker_status(repo_root, args.run_id)
-        except ValidationIssue as issue:
-            return _emit_json({"ok": False, "issues": [issue.to_dict()]}, exit_code=1)
+            if action == "follow":
+                state = follow_native_worker(repo_root, args.run_id, wait=not args.no_wait,
+                                             output=sys.stderr if args.json else sys.stdout, **timeout, **stale)
+            elif action == "stop":
+                state = stop_native_worker(repo_root, args.run_id, **timeout)
+            else:
+                state = native_worker_status(repo_root, args.run_id, **stale)
+        except (StorageError, ValidationIssue) as issue:
+            return _emit_json({"ok": False, "issues": [{"code": issue.code, "message": issue.message}]}, exit_code=1)
+        ok = action == "status" or not (
+            state.get("stop_pending") or state.get("stop_unverified") or state.get("outstanding_child")
+            or (action == "follow" and (state["status"] == "failed" or state.get("follow_timed_out")
+                                       or state.get("stale"))))
         if args.json:
-            return _emit_json({"ok": True, "worker": state}, exit_code=0)
-        print(state["status"])
-        return 0
+            return _emit_json({"ok": ok, "worker": state}, exit_code=0 if ok else 1)
+        if action != "follow" or not ok:
+            print(state["status"])
+        return 0 if ok else 1
     if action == "prewalk-capabilities":
         if not args.host or args.host == "fixture":
             issue = ValidationIssue(
@@ -1244,9 +1253,10 @@ def cmd_native_worker(args: argparse.Namespace) -> int:
                 spec=spec,
                 packet=Path(args.packet),
                 cli_path=Path(__file__),
+                source_run_id=args.source_run_id,
                 prewalk_spec=prewalk_spec,
             )
-        except (OSError, ValidationIssue) as issue:
+        except (OSError, ValidationIssue, StorageError) as issue:
             if isinstance(issue, ValidationIssue):
                 return _emit_json({"ok": False, "issues": [issue.to_dict()]}, exit_code=1)
             return _emit_json({"ok": False, "issues": [{"code": "native_worker_launch_failed", "message": str(issue)}]}, exit_code=1)
@@ -3185,7 +3195,7 @@ def build_parser() -> argparse.ArgumentParser:
     native_worker.add_argument(
         "native_worker_action",
         nargs="?",
-        choices=("spec", "launch", "follow", "status", "prewalk-capabilities", "_supervise"),
+        choices=("spec", "launch", "follow", "status", "stop", "prewalk-capabilities", "_supervise"),
         default="spec",
     )
     native_worker.add_argument("--host", choices=("codex", "claude", "fixture", "grok", "omp"))
@@ -3217,6 +3227,9 @@ def build_parser() -> argparse.ArgumentParser:
     native_worker.add_argument("--fixture-script", help="Explicit no-model subprocess fixture (tests only)")
     native_worker.add_argument("--execution-fixture-script", help="Second no-model subprocess fixture for prewalk lifecycle tests")
     native_worker.add_argument("--host-view-visible", action="store_true", help="Record a capability-proven user-visible native host agent view")
+    native_worker.add_argument("--timeout", type=float, help="Bound follow or stop in seconds")
+    native_worker.add_argument("--stale-after", type=float, help="Report inactivity after this many seconds")
+    native_worker.add_argument("--source-run-id", help="Verify the failed source attempt for this exact session")
     native_worker.add_argument("--no-wait", action="store_true", help="For follow: print currently available lines and return")
     native_worker.add_argument("--json", action="store_true")
     native_worker.set_defaults(func=cmd_native_worker)

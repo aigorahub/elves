@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import fcntl
 import hashlib
+import math
 import os
 import re
 import selectors
@@ -31,6 +32,7 @@ from urllib.request import (
 
 from .adapters import reject_fugu_implementation_route
 from .full_run import (
+    DEFAULT_STALE_SECONDS,
     _git_branch,
     _git_head,
     _is_ancestor,
@@ -70,9 +72,13 @@ from .prewalk import (
     write_session_identity,
 )
 from .schema import ValidationIssue
-from .storage import StorageError, atomic_write_json
+from .storage import StorageError, atomic_write_json, directory_lock, guard_repo_path, read_json
 
 
+# Bound a launch with no provider identity so the caller can still stop it.
+NATIVE_IDENTITY_TIMEOUT_SECONDS = 8.0
+# A stop may wait for a child reap and final Git checks, never indefinitely.
+NATIVE_STOP_TIMEOUT_SECONDS = 10.0
 PREWALK_QUALIFICATION_TIMEOUT_SECONDS = 180
 PREWALK_QUALIFICATION_OUTPUT_MAX_BYTES = 1024 * 1024
 OMP_AUTH_BROKER_SETUP_COMMAND = "omp auth-broker serve"
@@ -1642,7 +1648,16 @@ def _check_shared_refs_active_run(
     ):
         status = other.get("status")
         if status in _NATIVE_WORKER_TERMINAL_STATUSES:
+            if (not other.get("child_reaped") and other.get("pid") is not None
+                    and _process_identity_matches(other["pid"], other.get("pid_start")) is not False):
+                raise ValidationIssue("native_worker_shared_refs_active_run",
+                                      "A recorded terminal worker still has an unresolved child")
             continue
+        if other.get("launch_id") and other.get("spawn_stage") in {"parent_pending", "awaiting_release", "reaped"}:
+            # Only this protocol can prove that a missing PID never had permission to execute.
+            reconciled = native_worker_status(Path(other["recorded_worktree"]), other["run_id"])
+            if reconciled["status"] in _NATIVE_WORKER_TERMINAL_STATUSES:
+                continue
         # A crashed supervisor can leave an active status on disk forever.
         # Missing pid info (for example staged or launching) is not dead.
         # An unrecognized status is not exempt, even when both processes are gone.
@@ -1740,17 +1755,18 @@ def _write_private_json(path: Path, data: dict[str, Any]) -> None:
 
 def _process_start(pid: int) -> str | None:
     try:
-        result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], capture_output=True, text=True, check=False)
+        result = subprocess.run(["ps", "-o", "lstart=", "-p", str(pid)], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, check=False, timeout=5)
         return result.stdout.strip() or None
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return None
 
 
 def _process_identity_matches(pid_value: object, expected_start: object) -> bool | None:
     """Return exact identity match, known process loss, or unavailable identity."""
-    if not pid_value:
+    if type(pid_value) is not int or pid_value <= 0:
         return None
-    pid = int(pid_value)
+    pid = pid_value
     observed_start = _process_start(pid)
     if observed_start is not None:
         return observed_start == expected_start if expected_start else None
@@ -2210,6 +2226,109 @@ NATIVE_OUTPUT_STREAM_MAX_BYTES = 64 * 1024 * 1024
 NATIVE_OUTPUT_LOG_MAX_BYTES = 128 * 1024 * 1024
 
 
+def _state_lock(path):
+    return directory_lock(path.parent, name="state.lock")
+
+
+def _publish_phase(path, state):
+    with _state_lock(path):
+        _write_private_json(path, state)
+
+
+def _record_no_child(state, reason):
+    _set_status(state, "failed")
+    state.update(exit_code=1, failure_reason=reason, completed_at=datetime_now(),
+                 spawn_stage="not_started", authority_verified=False)
+
+
+def _stop_reason(path, state):
+    if state.get("cancel_signal"):
+        return "native_worker_stopped"
+    request = path.with_name("stop.json")
+    if not state.get("launch_id") or not request.exists():
+        return None
+    data = read_json(request, repo_root=path.parent)
+    if data.get("launch_id") == state["launch_id"] and data.get("run_id") == state["run_id"]:
+        return ("native_worker_identity_timeout" if data.get("reason") == "native_worker_identity_timeout"
+                else "native_worker_stopped")
+    return None
+
+
+def _check_native_stop(path, state):
+    reason = _stop_reason(path, state)
+    if reason:
+        raise ValidationIssue(reason, "Native worker stop requested")
+
+
+@contextmanager
+def _interruptible_read(path, state):
+    # An empty provider stream and a closed stream with a hung producer both
+    # need to notice a host stop. Only the private CLI supervisor owns this alarm.
+    if state.get("supervisor_pid") != os.getpid() or not state.get("launch_id"):
+        yield
+        return
+    previous = signal.signal(signal.SIGALRM, lambda *_: _check_native_stop(path, state))
+    try:
+        signal.setitimer(signal.ITIMER_REAL, 0.2, 0.2)
+        _check_native_stop(path, state)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+# An interrupted supervisor cannot leave an unrecorded provider. The child
+# keeps its PID across exec and EOF before publication cancels the launch.
+_CHILD_START = """
+import os, sys
+fd = int(sys.argv[1])
+allowed = os.read(fd, 1)
+os.close(fd)
+if allowed != b'1':
+    sys.exit(125)
+os.execvpe(sys.argv[2], sys.argv[2:], os.environ)
+"""
+
+
+@contextmanager
+def _bound_native_child(path, state, argv, **kwargs):
+    _check_native_stop(path, state)
+    state.update(spawn_stage="awaiting_release", pid=None, pid_start=None, child_reaped=False)
+    _publish_phase(path, state)
+    reader, writer = os.pipe()
+    child = None
+    try:
+        try:
+            child = subprocess.Popen(
+                [sys.executable, "-I", "-S", "-c", _CHILD_START, str(reader), *argv],
+                pass_fds=(reader,), start_new_session=True, **kwargs,
+            )
+        finally:
+            os.close(reader)
+        state.update(pid=child.pid, pid_start=_process_start(child.pid), spawn_stage="worker_bound",
+                     phase_started_at=time.time())
+        yield child, writer
+    finally:
+        os.close(writer)
+        if child is not None:
+            try:
+                if child.returncode is None:
+                    # The unreaped session leader pins this private group. Never
+                    # use a group number read from a previous process record.
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        child.kill()
+                    child.wait(timeout=5)
+                state.update(child_reaped=True, spawn_stage="reaped")
+            finally:
+                for stream in (child.stdout, child.stderr):
+                    if stream is not None:
+                        stream.close()
+
+
 def _run_worker_phase(
     *,
     state_path: Path,
@@ -2301,8 +2420,8 @@ def _run_worker_phase(
                 requested_model=str(phase_model) if phase_model else None,
                 environment=env,
             )
-            child = subprocess.Popen(
-                effective_argv,
+            with _bound_native_child(
+                state_path, state, effective_argv,
                 cwd=str(worktree),
                 env=env,
                 stdin=(
@@ -2315,98 +2434,89 @@ def _run_worker_phase(
                 text=False,
                 bufsize=0,
                 close_fds=True,
-            )
-            state["pid"] = child.pid
-            state["pid_start"] = _process_start(child.pid)
-            _set_status(state, (
-                "prewalking"
-                if is_prewalk_run and phase_key == "prewalk"
-                else "executing"
-                if is_prewalk_run
-                else "running"
-            ))
-            phase_attempt: dict[str, Any] | None = None
-            if isinstance(phase_state, dict):
-                phase_state["pid"] = child.pid
-                phase_state["pid_start"] = state["pid_start"]
-                phase_state["started_at"] = datetime_now()
-                phase_state["argv"] = effective_argv
-                phase_attempt = {
-                    "phase": phase,
-                    "pid": child.pid,
-                    "pid_start": state["pid_start"],
-                    "started_at": phase_state["started_at"],
-                    "argv": effective_argv,
-                }
-                phase_state.setdefault("attempts", []).append(phase_attempt)
-            _write_private_json(state_path, state)
-            try:
-                log_bytes = log_path.stat().st_size
-                for stream_name, line in iter_bounded_lines(
-                    child, max_line_bytes=NATIVE_OUTPUT_LINE_MAX_BYTES,
-                    max_stream_bytes=NATIVE_OUTPUT_STREAM_MAX_BYTES,
-                ):
-                    redacted = redact_text(line.rstrip("\n"))
-                    # Transient markers classify transport health only: stderr
-                    # lines and structured provider error events. Task stdout
-                    # content never flips the transient classification.
-                    if stream_name == "stderr" and _transient_provider_failure(redacted.text):
-                        transient_transport_failure = True
-                    wrapper = {"stream": stream_name, "line": redacted.text}
-                    if is_prewalk_run:
-                        wrapper["phase"] = phase
-                    record = json.dumps(wrapper, sort_keys=True) + "\n"
-                    record_bytes = len(record.encode("utf-8"))
-                    if log_bytes + record_bytes > NATIVE_OUTPUT_LOG_MAX_BYTES:
-                        raise OutputLimitExceeded("native worker log", NATIVE_OUTPUT_LOG_MAX_BYTES)
-                    log.write(record)
-                    log_bytes += record_bytes
-                    log.flush()
-                    event = _parse_provider_event(line) if stream_name == "stdout" else None
-                    if event is not None:
-                        provider_event_count += 1
-                        if _is_provider_error_event(event) and _transient_provider_failure(
-                            redacted.text
-                        ):
+            ) as (child, release):
+                _set_status(state, (
+                    "prewalking"
+                    if is_prewalk_run and phase_key == "prewalk"
+                    else "executing"
+                    if is_prewalk_run
+                    else "running"
+                ))
+                phase_attempt: dict[str, Any] | None = None
+                if isinstance(phase_state, dict):
+                    phase_state["pid"] = child.pid
+                    phase_state["pid_start"] = state["pid_start"]
+                    phase_state["started_at"] = datetime_now()
+                    phase_state["argv"] = effective_argv
+                    phase_attempt = {
+                        "phase": phase,
+                        "pid": child.pid,
+                        "pid_start": state["pid_start"],
+                        "started_at": phase_state["started_at"],
+                        "argv": effective_argv,
+                    }
+                    phase_state.setdefault("attempts", []).append(phase_attempt)
+                _publish_phase(state_path, state)
+                _check_native_stop(state_path, state)
+                os.write(release, b"1")
+                with _interruptible_read(state_path, state):
+                    log_bytes = log_path.stat().st_size
+                    for stream_name, line in iter_bounded_lines(
+                        child, max_line_bytes=NATIVE_OUTPUT_LINE_MAX_BYTES,
+                        max_stream_bytes=NATIVE_OUTPUT_STREAM_MAX_BYTES,
+                    ):
+                        redacted = redact_text(line.rstrip("\n"))
+                        # Transient markers classify transport health only: stderr
+                        # lines and structured provider error events. Task stdout
+                        # content never flips the transient classification.
+                        if stream_name == "stderr" and _transient_provider_failure(redacted.text):
                             transient_transport_failure = True
-                        observed = _provider_session_id_from_event(
-                            event, host=str(state.get("host")) if state.get("host") else None
-                        )
-                        if observed:
-                            if observed not in observed_session_ids:
-                                observed_session_ids.append(observed)
-                            bound_session_id = expected_session_id or state.get("session_id")
-                            if bound_session_id and observed != bound_session_id:
-                                session_mismatch = True
-                            if not state.get("session_id"):
-                                state["session_id"] = observed
-                                if is_prewalk_run:
-                                    write_session_identity(
-                                        Path(state["prewalk"]["paths"]["session_identity"]),
-                                        worktree=worktree,
-                                        run_id=str(state["run_id"]),
-                                        session_id=observed,
-                                    )
-                                _write_private_json(state_path, state)
-                    elif stream_name == "stderr":
-                        stderr_tail = (stderr_tail + redacted.text + "\n")[
-                            -_NATIVE_WORKER_STDERR_TAIL_CHARS:
-                        ]
-                code = child.wait()
-            except OutputLimitExceeded as exc:
-                state["stderr_tail"] = stderr_tail.rstrip("\n") or None
-                state["failure_detail"] = str(exc)
-                _write_private_json(state_path, state)
-                raise ValidationIssue("native_worker_output_limit", str(exc)) from exc
-            finally:
-                # Do not leave the producer running after capture/decoding fails.
-                # Native workers share the supervisor group: never killpg here.
-                if child.poll() is None:
-                    child.kill()
-                child.wait(timeout=5)
-                for stream in (child.stdout, child.stderr):
-                    if stream is not None:
-                        stream.close()
+                        wrapper = {"stream": stream_name, "line": redacted.text}
+                        if is_prewalk_run:
+                            wrapper["phase"] = phase
+                        record = json.dumps(wrapper, sort_keys=True) + "\n"
+                        record_bytes = len(record.encode("utf-8"))
+                        if log_bytes + record_bytes > NATIVE_OUTPUT_LOG_MAX_BYTES:
+                            raise OutputLimitExceeded("native worker log", NATIVE_OUTPUT_LOG_MAX_BYTES)
+                        log.write(record)
+                        log_bytes += record_bytes
+                        log.flush()
+                        event = _parse_provider_event(line) if stream_name == "stdout" else None
+                        if event is not None:
+                            provider_event_count += 1
+                            if _is_provider_error_event(event) and _transient_provider_failure(
+                                redacted.text
+                            ):
+                                transient_transport_failure = True
+                            observed = _provider_session_id_from_event(
+                                event, host=str(state.get("host")) if state.get("host") else None
+                            )
+                            if observed:
+                                if observed not in observed_session_ids:
+                                    observed_session_ids.append(observed)
+                                bound_session_id = expected_session_id or state.get("session_id")
+                                if bound_session_id and observed != bound_session_id:
+                                    session_mismatch = True
+                                if not state.get("session_id"):
+                                    state["session_id"] = observed
+                                    if is_prewalk_run:
+                                        write_session_identity(
+                                            Path(state["prewalk"]["paths"]["session_identity"]),
+                                            worktree=worktree,
+                                            run_id=str(state["run_id"]),
+                                            session_id=observed,
+                                        )
+                                    _publish_phase(state_path, state)
+                        elif stream_name == "stderr":
+                            stderr_tail = (stderr_tail + redacted.text + "\n")[
+                                -_NATIVE_WORKER_STDERR_TAIL_CHARS:
+                            ]
+                    code = child.wait()
+    except OutputLimitExceeded as exc:
+        state["stderr_tail"] = stderr_tail.rstrip("\n") or None
+        state["failure_detail"] = str(exc)
+        _publish_phase(state_path, state)
+        raise ValidationIssue("native_worker_output_limit", str(exc)) from exc
     finally:
         if prompt_path is not None:
             prompt_path.unlink(missing_ok=True)
@@ -2432,7 +2542,7 @@ def _run_worker_phase(
     state["stderr_tail"] = (
         stderr_tail.rstrip("\n") if code != 0 and stderr_tail else None
     )
-    _write_private_json(state_path, state)
+    _publish_phase(state_path, state)
     return _PhaseResult(
         exit_code=code,
         provider_event_count=provider_event_count,
@@ -2458,12 +2568,15 @@ def _terminalize_native_worker(
     exit_code: int,
     failure_reason: str | None = None,
 ) -> int:
+    if state.get("spawn_stage") == "awaiting_release":
+        state["spawn_stage"] = "not_started"
+    state["stale"] = False
     prior_status = str(state.get("status") or "")
     # A hung git helper must never prevent the terminal state write.
     authority_timed_out = False
     try:
         errors = _authority_errors(worktree, state)
-    except subprocess.TimeoutExpired:
+    except (OSError, ValidationIssue, subprocess.TimeoutExpired):
         authority_timed_out = True
         errors = ["git authority verification timed out"]
     state["exit_code"] = exit_code
@@ -2475,7 +2588,7 @@ def _terminalize_native_worker(
         state["failure_detail"] = detail
     try:
         state["final_head"] = _final_head(worktree)
-    except subprocess.TimeoutExpired:
+    except (OSError, subprocess.TimeoutExpired):
         state["final_head"] = None
     if errors:
         _set_status(state, "failed")
@@ -2514,7 +2627,7 @@ def _terminalize_native_worker(
                 if state.get("provider_event_count", 0) == 0
                 else "native_worker_child_nonzero_exit"
             )
-    _write_private_json(state_path, state)
+    _publish_phase(state_path, state)
     return exit_code if exit_code != 0 else (1 if state["status"] == "failed" else 0)
 
 
@@ -2526,6 +2639,7 @@ def launch_native_worker(
     packet: Path,
     cli_path: Path,
     prewalk_spec: NativeWorkerPrewalkSpec | None = None,
+    source_run_id: str | None = None,
 ) -> dict[str, Any]:
     # A registry-gated host may use only the two-phase prewalk path. The spec
     # builder has already required either complete behavioral qualification or
@@ -2594,8 +2708,32 @@ def launch_native_worker(
         else:
             git_contract = _native_git_contract(worktree)
         packet_path = packet.resolve(strict=True)
+        source = {}
+        if source_run_id:
+            prior_path, _ = native_worker_paths(repo_root, source_run_id)
+            prior = native_worker_status(repo_root, source_run_id)
+            if (source_run_id == run_id or prewalk_spec or prior["status"] != "failed"
+                    or not launch_spec.session_id or prior.get("session_id") != launch_spec.session_id
+                    or prior.get("host") != launch_spec.host
+                    or prior.get("assigned_branch") != git_contract["assigned_branch"]
+                    or prior.get("worktree") != launch_spec.cwd
+                    or prior.get("outstanding_child")
+                    or (prior.get("start_head") and not _is_ancestor(
+                        worktree, prior["start_head"], git_contract["start_head"]))):
+                raise ValidationIssue("native_worker_resume_mismatch",
+                                      "Previous attempt does not match this session and branch")
+            source = {"source_run_id": source_run_id, "source_session_id": prior["session_id"],
+                      "source_branch": prior["assigned_branch"],
+                      "source_state_sha256": hashlib.sha256(prior_path.read_bytes()).hexdigest(),
+                      "original_run_id": prior.get("original_run_id", source_run_id)}
         base_state: dict[str, Any] = {
+            **source,
             "run_id": run_id,
+            "launch_id": secrets.token_hex(16),
+            "spawn_stage": "parent_pending",
+            "launched_at": time.time(),
+            "effort": launch_spec.effort,
+            "packet_sha256": packet_digest(packet_path),
             "host": launch_spec.host,
             "worktree": launch_spec.cwd,
             "argv": list(launch_spec.argv),
@@ -2691,55 +2829,51 @@ def launch_native_worker(
             }
         else:
             state = {**base_state, "version": 2, "status": "launching"}
-        _write_private_json(state_path, state)
-    supervisor_log = state_path.parent / "supervisor.log"
-    with supervisor_log.open("a", encoding="utf-8") as supervisor_output:
-        os.chmod(supervisor_log, 0o600)
-        supervisor = subprocess.Popen(
-            [
-                sys.executable,
-                str(cli_path.resolve()),
-                "native-worker",
-                "_supervise",
-                "--repo-root",
-                str(repo_root.resolve()),
-                "--run-id",
-                run_id,
-                "--packet",
-                str(packet_path),
-            ],
-            cwd=str(repo_root.resolve()),
-            stdin=subprocess.DEVNULL,
-            stdout=supervisor_output,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-            close_fds=True,
-        )
-    state["supervisor_pid"] = supervisor.pid
-    state["supervisor_pid_start"] = _process_start(supervisor.pid)
-    state["supervisor_log"] = str(supervisor_log)
-    if not prewalk_spec:
-        state["status"] = "running"
-    _write_private_json(state_path, state)
-    deadline = time.monotonic() + 8.0
-    while time.monotonic() < deadline:
-        current = json.loads(state_path.read_text(encoding="utf-8"))
-        current_profile = host_profile_or_none(str(current.get("host") or ""))
-        identity_ready = current.get("pid") and (
-            current.get("session_id")
-            or not (current_profile and current_profile.identity_from_stream_required)
-        )
-        if identity_ready or current.get("status") in {"complete", "failed"}:
-            return current
-        time.sleep(0.02)
+        supervisor_log = state_path.parent / "supervisor.log"
+        # Parent registration and supervisor admission are one transition. A
+        # parent death before admission leaves no permit to run a provider.
+        with _state_lock(state_path):
+            try:
+                _write_private_json(state_path, state)
+                with supervisor_log.open("a", encoding="utf-8") as supervisor_output:
+                    os.chmod(supervisor_log, 0o600)
+                    supervisor = subprocess.Popen(
+                        [sys.executable, str(cli_path.resolve()), "native-worker", "_supervise",
+                         "--repo-root", str(repo_root.resolve()), "--run-id", run_id,
+                         "--packet", str(packet_path)],
+                        cwd=str(repo_root.resolve()), stdin=subprocess.DEVNULL,
+                        stdout=supervisor_output, stderr=subprocess.STDOUT,
+                        start_new_session=True, close_fds=True,
+                    )
+                state.update(supervisor_pid=supervisor.pid,
+                             supervisor_pid_start=_process_start(supervisor.pid),
+                             supervisor_log=str(supervisor_log), spawn_stage="awaiting_release")
+                if not prewalk_spec:
+                    _set_status(state, "running")
+                _write_private_json(state_path, state)
+            except BaseException as exc:
+                _record_no_child(state, "native_worker_cancelled" if isinstance(
+                    exc, (KeyboardInterrupt, SystemExit)) else "native_worker_supervisor_spawn_failed")
+                _write_private_json(state_path, state)
+                raise
     try:
-        os.killpg(supervisor.pid, signal.SIGTERM)
-    except ProcessLookupError:
-        pass
-    raise ValidationIssue(
-        "native_worker_identity_timeout",
-        "Native worker did not publish its exact PID/session binding before launch returned",
-    )
+        deadline = time.monotonic() + NATIVE_IDENTITY_TIMEOUT_SECONDS
+        while time.monotonic() < deadline:
+            current = read_json(state_path, repo_root=repo_root)
+            identity_ready = current.get("pid") and (
+                current.get("session_id") or not host_profile_or_none(launch_spec.host).identity_from_stream_required
+            )
+            if identity_ready or current.get("status") in _NATIVE_WORKER_TERMINAL_STATUSES:
+                return current
+            if type(supervisor.poll()) is int:
+                return native_worker_status(repo_root, run_id)
+            time.sleep(0.02)
+    except BaseException:
+        stop_native_worker(repo_root, run_id)
+        raise
+    stop_native_worker(repo_root, run_id, reason="native_worker_identity_timeout")
+    raise ValidationIssue("native_worker_identity_timeout",
+                          "Native worker did not publish its exact PID/session binding")
 
 
 def _supervise_single_phase(
@@ -2866,7 +3000,7 @@ def _run_clean_single_phase_fallback(
         "prewalk_claimed": False,
     }
     state["packet"]["sent_count"] = int(state["packet"]["sent_count"]) + 1
-    _write_private_json(state_path, state)
+    _publish_phase(state_path, state)
     result = _run_worker_phase(
         state_path=state_path,
         log_path=log_path,
@@ -2904,7 +3038,7 @@ def _run_execution_with_transient_retries(
     """
     resumed = _build_resumed_spec(state, phase="execution", session_id=session_id)
     state["execution"]["argv"] = list(resumed.argv)
-    _write_private_json(state_path, state)
+    _publish_phase(state_path, state)
     result = _run_worker_phase(
         state_path=state_path,
         log_path=log_path,
@@ -2931,11 +3065,14 @@ def _run_execution_with_transient_retries(
         state["execution"]["retry_backoff_seconds"].append(backoff_seconds)
         state["execution"]["last_transport_failure_at"] = datetime_now()
         _set_status(state, "execution_backoff")
-        _write_private_json(state_path, state)
+        _publish_phase(state_path, state)
         if state.get("host") != "fixture":
-            time.sleep(backoff_seconds)
+            deadline = time.monotonic() + backoff_seconds
+            while (remaining := deadline - time.monotonic()) > 0:
+                _check_native_stop(state_path, state)
+                time.sleep(min(remaining, 0.2))
         _set_status(state, "launching_execution")
-        _write_private_json(state_path, state)
+        _publish_phase(state_path, state)
         resumed = _build_resumed_spec(state, phase="execution", session_id=session_id)
         result = _run_worker_phase(
             state_path=state_path,
@@ -2989,7 +3126,7 @@ def _supervise_prewalk(
             session_id=str(state["session_id"]),
         )
     state["packet"]["sent_count"] = 1
-    _write_private_json(state_path, state)
+    _publish_phase(state_path, state)
     initial = guide_prompt(
         run_id=str(state["run_id"]),
         paths=paths,
@@ -3030,7 +3167,7 @@ def _supervise_prewalk(
     if guide.exit_code != 0:
         state["prewalk"]["recovery_attempts"] = 1
         _set_status(state, "launching_prewalk")
-        _write_private_json(state_path, state)
+        _publish_phase(state_path, state)
         resumed_guide = _build_resumed_spec(state, phase="prewalk", session_id=session_id)
         recovery = _run_worker_phase(
             state_path=state_path,
@@ -3101,7 +3238,7 @@ def _supervise_prewalk(
         "validated_at": datetime_now(),
     }
     _set_status(state, "transition_ready")
-    _write_private_json(state_path, state)
+    _publish_phase(state_path, state)
     if transition.task_complete:
         return _terminalize_native_worker(
             state_path=state_path,
@@ -3167,7 +3304,7 @@ def _supervise_prewalk(
     state["transition"]["session_continuity"] = True
     state["transition"]["worktree_continuity"] = Path(state["worktree"]).resolve() == worktree
     state["transition"]["packet_sent_count"] = state["packet"]["sent_count"]
-    _write_private_json(state_path, state)
+    _publish_phase(state_path, state)
     return _terminalize_native_worker(
         state_path=state_path,
         state=state,
@@ -3178,12 +3315,13 @@ def _supervise_prewalk(
 
 def supervise_native_worker(*, repo_root: Path, run_id: str, packet: Path) -> int:
     state_path, log_path = native_worker_paths(repo_root, run_id)
-    state: dict[str, Any] = {}
-    for _ in range(50):
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-        if state.get("supervisor_pid"):
-            break
-        time.sleep(0.02)
+    with _state_lock(state_path):
+        state = read_json(state_path, repo_root=repo_root)
+        if state.get("run_id") != run_id or state.get("status") in _NATIVE_WORKER_TERMINAL_STATUSES:
+            return 1
+        if state.get("launch_id") and (
+                state.get("supervisor_pid") != os.getpid() or state.get("spawn_stage") != "awaiting_release"):
+            return 1
     worktree = Path(str(state["worktree"])).resolve()
     phase_model = None
     if isinstance(state.get("execution"), dict):
@@ -3192,13 +3330,22 @@ def supervise_native_worker(*, repo_root: Path, run_id: str, packet: Path) -> in
         phase_model = state["prewalk"].get("model")
     if phase_model is None:
         phase_model = state.get("requested_model")
-    child_env = _native_worker_child_env(
-        host=str(state.get("host") or ""),
-        worktree=worktree,
-        runtime_dir=state_path.parent,
-        requested_model=str(phase_model) if phase_model else None,
-    )
+    previous = {}
+    if state.get("launch_id"):
+        def cancel(signum, frame):
+            state["cancel_signal"] = signum
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous[sig] = signal.signal(sig, cancel)
     try:
+        _check_native_stop(state_path, state)
+        if state.get("packet_sha256") and packet_digest(packet) != state["packet_sha256"]:
+            raise ValidationIssue("native_worker_packet_changed", "Worker packet changed during startup")
+        child_env = _native_worker_child_env(
+            host=str(state.get("host") or ""),
+            worktree=worktree,
+            runtime_dir=state_path.parent,
+            requested_model=str(phase_model) if phase_model else None,
+        )
         if state.get("version") == PREWALK_STATE_VERSION and state.get("mode") == "prewalk":
             return _supervise_prewalk(
                 state_path=state_path,
@@ -3214,8 +3361,8 @@ def supervise_native_worker(*, repo_root: Path, run_id: str, packet: Path) -> in
             packet=packet,
             child_env=child_env,
         )
-    except (OSError, UnicodeError, ValidationIssue, subprocess.SubprocessError) as exc:
-        if isinstance(exc, ValidationIssue):
+    except (Exception, KeyboardInterrupt) as exc:
+        if isinstance(exc, (ValidationIssue, StorageError)):
             failure = exc.code
         elif isinstance(exc, subprocess.TimeoutExpired):
             failure = "native_worker_git_timeout"
@@ -3229,68 +3376,111 @@ def supervise_native_worker(*, repo_root: Path, run_id: str, packet: Path) -> in
             failure_reason=failure,
         )
 
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
-def native_worker_status(repo_root: Path, run_id: str) -> dict[str, Any]:
-    state_path, _ = native_worker_paths(repo_root, run_id)
+
+def _duration(value):
+    if not math.isfinite(value) or value < 0:
+        raise ValidationIssue("native_worker_invalid_timeout", "Use a finite nonnegative timeout")
+    return value
+
+
+def native_worker_status(repo_root: Path, run_id: str, *,
+                         stale_after_seconds: float = DEFAULT_STALE_SECONDS) -> dict[str, Any]:
+    state_path, log_path = native_worker_paths(repo_root, run_id)
     if not state_path.is_file() or stat.S_IMODE(state_path.stat().st_mode) & 0o077:
         raise ValidationIssue("native_worker_state_unavailable", "Private native worker state is missing or has unsafe permissions")
-    state = json.loads(state_path.read_text(encoding="utf-8"))
-    pid = state.get("pid")
-    expected_start = state.get("pid_start")
-    process_identity_matches: bool | None = None
-    active_statuses = {
-        "running",
-        "launching_prewalk",
-        "prewalking",
-        "transition_ready",
-        "launching_execution",
-        "executing",
-        "execution_backoff",
-    }
-    child_statuses = {"running", "prewalking", "executing"}
-    if state.get("status") in child_statuses:
-        process_identity_matches = _process_identity_matches(pid, expected_start)
-    state["process_identity_matches"] = process_identity_matches
-    if state.get("status") in active_statuses:
-        supervisor_pid = state.get("supervisor_pid")
-        supervisor_start = state.get("supervisor_pid_start")
-        supervisor_matches = _process_identity_matches(supervisor_pid, supervisor_start)
-        state["supervisor_identity_matches"] = supervisor_matches
-        lost_active_supervision = supervisor_matches is False and (
-            state.get("status") not in child_statuses
-            or process_identity_matches is False
-        )
-        if lost_active_supervision:
-            # A fast supervisor can exit just before atomically recording its
-            # terminal state. Give that final write a short grace window before
-            # reporting lost supervision for child and childless active phases.
-            latest = state
-            for attempt in range(6):
-                if attempt:
-                    time.sleep(0.02)
-                latest = json.loads(state_path.read_text(encoding="utf-8"))
-                if latest.get("status") in {"complete", "failed"}:
-                    return latest
-            prior_status = str(state.get("status") or "")
-            state["status"] = "failed"
-            state["failure_reason"] = (
-                "supervisor_and_child_identity_lost"
-                if prior_status in child_statuses
-                and process_identity_matches is False
-                else "native_worker_supervisor_identity_lost"
-            )
-    return state
+    try:
+        guard_repo_path(repo_root, state_path)
+        with _state_lock(state_path):
+            state = read_json(state_path, repo_root=repo_root)
+            if state.get("run_id", run_id) != run_id:
+                raise ValidationIssue("native_worker_identity_mismatch", "Unexpected run identity")
+            status = state.get("status")
+            if status in _NATIVE_WORKER_TERMINAL_STATUSES:
+                if state.get("pid") and not state.get("child_reaped"):
+                    state["outstanding_child"] = _process_identity_matches(
+                        state["pid"], state.get("pid_start")) is not False
+                return state
+            supervisor = _process_identity_matches(state.get("supervisor_pid"), state.get("supervisor_pid_start"))
+            child = _process_identity_matches(state.get("pid"), state.get("pid_start"))
+            before_provider = bool(state.get("launch_id") and not state.get("pid")
+                                   and state.get("spawn_stage") in {"parent_pending", "awaiting_release"})
+            # Older records with a missing child PID have no start barrier. Only
+            # an explicit between-phase state proves that there is no writer.
+            childless = before_provider or state.get("child_reaped") or (
+                status in {"transition_ready", "execution_backoff"} and not state.get("pid"))
+            parent_lost = before_provider and state["spawn_stage"] == "parent_pending"
+            if (status in _NATIVE_WORKER_ACTIVE_STATUSES and (parent_lost or supervisor is False)
+                    and (childless or child is False)):
+                _set_status(state, "failed")
+                state.update(exit_code=1, completed_at=datetime_now(), authority_verified=False,
+                             failure_reason=("supervisor_and_child_identity_lost" if child is False
+                                             else "native_worker_supervisor_identity_lost"))
+                if before_provider:
+                    state["spawn_stage"] = "not_started"
+                _write_private_json(state_path, state)
+            else:
+                last = state.get("phase_started_at") or state.get("launched_at") or state_path.stat().st_mtime
+                if log_path.is_file():
+                    last = max(last, log_path.stat().st_mtime)
+                stale = (status != "execution_backoff" and time.time() - last >= _duration(stale_after_seconds))
+                if stale != state.get("stale", False):
+                    state["stale"] = stale
+                    _write_private_json(state_path, state)
+                state["stale"] = stale
+                state["outstanding_child"] = bool(supervisor is False and not childless and child is not False)
+            state["supervisor_identity_matches"] = supervisor
+            state["process_identity_matches"] = child
+            return state
+    except StorageError as exc:
+        raise ValidationIssue("native_worker_state_unavailable", "Cannot verify private worker state") from exc
 
 
-def follow_native_worker(repo_root: Path, run_id: str, *, wait: bool = True, output: Any = sys.stdout) -> dict[str, Any]:
+def stop_native_worker(repo_root: Path, run_id: str, *, timeout_seconds: float = NATIVE_STOP_TIMEOUT_SECONDS,
+                       reason: str = "native_worker_stopped") -> dict[str, Any]:
+    """Only the supervisor may settle its child. A stale PID is never a stop target."""
+    deadline = time.monotonic() + _duration(timeout_seconds)
     state = native_worker_status(repo_root, run_id)
+    if state.get("status") in _NATIVE_WORKER_TERMINAL_STATUSES:
+        return state
+    if not state.get("launch_id") or state.get("supervisor_identity_matches") is False:
+        return {**state, "stop_unverified": True}
+    path, _ = native_worker_paths(repo_root, run_id)
+    with _state_lock(path):
+        current = read_json(path, repo_root=repo_root)
+        if current.get("status") in _NATIVE_WORKER_TERMINAL_STATUSES:
+            return current
+        if current.get("launch_id") != state["launch_id"]:
+            raise ValidationIssue("native_worker_identity_mismatch", "Attempt changed during stop")
+        target = path.with_name("stop.json")
+        if not target.exists():
+            atomic_write_json(target, {"run_id": run_id, "launch_id": state["launch_id"],
+                                       "reason": reason}, repo_root=repo_root)
+    while time.monotonic() < deadline:
+        state = native_worker_status(repo_root, run_id)
+        if state.get("status") in _NATIVE_WORKER_TERMINAL_STATUSES:
+            return state
+        time.sleep(0.05)
+    return {**state, "stop_pending": True}
+
+
+def follow_native_worker(repo_root: Path, run_id: str, *, wait: bool = True, output: Any = sys.stdout,
+                         timeout_seconds: float = DEFAULT_STALE_SECONDS,
+                         stale_after_seconds: float = DEFAULT_STALE_SECONDS) -> dict[str, Any]:
+    deadline = time.monotonic() + _duration(timeout_seconds)
+    state = native_worker_status(repo_root, run_id, stale_after_seconds=stale_after_seconds)
     log_path = Path(state["follow_log"])
     offset = 0
     while True:
         if log_path.is_file():
             with log_path.open("r", encoding="utf-8", errors="replace") as handle:
                 handle.seek(offset)
-                while True:
+                # Snapshot the current tail so a fast producer cannot prevent a deadline check.
+                end = os.fstat(handle.fileno()).st_size
+                while handle.tell() < end:
                     position = handle.tell()
                     line = handle.readline()
                     if not line:
@@ -3314,7 +3504,12 @@ def follow_native_worker(repo_root: Path, run_id: str, *, wait: bool = True, out
                     )
                     output.write(f"[{label}] {event['line']}\n")
                 offset = handle.tell()
-        state = native_worker_status(repo_root, run_id)
-        if not wait or state["status"] in {"complete", "failed"}:
+        state = native_worker_status(repo_root, run_id, stale_after_seconds=stale_after_seconds)
+        if not wait or state["status"] in _NATIVE_WORKER_TERMINAL_STATUSES:
             return state
-        time.sleep(0.1)
+        if state.get("stale") or state.get("outstanding_child"):
+            return state
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {**state, "follow_timed_out": True}
+        time.sleep(min(remaining, 0.1))
