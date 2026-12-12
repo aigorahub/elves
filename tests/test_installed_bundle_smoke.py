@@ -193,6 +193,20 @@ class InstalledBundleSmokeTests(unittest.TestCase):
         self.assertEqual(len(failures), 1)
         self.assertIn("unshipped link target README.md", failures[0])
 
+    def test_installed_document_contract_rejects_skill_root_repo_commands(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = Path(tmp)
+            contract = "\n".join(self.smoke.INSTALLED_PATH_CONTRACT_PHRASES)
+            for name in ("SKILL.md", "AGENTS.md"):
+                (bundle / name).write_text(contract)
+            doc = bundle / "references" / "runtime-helper-paths.md"
+            doc.parent.mkdir()
+            for token in ('$ELVES_SKILL_ROOT', '${ELVES_SKILL_ROOT}'):
+                with self.subTest(token=token):
+                    doc.write_text(f'python3 "{token}/scripts/sync_installed_skills.py" --apply --target omp')
+                    failures, _ = self.smoke._validate_installed_document_contract(bundle)
+                    self.assertTrue(any("sync_installed_skills.py" in failure for failure in failures))
+
     def test_installed_document_contract_rejects_repo_only_command(self) -> None:
         contract = "\n".join(self.smoke.INSTALLED_PATH_CONTRACT_PHRASES)
         with tempfile.TemporaryDirectory() as tmpdir:
