@@ -29,6 +29,7 @@ import subprocess
 from typing import Any, Callable
 
 from .storage import read_bounded_artifact_bytes
+from .subprocess_output import OutputLimitExceeded, run_bounded
 
 
 CODEX_CATALOG_ENV = "ELVES_CODEX_MODEL_CATALOG"
@@ -167,35 +168,20 @@ def _catalog_from_text(text: str, *, source: str) -> CodexModelCatalog:
 
 
 def read_bounded_command_output(argv: list[str]) -> tuple[int, str]:
-    """Run one local command, reading at most the catalog byte bound.
-
-    ``capture_output`` would buffer everything a misbehaving binary prints
-    before any limit could apply, so stdout is read through a capped pipe and
-    the child is killed as soon as it exceeds the bound.
-    """
-    limit = CODEX_CATALOG_MAX_BYTES
-    with subprocess.Popen(
-        argv,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    ) as child:
-        assert child.stdout is not None
-        try:
-            raw = child.stdout.read(limit + 1)
-        except OSError:
-            child.kill()
+    """Read a catalog under one deadline, including the wait for stdout EOF."""
+    try:
+        result = run_bounded(
+            argv,
+            timeout=CODEX_CATALOG_TIMEOUT_SECONDS,
+            max_stdout=CODEX_CATALOG_MAX_BYTES,
+            text=True,
+        )
+    except OutputLimitExceeded as exc:
+        if exc.stream != "stdout":
             raise
-        if len(raw) > limit:
-            child.kill()
-            child.wait(timeout=CODEX_CATALOG_TIMEOUT_SECONDS)
-            return 0, ""
-        try:
-            child.wait(timeout=CODEX_CATALOG_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            child.kill()
-            raise
-        return child.returncode, raw.decode("utf-8", errors="replace")
+        # Preserve the original oversized-catalog result, never parse its tail.
+        return 0, ""
+    return result.returncode, result.stdout
 
 
 def probe_codex_model_catalog(
