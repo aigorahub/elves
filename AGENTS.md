@@ -151,7 +151,8 @@ assume `./scripts` belongs to the target repository and do not execute mappings 
   profile isolation; Linux omits procfs and has no Codex `/proc/self/exe` view)
 
 On SIGINT, SIGTERM or timeout the Grok and omp shortcuts stop their process
-groups and release their snapshots. See [shortcut recovery](references/provider-shortcuts.md#stop-a-shortcut-at-its-runner).
+groups and release their snapshots. Check the Devin receipt before any retry.
+A cancellation request does not prove a remote stop. See [shortcut recovery](references/provider-shortcuts.md#stop-a-shortcut-at-its-runner).
 
 Codex uses the `$elves` or natural-language forms above, not invented top-level `/fugu`, `/manus`,
 `/grok`, `/devin`, or `/omp` commands. Explicit invocation authorizes the provider call and any associated

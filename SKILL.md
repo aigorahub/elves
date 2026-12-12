@@ -388,7 +388,8 @@ required capability, then execute it without an extra confirmation prompt:
   persistent `auth.broker` settings and stops before any model call when provider auth is missing.
 
 On SIGINT, SIGTERM or timeout the Grok and omp shortcuts stop their process
-groups and release their snapshots. See [shortcut recovery](references/provider-shortcuts.md#stop-a-shortcut-at-its-runner).
+groups and release their snapshots. Check the Devin receipt before any retry.
+A cancellation request does not prove a remote stop. See [shortcut recovery](references/provider-shortcuts.md#stop-a-shortcut-at-its-runner).
 
 The slash spellings are Claude Code managed aliases. Codex uses `$elves fugu|manus|grok|devin|omp …`
 or natural language; **never invent top-level Codex slash commands**. These are optional paid

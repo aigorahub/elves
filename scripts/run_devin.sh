@@ -16,7 +16,9 @@ if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 10) e
   echo "run_devin.sh requires Python >= 3.10 (repo floor); found $(python3 -c 'import sys; print("%d.%d" % sys.version_info[:2])')" >&2
   exit 2
 fi
-exec python3 - "$TASK_DESCRIPTION" <<'PY'
+SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd -P)
+exec python3 - "$TASK_DESCRIPTION" "$SCRIPT_DIR" <<'PY'
+import hashlib
 import json
 import math
 import os
@@ -28,6 +30,11 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+from pathlib import Path
+
+sys.path.insert(0, sys.argv[2])
+from cobbler_runtime.storage import atomic_write_json, directory_lock, read_json, repo_regular_file_exists
 
 task = sys.argv[1]
 base = os.environ.get("DEVIN_API_BASE", "https://api.devin.ai/v1").rstrip("/")
@@ -145,6 +152,8 @@ def request(method, path, payload=None, *, timeout=60.0):
                     raise SystemExit(
                         f"Devin API response exceeds {MAX_RESPONSE_BYTES} bytes."
                     )
+                if not body_bytes and path.endswith("/terminate"):
+                    return {}
                 return json.loads(body_bytes.decode("utf-8"))
     except urllib.error.HTTPError as exc:
         remaining = call_deadline - time.monotonic()
@@ -160,15 +169,67 @@ def request(method, path, payload=None, *, timeout=60.0):
     except (TimeoutError, socket.timeout) as exc:
         raise TimeoutError("Devin API request timed out") from exc
 
+# Bind the intent to this checkout, API and exact request without storing a
+# credential, prompt or remote URL. A stale receipt never authorizes a request.
+root = Path(git_value("rev-parse", "--show-toplevel") or os.getcwd()).resolve()
+digest = hashlib.sha256(json.dumps([base, prompt]).encode()).hexdigest()
+receipt = root / ".elves/runtime/devin" / (digest + ".json")
+session_id = None
+terminal = False
+
+
+def record(state):
+    atomic_write_json(receipt, {"state": state, "session_id": session_id}, repo_root=root)
+
+
+class Cancelled(BaseException):
+    pass
+
+
+def interrupt(signum, _frame):
+    # A second signal cannot interrupt reconciliation or replay the stop.
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        signal.signal(sig, signal.SIG_IGN)
+    raise Cancelled(signum)
+
+
+def cancel_known():
+    record("cancel_pending")
+    try:
+        # The stop is a separate bounded operation. Never substitute deletion.
+        reply = request("POST", session_path() + "/terminate", timeout=10)
+        if (not isinstance(reply, dict) or reply.get("error") or reply.get("success") is False
+                or reply.get("session_id", session_id) != session_id):
+            raise ValueError("unconfirmed termination")
+    except (Exception, SystemExit):
+        record("cancel_unknown")
+        print(f"Devin cancellation unconfirmed. Reconcile {session_id} using {receipt}", file=sys.stderr)
+    else:
+        record("cancel_requested")
+        print(f"Devin cancellation requested for {session_id}. Verify the remote result.", file=sys.stderr)
+
+
+def session_path():
+    return "/sessions/" + urllib.parse.quote(session_id, safe="")
+
+
 deadline = None if max_wait == 0 else time.monotonic() + max_wait
-create_timeout = 60.0
-if deadline is not None:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        print(f"Devin session creation timed out after {max_wait}s.", file=sys.stderr)
-        raise SystemExit(124)
-    create_timeout = min(60.0, remaining)
-try:
+with directory_lock(receipt.parent, name=digest + ".lock", repo_root=root):
+    if repo_regular_file_exists(root, receipt):
+        saved = read_json(receipt, repo_root=root)
+        raise SystemExit(f"Devin request already recorded ({saved.get('state')}). Reconcile {receipt} before retry.")
+    record("creating")
+print(f"Devin reconciliation record: {receipt}", file=sys.stderr, flush=True)
+for sig in (signal.SIGINT, signal.SIGTERM):
+    signal.signal(sig, interrupt)
+
+
+def run():
+    global session_id, terminal
+    # Storage contention must also consume the request budget.
+    create_timeout = 60.0 if deadline is None else min(60.0, deadline - time.monotonic())
+    if create_timeout <= 0:
+        raise TimeoutError
     created = request(
         "POST",
         "/sessions",
@@ -181,51 +242,71 @@ try:
         },
         timeout=create_timeout,
     )
+    candidate = created.get("session_id") if isinstance(created, dict) else None
+    if (not isinstance(candidate, str) or not candidate.strip() or not candidate.isprintable()
+            or candidate in {".", ".."}):
+        raise SystemExit("Devin session creation returned no usable session_id.")
+    session_id = candidate
+    record("running")
+    session_url = created.get("url") or ""
+    print(f"Devin session initiated: {session_id}", file=sys.stderr, flush=True)
+    if session_url:
+        print(f"Session URL: {session_url}", file=sys.stderr, flush=True)
+    if max_wait == 0:
+        print(json.dumps({"session_id": session_id, "url": session_url}))
+        raise SystemExit(0)
+
+    assert deadline is not None
+    while time.monotonic() < deadline:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            detail = request(
+                "GET",
+                session_path(),
+                timeout=min(60.0, remaining),
+            )
+        except TimeoutError:
+            break
+        if detail.get("session_id", session_id) != session_id:
+            raise SystemExit("Devin session ID mismatch. Reconcile the recorded ID.")
+        status = str(detail.get("status_enum") or detail.get("status") or "unknown").lower()
+        if status in {"finished", "blocked", "expired", "error", "failed"}:
+            terminal = True
+            record(status)
+            output = detail.get("structured_output")
+            if output is not None:
+                print(json.dumps(output, indent=2, ensure_ascii=False))
+            else:
+                messages = detail.get("messages") or []
+                if messages:
+                    print(json.dumps(messages[-1], indent=2, ensure_ascii=False))
+            pull_request = detail.get("pull_request") or {}
+            if pull_request.get("url"):
+                print("Pull request: " + str(pull_request["url"]), file=sys.stderr)
+            print(f"Devin session status: {status}", file=sys.stderr)
+            raise SystemExit(0 if status == "finished" else 3 if status == "blocked" else 1)
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(interval, remaining))
+
+    record("poll_timeout")
+    print(f"Check if the Devin session is still running after {max_wait}s: {session_id} {session_url}".rstrip(), file=sys.stderr)
+    raise SystemExit(124)
+
+
+try:
+    run()
+except Cancelled as exc:
+    if session_id and not terminal:
+        cancel_known()
+    raise SystemExit(128 + exc.args[0])
 except TimeoutError:
     print(f"Devin session creation timed out after {max_wait}s.", file=sys.stderr)
     raise SystemExit(124)
-session_id = created.get("session_id")
-session_url = created.get("url") or ""
-if not session_id:
-    raise SystemExit("Devin session creation returned no session_id: " + json.dumps(created))
-print(f"Devin session initiated: {session_id}", file=sys.stderr, flush=True)
-if session_url:
-    print(f"Session URL: {session_url}", file=sys.stderr, flush=True)
-if max_wait == 0:
-    print(json.dumps({"session_id": session_id, "url": session_url}))
-    raise SystemExit(0)
-
-assert deadline is not None
-while time.monotonic() < deadline:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        break
-    try:
-        detail = request(
-            "GET",
-            "/sessions/" + urllib.parse.quote(session_id, safe=""),
-            timeout=min(60.0, remaining),
-        )
-    except TimeoutError:
-        break
-    status = str(detail.get("status_enum") or detail.get("status") or "unknown").lower()
-    if status in {"finished", "blocked", "expired", "error", "failed"}:
-        output = detail.get("structured_output")
-        if output is not None:
-            print(json.dumps(output, indent=2, ensure_ascii=False))
-        else:
-            messages = detail.get("messages") or []
-            if messages:
-                print(json.dumps(messages[-1], indent=2, ensure_ascii=False))
-        pull_request = detail.get("pull_request") or {}
-        if pull_request.get("url"):
-            print("Pull request: " + str(pull_request["url"]), file=sys.stderr)
-        print(f"Devin session status: {status}", file=sys.stderr)
-        raise SystemExit(0 if status == "finished" else 3 if status == "blocked" else 1)
-    remaining = deadline - time.monotonic()
-    if remaining > 0:
-        time.sleep(min(interval, remaining))
-
-print(f"Devin session is still running after {max_wait}s: {session_id} {session_url}".rstrip(), file=sys.stderr)
-raise SystemExit(124)
+finally:
+    if session_id is None:
+        record("create_unknown")
+        print(f"Devin creation unconfirmed. Reconcile {receipt} before retry.", file=sys.stderr)
 PY

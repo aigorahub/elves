@@ -3429,7 +3429,7 @@ class RemoteApiRunnerTests(unittest.TestCase):
         self.assertEqual(manifest["main_task"]["id"], "wide-running")
 
     def test_devin_interrupted_create_and_poll_keep_one_reconciliation_record(self):
-        for action in ("create", "poll", "lost_cancel"):
+        for action in ("create", "poll", "lost_cancel", "timeout", "finished"):
             with self.subTest(action=action), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
                 (root / "sitecustomize.py").write_text(
@@ -3442,8 +3442,10 @@ class RemoteApiRunnerTests(unittest.TestCase):
                     "    if path == '/sessions':\n"
                     "        records = list(Path('.elves/runtime/devin').glob('*.json'))\n"
                     "        if records: Path('intent').write_bytes(records[0].read_bytes())\n"
+                    "        if action == 'timeout': raise TimeoutError()\n"
                     "        if action == 'create': os.kill(os.getpid(), signal.SIGTERM)\n"
                     "        return io.BytesIO(b'{\"session_id\":\"known-1\"}')\n"
+                    "    if action == 'finished': return io.BytesIO(b'{\"status\":\"finished\"}')\n"
                     "    if req.method == 'GET': os.kill(os.getpid(), signal.SIGTERM)\n"
                     "    if action == 'lost_cancel': raise TimeoutError()\n"
                     "    return io.BytesIO(b'{}')\n"
@@ -3455,14 +3457,18 @@ class RemoteApiRunnerTests(unittest.TestCase):
                 retry = run_script("run_devin.sh", "private task", env=env, cwd=root)
                 calls = (root / "requests").read_text().splitlines()
                 self.assertEqual(calls.count("POST /sessions"), 1, calls)
-                self.assertEqual(first.returncode, 143, first.stderr)
+                expected = {"timeout": 124, "finished": 0}.get(action, 143)
+                self.assertEqual(first.returncode, expected, first.stderr)
                 self.assertNotEqual(retry.returncode, 0)
                 self.assertEqual(json.loads((root / "intent").read_bytes())["state"], "creating")
                 record, = (root / ".elves/runtime/devin").glob("*.json")
                 self.assertNotIn("private task", record.read_text())
                 self.assertNotIn("fixture-key", record.read_text())
                 saved = json.loads(record.read_text())
-                if action == "create":
+                if action == "finished":
+                    self.assertEqual(calls, ["POST /sessions", "GET /sessions/known-1"])
+                    self.assertEqual(saved, {"state": "finished", "session_id": "known-1"})
+                elif action in {"create", "timeout"}:
                     self.assertEqual(calls, ["POST /sessions"])
                     self.assertEqual(saved["state"], "create_unknown")
                 else:

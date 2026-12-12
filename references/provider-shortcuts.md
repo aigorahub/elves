@@ -41,6 +41,16 @@ A chat cancellation alone gives no proof that the runner received a signal.
 For Fugu, check its log and use the partial salvage procedure below. For Manus,
 keep the task ID and resume the same roster manifest after interruption.
 
+The Devin runner reserves `.elves/runtime/devin/<request digest>.json` before
+creation. Keep this receipt. SIGINT or SIGTERM with a known, active ID sends
+one bounded `POST /sessions/{id}/terminate` request. `cancel_requested` records
+the request only. A lost reply leaves `cancel_pending` or `cancel_unknown`.
+A poll timeout retains the ID for follow-up. `creating` or `create_unknown`
+can mean the provider received the request without returning an ID. In each
+case check the original session or the provider activity log. An identical
+request stops at the receipt. Archive it only after the host confirms the
+outcome and authorizes a new task. Never repeat an unconfirmed operation.
+
 ## Route contracts
 
 - **Fugu:** requires the official `codex-fugu` launcher and its configured Sakana credentials.
