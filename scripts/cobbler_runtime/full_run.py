@@ -4358,6 +4358,7 @@ def authorize_ack(state: FullRunState, kind: str, pending: str) -> None:
 def save_state(repo_root: Path, state: FullRunState) -> Path:
     root = full_run_root(repo_root, state.session_id)
     ensure_private_dir(root, repo_root=Path(repo_root))
+    _save_provider_diagnostic(Path(repo_root), root, state)
     path = root / "state.json"
     atomic_write_json(path, state.to_dict(), repo_root=Path(repo_root))
     return path
@@ -6462,8 +6463,62 @@ FOLLOW_MODE_MODEL_INFERENCE = False
 FOLLOW_MODE_REPLACES_TIMED_CHAT = True
 
 
+def _save_provider_diagnostic(repo: Path, root: Path, state: FullRunState) -> None:
+    """Keep a category at the same commit point as the observed failure.
+
+    The supervisor merges stdout and stderr. Only a typed provider error can
+    distinguish a transport signal from task prose in that stream. A signal
+    never supplies exit evidence or authorizes another launch.
+    """
+    closed = state.closed_process_identity or {}
+    failed = (state.status == "failed" and state.next_action == "driver_wake_error"
+              and state.exit_code and state.blocker == f"provider nonzero exit: {state.exit_code}"
+              and closed.get("attempt") == state.attempt and closed.get("reason") == "validated_provider_exit")
+    stale = state.status == "stale" and state.next_action == "driver_wake_stale_heartbeat"
+    saved = state.monitor_cache.get("provider_diagnostic")
+    if failed and isinstance(saved, dict) and saved.get("closed_identity") == closed.get("identity_digest"):
+        return
+    state.monitor_cache.pop("provider_diagnostic", None)
+    if not (failed or stale):
+        return
+    # Native workers import full_run for their Git and identity checks.
+    from .native_worker import provider_error_class
+
+    try:
+        lines = read_repo_text_tail(repo, root / "transcript.log", max_bytes=MAX_TRANSCRIPT_TAIL_BYTES)
+        for line in reversed(lines):
+            try:
+                event = _loads_bounded_json(line, label="provider diagnostic")
+                _assert_bounded_json_structure(event, label="provider diagnostic")
+            except (ValueError, RecursionError, StorageError, ValidationIssue):
+                continue
+            if not isinstance(event, dict) or not isinstance(event.get("type"), str):
+                continue
+            expected = state.provider_session_id or state.session_id
+            if any(event.get(key) not in (None, expected) for key in ("session_id", "sessionId", "thread_id")):
+                continue
+            cause = provider_error_class(event)
+            if cause:
+                state.monitor_cache["provider_diagnostic"] = {
+                    "failure_class": cause, "attempt": state.attempt,
+                    "closed_identity": closed.get("identity_digest") if failed else None,
+                }
+                return
+    except (OSError, StorageError, UnicodeError):
+        # Missing diagnostics cannot discard authenticated exit evidence.
+        return
+
+
 def _driver_visible_blocker(state: FullRunState) -> str | None:
     """Return a categorical OAuth blocker without echoing worker free text."""
+    diagnostic = state.monitor_cache.get("provider_diagnostic")
+    if isinstance(diagnostic, dict) and diagnostic.get("attempt") == state.attempt:
+        cause = diagnostic.get("failure_class")
+        if cause in ("provider_quota", "provider_transport"):
+            if state.status == "stale":
+                return f"{cause} observed while stale. Exit unconfirmed."
+            if state.status == "failed":
+                return f"provider nonzero exit: {state.exit_code} ({cause})"
     if not state.blocker or state.grok_auth_strategy != "oauth_shared_file":
         return state.blocker
     categories = {

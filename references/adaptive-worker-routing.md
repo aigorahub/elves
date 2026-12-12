@@ -268,6 +268,12 @@ allows a corrected attempt under a new run ID. Earlier records without that
 proof still block when a child ID is missing. Use [native follow and stop](follow-mode.md)
 to inspect a stalled attempt.
 
+Native status reports `provider_signal` for an observed quota or transport
+error. A failed turn records `failure_class` as `provider_quota` or
+`provider_transport`. Pass that class to the retry guard. A live signal does
+not prove a stop. Recover the exact recorded session or leave the result
+unresolved when identity is missing.
+
 For exact recovery after failure, keep `--session-id` and the assigned branch.
 Give `native-worker launch` a distinct `--run-id` and the failed `--source-run-id`.
 The host checks the source record and stores its digest, original run ID, source

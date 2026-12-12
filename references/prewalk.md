@@ -21,6 +21,9 @@ staged -> launching_prewalk -> prewalking -> transition_ready
        -> launching_execution -> executing -> complete
 ```
 
+Quota errors return `provider_quota` to the driver for recovery on the same
+session. Transport errors return `provider_transport`. A guide transport stop
+preserves the session for the driver. Neither class permits a fresh fallback.
 Transport-only execution failures add `execution_backoff` and resume the execution route after the
 canonical 5m, 10m, and 20m delays. They never rerun the guide or consume substantive re-drive
 budget. Terminal failures preserve the private state, one redacted follow log, and the assigned

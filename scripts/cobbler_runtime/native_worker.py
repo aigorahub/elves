@@ -1200,31 +1200,36 @@ def parse_codex_thread_id(jsonl: str) -> str:
 
 _NATIVE_WORKER_STDERR_TAIL_CHARS = 2_000
 _PREWALK_TRANSIENT_BACKOFF_SECONDS = (300, 600, 1_200)
-_TRANSIENT_PROVIDER_MARKERS = (
-    "429",
-    "503",
-    "connection reset",
-    "network error",
-    "over capacity",
-    "overloaded",
-    "rate limit",
-    "temporarily unavailable",
-    "timed out",
-    "timeout",
-    "too many requests",
+_QUOTA_SIGNALS = (
+    "quota", "usage limit", "weekly limit", "credit balance", "out of credits",
+    "rate limit", "too many requests",
+)
+_TRANSPORT_SIGNALS = (
+    "connection reset", "network error", "over capacity", "overloaded",
+    "temporarily unavailable", "timed out", "timeout", "connection refused",
+    "econnreset", "stream disconnected",
 )
 
 
-def _transient_provider_failure(text: str) -> bool:
-    normalized = text.casefold()
-    return any(marker in normalized for marker in _TRANSIENT_PROVIDER_MARKERS)
+def provider_failure_class(text: str) -> str | None:
+    """Classify provider diagnostics only. No raw provider text enters a receipt."""
+    normalized = text.casefold().replace("_", " ").replace("-", " ")
+    if any(signal in normalized for signal in _QUOTA_SIGNALS) or re.search(r"\b429\b", normalized):
+        return "provider_quota"
+    if any(signal in normalized for signal in _TRANSPORT_SIGNALS) or re.search(r"\b503\b", normalized):
+        return "provider_transport"
+    return None
 
 
-# Structured stdout event types that report a provider/transport error. Only
-# these stdout events may contribute to transient-failure classification; task
-# narration on stdout (for example a worker discussing a "timeout" bug) never
-# does. Stderr lines remain in scope unconditionally.
 _PROVIDER_ERROR_EVENT_TYPES = frozenset({"error", "turn.failed", "thread.error", "stream_error"})
+
+
+def provider_error_class(event: dict[str, Any]) -> str | None:
+    if not _is_provider_error_event(event):
+        return None
+    # Session IDs, tool requests and echoed task text are not error messages.
+    details = [event.get(key) for key in ("code", "message", "status", "error", "reason", "error_type")]
+    return provider_failure_class(" ".join(str(value) for value in details if value is not None))
 
 
 def _parse_provider_event(line: str) -> dict[str, Any] | None:
@@ -1238,7 +1243,9 @@ def _parse_provider_event(line: str) -> dict[str, Any] | None:
 
 
 def _is_provider_error_event(event: dict[str, Any]) -> bool:
-    return event.get("type") in _PROVIDER_ERROR_EVENT_TYPES
+    return event.get("type") in _PROVIDER_ERROR_EVENT_TYPES or (
+        event.get("type") == "end" and (event.get("status") == "error" or bool(event.get("error")))
+    )
 
 
 def _run_key(run_id: str) -> str:
@@ -2384,7 +2391,9 @@ def _run_worker_phase(
     stderr_tail = ""
     observed_session_ids: list[str] = []
     session_mismatch = False
-    transient_transport_failure = False
+    provider_failure = None
+    for key in ("provider_signal", "failure_class", "transient_transport_failure"):
+        state.pop(key, None)
     child_started = time.monotonic()
     log_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     prompt_path: Path | None = None
@@ -2481,11 +2490,14 @@ def _run_worker_phase(
                         max_stream_bytes=NATIVE_OUTPUT_STREAM_MAX_BYTES,
                     ):
                         redacted = redact_text(line.rstrip("\n"))
-                        # Transient markers classify transport health only: stderr
-                        # lines and structured provider error events. Task stdout
-                        # content never flips the transient classification.
-                        if stream_name == "stderr" and _transient_provider_failure(redacted.text):
-                            transient_transport_failure = True
+                        event = _parse_provider_event(line) if stream_name == "stdout" else None
+                        cause = (provider_failure_class(redacted.text) if stream_name == "stderr"
+                                 else provider_error_class(event) if event is not None else None)
+                        # Quota requires host recovery even if the stream later disconnects.
+                        if cause and provider_failure not in {cause, "provider_quota"}:
+                            provider_failure = cause
+                            state["provider_signal"] = cause
+                            _publish_phase(state_path, state)
                         wrapper = {"stream": stream_name, "line": redacted.text}
                         if is_prewalk_run:
                             wrapper["phase"] = phase
@@ -2496,13 +2508,8 @@ def _run_worker_phase(
                         log.write(record)
                         log_bytes += record_bytes
                         log.flush()
-                        event = _parse_provider_event(line) if stream_name == "stdout" else None
                         if event is not None:
                             provider_event_count += 1
-                            if _is_provider_error_event(event) and _transient_provider_failure(
-                                redacted.text
-                            ):
-                                transient_transport_failure = True
                             observed = _provider_session_id_from_event(
                                 event, host=str(state.get("host")) if state.get("host") else None
                             )
@@ -2554,6 +2561,14 @@ def _run_worker_phase(
                     "runtime_seconds": runtime_seconds,
                 }
             )
+    transient_transport_failure = bool(code and provider_failure and not session_mismatch)
+    state["transient_transport_failure"] = transient_transport_failure
+    if transient_transport_failure:
+        state["failure_class"] = provider_failure
+        if phase_attempt is not None:
+            phase_attempt["failure_class"] = provider_failure
+    else:
+        state.pop("provider_signal", None)
     state["provider_event_count"] = int(state.get("provider_event_count") or 0) + provider_event_count
     # Preserve the bounded stderr tail on any failing exit, including runs
     # that emitted provider events: transport diagnostics often land on
@@ -2611,6 +2626,8 @@ def _terminalize_native_worker(
         state["final_head"] = None
     if errors:
         _set_status(state, "failed")
+        state.pop("failure_class", None)
+        state["transient_transport_failure"] = False
         # A timed-out verification is an infrastructure failure, not evidence
         # of worker misbehavior; only a real check failure is a violation.
         state["failure_reason"] = (
@@ -3022,6 +3039,7 @@ def _run_clean_single_phase_fallback(
         fixture_script=Path(fixture) if fixture else None,
     )
     state["abandoned_prewalk_session_id"] = state.get("session_id")
+    state.pop("observed_session_id", None)
     state["session_id"] = fresh.session_id
     state["session_id_source"] = fresh.session_id_source
     state["argv"] = list(fresh.argv)
@@ -3091,6 +3109,7 @@ def _run_execution_with_transient_retries(
         if (
             result.exit_code == 0
             or result.session_mismatch
+            or state.get("failure_class") == "provider_quota"
             or not result.transient_transport_failure
         ):
             break
@@ -3198,6 +3217,11 @@ def _supervise_prewalk(
             failure_reason="prewalk_session_continuity_violation",
         )
     if guide.exit_code != 0:
+        if guide.transient_transport_failure:
+            return _terminalize_native_worker(
+                state_path=state_path, state=state, worktree=worktree, exit_code=guide.exit_code,
+                failure_reason="prewalk_guide_exit_before_checkpoint",
+            )
         state["prewalk"]["recovery_attempts"] = 1
         _set_status(state, "launching_prewalk")
         _publish_phase(state_path, state)
@@ -3226,7 +3250,7 @@ def _supervise_prewalk(
                 failure_reason="prewalk_session_continuity_violation",
             )
         if recovery.exit_code != 0:
-            if _clean_fallback_allowed(state, worktree):
+            if not recovery.transient_transport_failure and _clean_fallback_allowed(state, worktree):
                 return _run_clean_single_phase_fallback(
                     state_path=state_path,
                     log_path=log_path,

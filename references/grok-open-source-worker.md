@@ -251,6 +251,12 @@ provider call is still making progress. Use the configured --stale-after value.
 The default is 300 seconds. Report observable progress in the summary. Host
 discovery and repeated polls do not refresh liveness. A stale run retains its
 pending checkpoint. Await parks again until the next material change or timeout.
+A validated nonzero exit can include `provider_quota` or `provider_transport`
+in the blocker. The monitor reads typed errors from the private transcript
+tail and saves only the category for that attempt. It ignores ordinary output.
+A signal on a stale, live run does not prove exit. The driver must verify
+settlement and the exact session before recovery. A class grants no restart.
+
 Monitor and await return a nonzero exit for a driver wake. Inspect next_action.
 Healthy progress and final_readiness have different meanings. A follow safety
 failure persists across restart. Review uses only confidence records for this
