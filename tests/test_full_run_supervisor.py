@@ -1429,6 +1429,15 @@ class FullRunReportValidationTests(unittest.TestCase):
             self.assertNotIn("unrelated", ctx["review_prompt_block"])
             self.assertIn("3 reservation(s)", ctx["review_prompt_block"])
             self.assertNotIn("batch-1", ctx["review_prompt_block"])
+            write_confidence_sidecar(Path(tmp), key="batch-1", payload={
+                "session_id": "session-1", "head": "b" * 40,
+                "unsure_about": [], "has_unsure_answer": True, "source": "event"})
+            ctx = build_worker_confidence_review_context(
+                session_id="session-1", branch="feat/x", final_head="b" * 40,
+                report={"batches": [{"id": "B1"}]}, events=[], repo_root=Path(tmp))
+            row = next(row for row in ctx["signals"] if row["batch"] == "B1")
+            self.assertEqual(row["signal_status"], "partial")
+            self.assertEqual(row["attention"], "focused")
 
     def test_review_context_turns_confidence_into_required_attention(self) -> None:
         report = self._complete()
@@ -7574,6 +7583,9 @@ class FullRunLifecycleTests(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 m._prepare_resume_attempt(self.repo, state)
         state = load_state(self.repo, self.session)
+        wake = await_full_run(self.repo, session_id=self.session, timeout_seconds=0, quiet=True)
+        self.assertEqual(wake["next_action"], "driver_wake_resume_archive")
+        self.assertFalse(wake.get("await_timed_out"))
         m._prepare_resume_attempt(self.repo, state)
         self.assertEqual(state.attempt, 2)
         self.assertEqual(state.acknowledged_high_risk_checkpoints, ["proof"])
