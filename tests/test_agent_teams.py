@@ -25,6 +25,20 @@ def session():
     return {'team': {'version': 1, 'driver': DRIVER, 'contributors': [{**DRIVER, 'role':'lead'}], 'helpers': {}}}
 
 
+def team_command(root, state, *args, data=None):
+    import argparse
+    from cobbler_runtime import teams
+
+    parser = argparse.ArgumentParser()
+    teams.add_parser(parser.add_subparsers())
+    source = root / "input.json"
+    if data is not None:
+        source.write_text(json.dumps(data))
+        args = (*args, "--input", str(source))
+    parsed = parser.parse_args(["team", *args, "--repo-root", str(root)])
+    return teams._run(parsed, state, lambda: (root / "session.json").write_text(json.dumps(state)))
+
+
 class TeamTests(unittest.TestCase):
     def test_contributors_cannot_review_same_family_fresh_can(self):
         state = session()
@@ -36,6 +50,40 @@ class TeamTests(unittest.TestCase):
         result = reviewer_check(state, REVIEWER)
         self.assertTrue(result['independent'])
         self.assertFalse(result['different_family'])
+
+    def test_clone_helper_and_interrupted_discussion_exclude_the_original_sessions(self):
+        import hashlib
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            clone = root / "clone"
+            subprocess.run(["git", "clone", "-q", str(root), str(clone)], check=True,
+                           stderr=subprocess.PIPE)
+            state = dict(session(), worktree_path=str(root), run_id="r")
+            result, code = team_command(root, state, "add-helper", data={
+                "task_id": "independent", "task": f"Write in {clone}", "role": "implementer",
+                "identity": HELPER, "owned_surfaces": ["src"]})
+            self.assertEqual(code, 0, result)
+            with self.assertRaises(ValidationIssue):
+                reviewer_check(state, HELPER)
+            runs = state["team"]["discussion_runs"] = {"d": {"state": "running", "phases": {}}}
+            artifact = root / ".elves/runtime/team-discussions" / hashlib.sha256(b"d").hexdigest()
+            artifact.mkdir(parents=True)
+            (artifact / "proposals.json").write_text(json.dumps({"lane_results": [{
+                "process_launched": True, "adapter": "codex", "actual_model": DRIVER["model"],
+                "native_session_id": "proposer", "execution_id": "first"}]}))
+            result, code = team_command(root, state, "discussion-resolve", "--discussion-id", "d",
+                                        data={"outcome": "cancelled", "evidence": "checked stopped sessions",
+                                              "contributors": [dict(HELPER, session_id="critic")]})
+            self.assertEqual(code, 0, result)
+            self.assertEqual(runs["d"]["state"], "cancelled")
+            saved = json.loads((root / "session.json").read_text())
+            for candidate in (dict(DRIVER, session_id="proposer"), dict(HELPER, session_id="critic"),
+                              dict(REVIEWER, execution_id="first")):
+                with self.subTest(candidate=candidate), self.assertRaises(ValidationIssue):
+                    reviewer_check(saved, candidate)
+            self.assertTrue(reviewer_check(saved, REVIEWER)["independent"])
 
     def test_worker_report_cannot_remove_ledger_or_callback(self):
         state = {**session(), 'team_callback': {'protocol':1}}
@@ -267,6 +315,66 @@ class CallbackTests(unittest.TestCase):
     def test_duplicate_id_mismatch_rejected_before_call(self):
         with patch.object(self.adapter,'retry',return_value={}): self.adapter.post(self.msg)
         with self.assertRaises(ValidationIssue): self.adapter.post({**self.msg,'body':{'text':'changed'}})
+
+    def test_parked_driver_cannot_ack_and_lost_reply_preserves_one_decision(self):
+        from cobbler_runtime.teams import callback_for
+        root = self.root.resolve()
+        state = dict(session(), worktree_path=str(root), run_id="r1")
+        incoming = {**self.msg, "receipt": "first", "sender": HELPER, "status": "claimed"}
+        acks = []
+
+        def call(*args):
+            if args[0] == "capabilities":
+                return {"protocol": 1, "delivery": "checkpoint", "automatic_wake": False}
+            if args[0] == "receive":
+                return {"messages": [incoming]}
+            acks.append(args)
+            if len(acks) == 1:
+                raise ValidationIssue("team_callback_ambiguous", "reply lost")
+            return {"message_id": "m1", "status": "consumed"}
+
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root)}), patch.object(CallbackAdapter, "call", side_effect=call):
+            self.assertEqual(team_command(root, state, "configure-callback", data=self.config)[1], 0)
+            adapter = callback_for(state, root)
+            adapter.checkpoint("before-review")
+            args = ("consume", "--message-id", "m1")
+            state["team_parked"] = True
+            self.assertEqual(team_command(root, state, *args, data={"decision": "held"})[1], 1)
+            self.assertEqual(acks, [])
+            self.assertEqual(adapter.status()["inbox"][0]["status"], "received")
+            state["team_parked"] = False
+            self.assertEqual(team_command(root, state, *args, data={"decision": "done"})[1], 1)
+            self.assertEqual(adapter.status()["inbox"][0]["status"], "decided")
+            self.assertEqual(team_command(root, state, *args, data={"decision": "changed"})[1], 1)
+            self.assertEqual(team_command(root, state, *args, data={"decision": "done"})[1], 0)
+            self.assertEqual(acks, [("ack", "--actor", self.config["actor_credential"],
+                                     "--message-id", "m1", "--receipt", "first")] * 2)
+            self.assertEqual(adapter.status()["inbox"][0]["status"], "consumed")
+
+    def test_driver_can_resolve_failed_delivery_without_posting_again(self):
+        from cobbler_runtime.teams import callback_for
+        root = self.root.resolve()
+        state = dict(session(), worktree_path=str(root), run_id="r1")
+        with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(root)}), patch.object(CallbackAdapter, "call") as call:
+            call.return_value = {"protocol": 1, "delivery": "checkpoint", "automatic_wake": False}
+            self.assertEqual(team_command(root, state, "configure-callback", data=self.config)[1], 0)
+            adapter = callback_for(state, root)
+            for status in ("expired", "retired", "unresolved"):
+                call.side_effect = [call.return_value, {"message_id": status, "status": status}]
+                with self.assertRaises(ValidationIssue):
+                    adapter.post(dict(self.msg, message_id=status))
+                call.reset_mock()
+                args = ("resolve-delivery", "--message-id", status)
+                proof = {"driver": DRIVER, "outcome": "abandoned", "status": status,
+                         "evidence": "inspected transport and stopped task"}
+                for invalid in (dict(proof, driver=HELPER), dict(proof, evidence="")):
+                    self.assertEqual(team_command(root, state, *args, data=invalid)[1], 1)
+                self.assertEqual(team_command(root, state, *args, data=proof)[1], 0)
+                self.assertEqual(team_command(root, state, *args, data=proof)[1], 0)
+                self.assertEqual(adapter.retry(status)["status"], "resolved")
+                self.assertEqual(adapter.post(dict(self.msg, message_id=status))["status"], "resolved")
+                call.assert_not_called()
+            self.assertEqual({row["status"] for row in adapter.status()["outbox"]}, {"resolved"})
 
     def test_busy_checkpoint_never_calls_transport(self):
         with patch.object(self.adapter,'call') as call:

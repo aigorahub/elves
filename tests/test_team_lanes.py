@@ -294,6 +294,51 @@ class WriterLanesTests(unittest.TestCase):
         self.assertEqual(state["completed"], ["L1"])
         self.assertTrue(restarted.integrate(actor=self.actor, lane_id="L1")["all_integrated"])
 
+    def test_unrelated_driver_commit_after_reservation_can_retry_once(self):
+        _, _, head = self.completed()
+        self.reserve()
+        tip = self.commit(self.repo, "elsewhere.txt", "independent\n")
+        store = tl.LaneStore(self.path)
+        result = store.reconcile(actor=self.actor, lane_id="L1", outcome="not-applied")
+        self.assertEqual(result["completed"], ["L1"])
+        self.assertEqual(self.git(self.repo, "rev-parse", "HEAD"), tip)
+        store.integrate(actor=self.actor, lane_id="L1")
+        self.assertEqual(self.git(self.repo, "show", "-s", "--format=%P"), tip + " " + head)
+        self.assertIssue("team_lanes_integration_state", store.integrate, actor=self.actor, lane_id="L1")
+
+    def test_reservation_keeps_ambiguous_reflog_and_overlapping_history_blocked(self):
+        _, _, head = self.completed()
+        self.reserve()
+        before = self.git(self.repo, "rev-parse", "HEAD")
+        self.commit(self.repo, "L1/driver.txt", "owned\n")
+        self.git(self.repo, "revert", "--no-edit", "HEAD")
+        self.assertIssue("team_lanes_reconcile_ambiguous", self.store.reconcile,
+                         actor=self.actor, lane_id="L1", outcome="not-applied")
+        self.git(self.repo, "merge", "--no-ff", "--no-edit", head)
+        self.git(self.repo, "reset", "--hard", before)
+        self.assertIssue("team_lanes_reconcile_ambiguous", self.store.reconcile,
+                         actor=self.actor, lane_id="L1", outcome="not-applied")
+        self.assertEqual(self.store.status()["integrating"], ["L1"])
+
+    def test_unlinked_writer_and_host_lease_cannot_review_their_own_run(self):
+        from cobbler_runtime.leases import LeaseStore, WriterLease, LeaseState
+        from cobbler_runtime.teams import reviewer_check
+
+        self.write_session()
+        path, worker = self.register()
+        state = json.loads(self.session_path.read_text())
+        writer = {"session_id": worker["session"], "kind": worker["kind"], "model": worker["model"]}
+        lease = WriterLease(lease_id="lease", session_id="lease-writer", adapter="grok-build",
+                            host_checkout=str(self.repo), worker_checkout=str(path),
+                            base_head=self.git(self.repo, "rev-parse", "HEAD"),
+                            profile="grok-build-write", state=LeaseState.CLOSED)
+        LeaseStore(self.repo).save(lease)
+        for sid in (worker["session"], lease.session_id):
+            with self.subTest(sid=sid):
+                self.assertIssue("team_reviewer_contributor", reviewer_check,
+                                 session=state, reviewer=dict(writer, session_id=sid))
+        self.assertTrue(reviewer_check(state, dict(writer, session_id="fresh"))["independent"])
+
     def test_reservation_blocks_other_integrations(self):
         self.completed()
         self.completed("L2")
