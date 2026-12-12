@@ -3439,11 +3439,15 @@ class FullRunGrokArgvTests(unittest.TestCase):
             self.assertEqual(goal_argv[goal_argv.index("--prompt-file") + 1], str(goal_path))
             self.assertTrue(goal_path.read_text(encoding="utf-8").startswith("/goal "))
             self.assertEqual(goal_path.read_bytes(), b"/goal " + packet.read_bytes())
-            for prompt in (Path(state.staged_packet_path), goal_path):
+            for prompt, identity, digest, command in (
+                (Path(state.staged_packet_path), state.staged_packet_identity, state.packet_sha256, argv),
+                (goal_path, state.goal_prompt_identity, state.goal_prompt_sha256, goal_argv),
+            ):
                 supervisor = full_run_module._provider_supervisor_argv(
-                    root=goal_path.parent, session_id=state.session_id, provider_argv=goal_argv,
+                    root=goal_path.parent, session_id=state.session_id, provider_argv=command,
                     attempt=state.attempt, supervisor_executable="fixture",
-                    **_packet_binding_kwargs(prompt),
+                    staged_packet_path=str(prompt), staged_packet_identity=identity,
+                    packet_sha256=digest, packet_size=prompt.stat().st_size,
                 )
                 self.assertEqual(int(supervisor[-1]), prompt.stat().st_size)
             self.assertEqual(state.goal_launch_mode, "headless_slash_goal")
