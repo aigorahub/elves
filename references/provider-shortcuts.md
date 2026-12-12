@@ -29,6 +29,18 @@ The external council lanes under Cobbler use `dispatch_external.py`. On Linux an
 remain unavailable when the recursive process-boundary gate cannot bind the child generation.
 A successful `bwrap` probe does not make that separate council boundary ready.
 
+## Stop a shortcut at its runner
+
+Send SIGINT or SIGTERM to the Grok or omp runner. It stops the process group it
+started, waits for the leader and removes the snapshot. The same cleanup runs
+on timeout. Set `ELVES_GROK_MAX_WAIT_SECONDS` or `ELVES_OMP_MAX_WAIT_SECONDS` to
+a positive integer. Both default to 600 seconds to bound a hung CLI. Grok streams
+output and keeps a diagnostic tail. On abort, omp prints bounded redacted
+diagnostics on stderr. Never use partial output as a successful review.
+A chat cancellation alone gives no proof that the runner received a signal.
+For Fugu, check its log and use the partial salvage procedure below. For Manus,
+keep the task ID and resume the same roster manifest after interruption.
+
 ## Route contracts
 
 - **Fugu:** requires the official `codex-fugu` launcher and its configured Sakana credentials.

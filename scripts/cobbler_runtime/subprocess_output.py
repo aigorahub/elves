@@ -14,7 +14,8 @@ import selectors
 import signal
 import subprocess
 import time
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from typing import Any
 
 CHUNK_BYTES = 64 * 1024
@@ -137,8 +138,37 @@ class AsyncCapture:
             await asyncio.gather(exited, overflowed, return_exceptions=True)
 
 
+class ShortcutCancelled(InterruptedError):
+    def __init__(self, signum: int):
+        self.code = 128 + signum
+        self.output = self.stderr = b""
+        super().__init__(f"shortcut interrupted by {signal.Signals(signum).name}")
+
+
+@contextmanager
+def shortcut_signals() -> Iterator[Callable[[], None]]:
+    """Defer interruption until the snapshot and any new child have cleanup owners."""
+    pending = 0
+
+    def remember(signum: int, _frame: Any) -> None:
+        nonlocal pending
+        pending = pending or signum
+
+    def check() -> None:
+        if pending:
+            raise ShortcutCancelled(pending)
+
+    previous = {sig: signal.signal(sig, remember) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        yield check
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
 def _pipe_chunks(proc: Any, *, deadline: float | None = None,
-                 timeout: float | None = None) -> Iterator[tuple[str, bytes]]:
+                 timeout: float | None = None,
+                 check_cancel: Callable[[], None] | None = None) -> Iterator[tuple[str, bytes]]:
     """Read fixed-size binary chunks fairly from both pipes on supported POSIX hosts."""
     with selectors.DefaultSelector() as selector:
         for name in ("stdout", "stderr"):
@@ -147,6 +177,8 @@ def _pipe_chunks(proc: Any, *, deadline: float | None = None,
                 os.set_blocking(stream.fileno(), False)
                 selector.register(stream, selectors.EVENT_READ, name)
         while selector.get_map():
+            if check_cancel:
+                check_cancel()
             remaining = None if deadline is None else deadline - time.monotonic()
             if remaining is not None and remaining <= 0:
                 raise subprocess.TimeoutExpired(proc.args, timeout)
@@ -192,23 +224,41 @@ def iter_bounded_lines(proc: Any, *, max_line_bytes: int,
 def run_bounded(argv: Sequence[str], *, timeout: float, cwd: str | None = None,
                 env: Mapping[str, str] | None = None, text: bool = False,
                 max_stdout: int = DEFAULT_OUTPUT_BYTES,
-                max_stderr: int = DEFAULT_OUTPUT_BYTES) -> subprocess.CompletedProcess:
-    """Closed-stdin POSIX helper with bounded capture, deadline, and failure cleanup."""
+                max_stderr: int = DEFAULT_OUTPUT_BYTES,
+                check_cancel: Callable[[], None] | None = None,
+                stream: Callable[[str, bytes], None] | None = None) -> subprocess.CompletedProcess:
+    """Capture bounded results, or forward live streams and retain diagnostic tails only."""
     if isinstance(timeout, bool) or not math.isfinite(timeout) or timeout <= 0:
         raise ValueError("timeout must be finite and positive")
     captures = {"stdout": ByteCapture(max_stdout), "stderr": ByteCapture(max_stderr)}
     deadline = time.monotonic() + timeout
+    if check_cancel:
+        check_cancel()
     proc = subprocess.Popen(list(argv), cwd=cwd, env=env, stdin=subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             start_new_session=True, bufsize=0)
     try:
-        for name, chunk in _pipe_chunks(proc, deadline=deadline, timeout=timeout):
+        for name, chunk in _pipe_chunks(proc, deadline=deadline, timeout=timeout,
+                                        check_cancel=check_cancel):
             captures[name].feed(chunk)
-            if captures[name].exceeded:
+            if stream:
+                stream(name, chunk)
+            elif captures[name].exceeded:
                 raise OutputLimitExceeded(name, captures[name].limit,
                                           stdout=captures["stdout"].value(),
                                           stderr=captures["stderr"].value())
-        proc.wait(timeout=max(0.001, deadline - time.monotonic()))
+        # A provider can close both pipes and keep working. Stay interruptible
+        # without reaping the group leader before the last cancellation check.
+        while True:
+            if check_cancel:
+                check_cancel()
+            remaining = max(0.001, deadline - time.monotonic())
+            try:
+                proc.wait(timeout=min(remaining, 0.2) if check_cancel else remaining)
+                break
+            except subprocess.TimeoutExpired:
+                if not check_cancel or time.monotonic() >= deadline:
+                    raise
         out, err = captures["stdout"].value(), captures["stderr"].value()
         if text:
             out, err = out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
@@ -216,12 +266,13 @@ def run_bounded(argv: Sequence[str], *, timeout: float, cwd: str | None = None,
     except BaseException as exc:
         # This helper created the process group. Do not signal a caller's group.
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
+            if proc.returncode is None:
+                os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
         finally:
             proc.wait(timeout=5)
-        if isinstance(exc, subprocess.TimeoutExpired):
+        if isinstance(exc, (subprocess.TimeoutExpired, ShortcutCancelled)):
             exc.output = captures["stdout"].value()
             exc.stderr = captures["stderr"].value()
         raise

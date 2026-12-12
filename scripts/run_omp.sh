@@ -50,7 +50,6 @@ MAX_WAIT="${ELVES_OMP_MAX_WAIT_SECONDS:-600}"
 exec python3 - "$PROMPT_CONTENT" "$REPO_ROOT" "$WRITE_MODE" "$MODEL" "$PROFILE" "$MAX_WAIT" "$SCRIPT_DIR" <<'PY'
 import os
 import shutil
-import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -80,6 +79,9 @@ from cobbler_runtime.isolation import (
 from cobbler_runtime.review_routes import (
     classify_review_route_failure,
     route_unavailable_directive,
+)
+from cobbler_runtime.subprocess_output import (
+    DIAGNOSTIC_TAIL_BYTES, OutputLimitExceeded, ShortcutCancelled, run_bounded, shortcut_signals,
 )
 from cobbler_runtime.schema import ValidationIssue
 
@@ -166,7 +168,7 @@ def resolve_credential(model_id: str) -> tuple[str, str]:
 credential_name, credential_value = resolve_credential(model)
 
 try:
-    with isolated_lane(
+    with shortcut_signals() as check_cancel, isolated_lane(
         IsolationSpec(
             repo_root=repo_root,
             lane_id=f"omp-shortcut-{os.getpid()}",
@@ -211,25 +213,10 @@ try:
         )
         command = wrap_argv_with_sandbox(argv, lane, mount_proc=False)
 
-        def _alarm(signum, frame):
-            raise TimeoutError(f"omp shortcut exceeded {max_wait}s wall")
-
-        if hasattr(signal, "SIGALRM"):
-            signal.signal(signal.SIGALRM, _alarm)
-            signal.alarm(max_wait)
-        try:
-            proc = subprocess.run(
-                command,
-                cwd=str(lane.snapshot),
-                env=lane.env,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=False,
-            )
-        finally:
-            if hasattr(signal, "SIGALRM"):
-                signal.alarm(0)
+        proc = run_bounded(
+            command, cwd=str(lane.snapshot), env=lane.env, text=True,
+            timeout=max_wait, check_cancel=check_cancel,
+        )
 
         # Validate JSONL when present; exit zero alone is insufficient.
         stdout = proc.stdout or ""
@@ -253,7 +240,19 @@ try:
 except ValidationIssue as exc:
     _route_unavailable(2, f"{exc.code}: {exc.message}")
     raise SystemExit(f"Error: omp shortcut isolation failed: {exc}") from exc
-except TimeoutError as exc:
-    _route_unavailable(124, str(exc))
-    raise SystemExit(str(exc)) from exc
+except (ShortcutCancelled, subprocess.TimeoutExpired, OutputLimitExceeded) as exc:
+    from cobbler_runtime.context import redact_text
+
+    if isinstance(exc, subprocess.TimeoutExpired):
+        code, reason = 124, f"omp shortcut timed out after {max_wait}s"
+    else:
+        code, reason = getattr(exc, "code", 125), str(exc)
+    print(reason, file=sys.stderr)
+    # Partial JSONL must never reach stdout as an accepted result.
+    for data in (exc.output, exc.stderr):
+        if data:
+            diagnostic = redact_text(data.decode("utf-8", "replace"), exact_values={credential_value})
+            print(diagnostic.text[-DIAGNOSTIC_TAIL_BYTES:], file=sys.stderr)
+    _route_unavailable(code, reason)
+    raise SystemExit(code)
 PY

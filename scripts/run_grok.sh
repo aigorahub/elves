@@ -48,7 +48,6 @@ GROK_EFFORT="${ELVES_GROK_EFFORT:-}"
 
 exec python3 - "$PROMPT_CONTENT" "$REPO_ROOT" "$SCRIPT_DIR" "$GROK_MODEL" "$GROK_EFFORT" <<'PY'
 import ast
-import collections
 import json
 import os
 from pathlib import Path
@@ -85,6 +84,9 @@ from cobbler_runtime.review_routes import (  # noqa: E402
     classify_review_route_failure,
     route_unavailable_directive,
 )
+from cobbler_runtime.subprocess_output import (
+    DIAGNOSTIC_TAIL_BYTES, ShortcutCancelled, run_bounded, shortcut_signals,
+)
 from cobbler_runtime.schema import ValidationIssue  # noqa: E402
 
 
@@ -94,6 +96,20 @@ def _route_unavailable(status: int, text: str = "") -> None:
         return
     reason = classify_review_route_failure(exit_code=status, text=text) or "provider"
     print(route_unavailable_directive("Grok", reason), file=sys.stderr)
+
+
+try:
+    max_wait = int(os.environ.get("ELVES_GROK_MAX_WAIT_SECONDS", "600"))
+    if max_wait < 1:
+        raise ValueError
+except ValueError:
+    raise SystemExit("Error: ELVES_GROK_MAX_WAIT_SECONDS must be a positive integer.")
+
+
+def forward(name, chunk):
+    output = getattr(sys, name).buffer
+    output.write(chunk)
+    output.flush()
 
 
 parent = dict(os.environ)
@@ -177,7 +193,7 @@ def configured_model_default() -> str:
 
 
 try:
-    with isolated_lane(
+    with shortcut_signals() as check_cancel, isolated_lane(
         IsolationSpec(
             repo_root=repo_root,
             lane_id=f"grok-shortcut-{os.getpid()}",
@@ -272,32 +288,18 @@ try:
             lane,
             mount_proc=False,
         )
-        # stdout streams live. stderr is passed through byte for byte while a
-        # bounded tail is kept, so a quota or auth message classifies correctly
-        # instead of collapsing to a generic provider failure. The retained text
-        # is used only to pick a reason code; it is never re-printed.
-        process = subprocess.Popen(
-            command,
-            cwd=lane.snapshot,
-            env=lane.env,
-            stderr=subprocess.PIPE,
+        result = run_bounded(
+            command, cwd=str(lane.snapshot), env=lane.env, timeout=max_wait,
+            check_cancel=check_cancel, stream=forward,
+            max_stdout=DIAGNOSTIC_TAIL_BYTES, max_stderr=DIAGNOSTIC_TAIL_BYTES,
         )
-        tail = collections.deque(maxlen=8 * 1024)
-        assert process.stderr is not None
-        with process.stderr:
-            while True:
-                chunk = process.stderr.read(4096)
-                if not chunk:
-                    break
-                sys.stderr.buffer.write(chunk)
-                sys.stderr.buffer.flush()
-                tail.extend(chunk)
-        returncode = process.wait()
-        _route_unavailable(
-            returncode,
-            bytes(tail).decode("utf-8", "replace"),
-        )
-        raise SystemExit(returncode)
+        _route_unavailable(result.returncode, result.stderr.decode("utf-8", "replace"))
+        raise SystemExit(result.returncode)
+except (ShortcutCancelled, subprocess.TimeoutExpired) as exc:
+    code = exc.code if isinstance(exc, ShortcutCancelled) else 124
+    print(str(exc) if code != 124 else f"Grok shortcut timed out after {max_wait}s", file=sys.stderr)
+    _route_unavailable(code, exc.stderr.decode("utf-8", "replace"))
+    raise SystemExit(code)
 except ValidationIssue as exc:
     print(f"Error: Grok isolation failed closed: {exc}", file=sys.stderr)
     _route_unavailable(2, f"{exc.code}: {exc.message}")

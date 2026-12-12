@@ -150,6 +150,9 @@ assume `./scripts` belongs to the target repository and do not execute mappings 
   never `opm`; omp is also a supported main driver via `~/.omp/agent/skills/elves`; run-scoped
   profile isolation; Linux omits procfs and has no Codex `/proc/self/exe` view)
 
+On SIGINT, SIGTERM or timeout the Grok and omp shortcuts stop their process
+groups and release their snapshots. See [shortcut recovery](references/provider-shortcuts.md#stop-a-shortcut-at-its-runner).
+
 Codex uses the `$elves` or natural-language forms above, not invented top-level `/fugu`, `/manus`,
 `/grok`, `/devin`, or `/omp` commands. Explicit invocation authorizes the provider call and any associated
 provider usage, but not merge, protected-ref, secret, or approval-bypass authority.
