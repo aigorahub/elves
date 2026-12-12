@@ -1452,8 +1452,7 @@ def _check_host_landing_control(session, repo_root, report, *, args, path, curre
     # Network checks and callback collection must not block session writers.
     # Serialize the final read and publication with those writers.
     from contextlib import nullcontext
-    from cobbler_runtime.teams import session_lock
-    with (nullcontext() if parent else session_lock(path)):
+    with (nullcontext() if parent else session_update(path, repo_root=repo_root)):
         clean = _clean_at(repo_root, current_head)
         if not parent and path.read_bytes() != _blob(repo_root, path, current_head):
             clean = False
