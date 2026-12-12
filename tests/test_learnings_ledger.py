@@ -412,6 +412,26 @@ class LedgerEntryBoundaryTests(unittest.TestCase):
             ll.rollback_last(path)
             self.assertEqual(path.read_bytes(), baseline)
 
+    def test_retired_entry_cannot_be_restored_inside_a_new_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Rules\n\n- [L1] first\n  proof\n- [L2] next\n## Retired Learnings\n")
+            ll.apply_edits(path, [{"action": "retire", "id": "L1", "reason": "old"}])
+            digest = ll.DIGEST_BEGIN + "\n" + ll.DIGEST_END + "\n"
+            path.write_text(path.read_text().replace("## Rules\n", "## Rules\n" + digest))
+            ll.rollback_last(path)
+            self.assertIn("- [L1] first\n  proof\n", path.read_text().split(ll.DIGEST_END)[1])
+            self.assertEqual(ll.validate_file(path)["managed_count"], 2)
+
+    def test_retire_from_unterminated_eof_to_earlier_section_keeps_separator(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = _write(Path(tmp), "## Retired Learnings\r\n\r\n## Rules\r\n\r\n- [L1] last\r\n  detail")
+            before = path.read_bytes()
+            ll.apply_edits(path, [{"action": "retire", "id": "L1", "reason": "old"}])
+            retired = path.read_bytes()
+            ll.rollback_last(path)
+            self.assertEqual(path.read_bytes(), before)
+            self.assertTrue(retired.endswith(b"## Rules\r\n\r\n"))
+
     def test_rollback_refuses_a_changed_continuation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = _write(Path(tmp), "## Rules\n- [L1] initial\n")
