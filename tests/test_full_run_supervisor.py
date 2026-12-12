@@ -1418,6 +1418,17 @@ class FullRunReportValidationTests(unittest.TestCase):
             self.assertIn("mine", ctx["review_prompt_block"])
             self.assertNotIn("alien", ctx["review_prompt_block"])
             self.assertNotIn("stale", ctx["review_prompt_block"])
+            write_confidence_sidecar(Path(tmp), key="batch-1", payload={
+                "session_id": "session-1", "head": "b" * 40, "confidence": "low",
+                "unsure_about_count": 3, "has_unsure_answer": True, "source": "event"})
+            ctx = build_worker_confidence_review_context(
+                session_id="session-1", branch="feat/x", final_head="b" * 40,
+                report={"batches": [{"id": "B1"}]}, repo_root=Path(tmp),
+                events=[{"type": "batch_complete", "batch": 1, "head": "c" * 40,
+                         "confidence": "low", "unsure_about": ["unrelated"]}])
+            self.assertNotIn("unrelated", ctx["review_prompt_block"])
+            self.assertIn("3 reservation(s)", ctx["review_prompt_block"])
+            self.assertNotIn("batch-1", ctx["review_prompt_block"])
 
     def test_review_context_turns_confidence_into_required_attention(self) -> None:
         report = self._complete()
@@ -6292,6 +6303,13 @@ class FullRunLifecycleTests(unittest.TestCase):
             parked = await_full_run(self.repo, session_id=self.session, timeout_seconds=0, quiet=True)
             self.assertTrue(parked["await_timed_out"])
             self.assertFalse(parked["material_transition"])
+            event["timestamp"] = full_run_module._utc_now()
+            (root / "events.jsonl").write_text(json.dumps(event) + "\n")
+            live = monitor_full_run(self.repo, session_id=self.session)
+            self.assertEqual(live["state"], "healthy", live)
+            self.assertEqual(live["pending_high_risk_checkpoint"], "review")
+            parked = await_full_run(self.repo, session_id=self.session, timeout_seconds=0, quiet=True)
+            self.assertTrue(parked["await_timed_out"])
 
     def test_obsolete_remote_delta_does_not_overwrite_a_successor(self):
         from concurrent.futures import ThreadPoolExecutor
