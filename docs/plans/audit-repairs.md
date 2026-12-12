@@ -66,9 +66,9 @@ Additional findings cover relative grant paths, linked reviews and clean checkou
 
 **Acceptance criteria:**
 
-- [ ] [B1-A1] All canonical writers share one read, validate, update and atomic replace operation under the canonical session lock. An interrupted write preserves a valid record.
-- [ ] [B1-A2] Interleave a usage update with helper registration and a grant. All fields survive, the prior review stays invalidated and readiness sees the pending helper.
-- [ ] [B1-A3] From checkout A with an explicit root B, checks, output and grants refer only to B. Invalid or mismatched sessions stay unchanged. Preserve a matching readiness record.
+- [x] [B1-A1] All canonical writers share one read, validate, update and atomic replace operation under the canonical session lock. An interrupted write preserves a valid record.
+- [x] [B1-A2] Interleave a usage update with helper registration and a grant. All fields survive, the prior review stays invalidated and readiness sees the pending helper.
+- [x] [B1-A3] From checkout A with an explicit root B, checks, output and grants refer only to B. Invalid or mismatched sessions stay unchanged. Preserve a matching readiness record.
 
 ### Batch 2 [B2]: A clean reviewed commit can reach readiness.
 
