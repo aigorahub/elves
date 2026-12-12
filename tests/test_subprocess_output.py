@@ -245,10 +245,14 @@ class IntegrationTests(unittest.TestCase):
 
     def test_watchdog_does_not_classify_partial_success(self):
         error=output.OutputLimitExceeded('stdout',1024,stdout=b'full_run_resume_prepare_live')
-        with mock.patch.object(resume_watchdog,'run_bounded',side_effect=error):
-            result=resume_watchdog._run_hub({'repo_root':str(Path.cwd())},['full-run-prepare'])
-        self.assertEqual(result.returncode,125)
-        self.assertEqual(resume_watchdog._classify(result)[0],'refused_other')
+        # Resume now uses the typed host API. Notification is the remaining
+        # subprocess and truncated stdout cannot prove that it succeeded.
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"ELVES_NOTIFY_CMD":"true"}):
+            outcome = {"outcome": "refused_other"}
+            with mock.patch.object(resume_watchdog, "run_bounded", side_effect=error) as command:
+                resume_watchdog._notify(Path(tmp), "fixture", outcome)
+            command.assert_called_once()
+            self.assertEqual(outcome, {"outcome": "refused_other", "notification": "unconfirmed"})
 
     def test_omp_oversized_file_never_binds_truncated_identity(self):
         with tempfile.TemporaryDirectory() as tmp:

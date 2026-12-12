@@ -10,7 +10,9 @@ This is the most common failure mode for overnight runs. If your machine sleeps,
 
 For a trusted full run, use `continuity install --session-id ID --branch BRANCH
 --start-head SHA --packet FILE` through `cobbler_agents.py`. It writes separate
-launchd and systemd templates for each session. Only the operator activates timers.
+launchd and systemd templates for each session. The Linux template requires
+systemd 250 or later. It keeps the service active while the resumed supervisor
+runs. Only the operator activates timers.
 `continuity status --session-id ID` reports the latest result and missing tools.
 Regenerate the templates after moving the interpreter or the installed skill.
 `continuity remove --session-id ID` keeps the logs. A single old configuration

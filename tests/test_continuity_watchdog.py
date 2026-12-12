@@ -121,7 +121,7 @@ def _config_for(repo: Path, session_id: str = "cont-run") -> dict:
 class ConfigAndTemplateTests(unittest.TestCase):
     def test_two_timer_targets_keep_distinct_claims_quoted_paths_and_latest_fire(self):
         with tempfile.TemporaryDirectory(prefix="elves a & <50%> $") as tmp:
-            repo = _feature_repo(Path(tmp))
+            repo = _feature_repo(Path(tmp).resolve())
             first, second = "a b", "a&b"
             one = ct.install(repo, _config_for(repo, first))
             two = ct.install(repo, _config_for(repo, second))

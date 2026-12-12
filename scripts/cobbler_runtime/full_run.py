@@ -3949,6 +3949,7 @@ def prepare_full_run(
         previous = load_state(repo_root, sid)
         if previous.pid or previous.pgid or previous.fingerprint or previous.status == "healthy":
             raise ValidationIssue("full_run_resume_prepare_live", "Stop the existing worker first")
+        _terminal_event_types_present(full_run_root(repo_root, sid) / "events.jsonl", repo_root=Path(repo_root))
         if previous.status in {"complete", "failed", "blocked"}:
             raise ValidationIssue("full_run_resume_prepare_terminal", "Review the existing terminal result")
         if (previous.launched_at or previous.closed_process_identity or previous.resume_parent
@@ -4836,6 +4837,12 @@ def _prepare_resume_attempt(repo_root: Path, state: FullRunState, *, inspect_onl
                 or closed.get("attempt") != state.attempt or interruption.get("attempt") != state.attempt):
             raise ValidationIssue("full_run_resume_unauthenticated",
                                   "Resume requires the host interruption for this stopped attempt")
+        exit_path = _resume_file(repo_root, state, "exit_record.json")
+        recorded = read_exit_record(exit_path.parent, repo_root=repo_root)
+        if recorded != verified_closed_exit(state) or (
+            closed.get("reason") == "validated_provider_exit" and recorded is None
+        ):
+            raise ValidationIssue("full_run_stale_exit_artifact", "Exit record differs from the stopped attempt")
     if state.pid is not None or state.pgid is not None or state.fingerprint is not None:
         raise ValidationIssue(
             "full_run_resume_identity_not_retired",
@@ -4888,6 +4895,15 @@ def _prepare_resume_attempt(repo_root: Path, state: FullRunState, *, inspect_onl
     if retry and checkpoint != state.head:
         raise ValidationIssue("full_run_resume_checkpoint_invalid", "Prepared retry checkpoint changed")
     if retry:
+        # A pending launch can own only its preparation event. No provider
+        # received permission to append work or write a transcript yet.
+        events, errors = _read_events(events_path, expected_session_id=state.session_id,
+                                      expected_branch=state.branch, repo_root=repo_root)
+        transcript = root / "transcript.log"
+        if (errors or len(events) > 1 or any(
+                ev.get("type") != "run_started" or ev.get("head") != checkpoint for ev in events)
+                or (repo_regular_file_exists(repo_root, transcript) and transcript.stat().st_size)):
+            raise ValidationIssue("full_run_resume_event_log_unverifiable", "Unexpected pending worker evidence")
         staged = root / "supervisor.fingerprint.json"
         if any(repo_regular_file_exists(repo_root, root / name)
                for name in ("exit_record.json", STOP_REQUEST_NAME)):

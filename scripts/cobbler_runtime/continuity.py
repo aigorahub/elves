@@ -65,9 +65,18 @@ def continuity_dir(repo_root: Path | str, session_id: str | None = None) -> Path
         if len(configs) > 1:
             raise ContinuityError("continuity_ambiguous", "Select one watchdog with --session-id")
         return guard_repo_path(repo, configs[0].parent) if configs else base
-    if legacy.is_file() and _read(repo, legacy).get("session_id") == session_id:
-        return base
-    return guard_repo_path(repo, base / label_for(session_id))
+    owned = guard_repo_path(repo, base / label_for(session_id))
+    if owned.is_dir():
+        return owned
+    if legacy.is_file():
+        try:
+            stored = _read(repo, legacy)
+        except ContinuityError:
+            # A damaged legacy record cannot identify the requested session.
+            return owned
+        if stored.get("session_id") == session_id:
+            return base
+    return owned
 
 
 def config_path(repo_root: Path | str, session_id: str | None = None) -> Path:
@@ -158,7 +167,8 @@ def render_systemd_units(config: dict[str, Any]) -> dict[str, str]:
         f"Description=Elves continuity watchdog ({label}) "
         "operator-owned OS timer; never resumes a terminal run\n\n"
         "[Service]\n"
-        "Type=oneshot\n"
+        # Exiting the watchdog must not tear down the resumed supervisor.
+        "Type=exec\nExitType=cgroup\n"
         f"ExecStart=:{' '.join(map(_systemd_argument, argv))}\n"
     )
     timer = (
@@ -223,6 +233,17 @@ def status(repo_root: Path | str, session_id: str | None = None) -> dict[str, An
     if cfg.is_file():
         stored = read_config(repo_root, session_id)
         interpreter, script = map(Path, watchdog_argv(stored)[:2])
+        if "watchdog" not in stored:
+            # Older installations recorded the exact argv only in the templates.
+            templates = guard_repo_path(Path(repo_root), directory / "templates")
+            for path in templates.glob("*.plist"):
+                try:
+                    with open_repo_text(Path(repo_root), path) as stream:
+                        argv = plistlib.loads(stream.read().encode())["ProgramArguments"]
+                    interpreter, script = map(Path, argv[:2])
+                except (ValueError, IndexError, KeyError, TypeError, plistlib.InvalidFileException, StorageError):
+                    missing.append("watchdog")
+                break
         if not interpreter.is_file() or not os.access(interpreter, os.X_OK):
             missing.append("python")
         if not script.is_file() or script.resolve() != _script():
